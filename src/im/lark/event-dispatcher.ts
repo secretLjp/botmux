@@ -1,3 +1,4 @@
+import { scopedLarkHandlers } from './scoped-handlers.js';
 import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-access.js';
 /**
  * Lark event dispatcher — handles WSClient setup, bot identity probing,
@@ -7225,7 +7226,7 @@ export function createLarkEventDispatcherRuntime(
     );
   };
 
-  const eventDispatcher = new Lark.EventDispatcher({}).register({
+  const eventDispatcher = new Lark.EventDispatcher({}).register(scopedLarkHandlers({
     // 主动开工 — 场景①: the bot was added to a chat. Hand off to the daemon,
     // which gates on the autoStartOnGroupJoin toggle + allowedUser membership.
     // Requires this event to be subscribed for the app in the Feishu console.
@@ -7571,7 +7572,7 @@ export function createLarkEventDispatcherRuntime(
         'message updated event',
       );
     },
-  });
+  }, process.env.BOTMUX_LARK_CHAT_SCOPE));
 
   // 诊断：包一层 invoke，记录长连接收到的**每一个**事件类型（含未注册的）。
   // 排查云文档评论事件是否真送达 / 实际事件名用——comment 类一律连 payload 关键字段
