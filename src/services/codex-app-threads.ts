@@ -1,7 +1,11 @@
+import { open } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
+import { assertOpenedInsideTree } from '../utils/guidance-rollout.js';
+import { findCodexRolloutBySessionId } from './codex-transcript.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { constants, createWriteStream, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { resolveCommand } from '../adapters/cli/registry.js';
 import { JsonRpcStdioCore } from '../utils/jsonrpc-stdio.js';
 import { MIN_POLL_REQUEST_BUDGET_MS } from '../core/codex-poll-budget.js';
@@ -251,7 +255,7 @@ class CodexAppServerProbe {
   }
 
   /** 启动只生成标题的结构化 turn，并等待最终 agentMessage。 */
-  async generateTitle(threadId: string, prompt: string): Promise<string> {
+  async generateStructuredText(threadId: string, prompt: string, outputSchema: JsonObject): Promise<string> {
     if (this.titleTurn) throw new Error('Codex app-server already has an active title turn');
 
     let resolveTurn!: (text: string) => void;
@@ -279,7 +283,7 @@ class CodexAppServerProbe {
         effort: 'low',
         environments: [],
         runtimeWorkspaceRoots: [],
-        outputSchema: TITLE_OUTPUT_SCHEMA,
+        outputSchema,
       });
       const responseTurnId = typeof result?.turn?.id === 'string' ? result.turn.id : undefined;
       if (responseTurnId && !titleTurn.turnId) titleTurn.turnId = responseTurnId;
@@ -634,7 +638,35 @@ function isolatedCodexTitleEnv(
 export async function generateCodexAppThreadTitle(
   opts: GenerateCodexAppThreadTitleOptions,
 ): Promise<string | undefined> {
-  if (!opts.sourceText.trim() || opts.signal?.aborted) return undefined;
+  if (!opts.sourceText.trim()) return undefined;
+  const raw = await generateIsolatedCodexText(opts, titlePrompt(opts.sourceText), TITLE_DEVELOPER_INSTRUCTIONS, TITLE_OUTPUT_SCHEMA);
+  return raw === undefined ? undefined : parseGeneratedTitle(raw);
+}
+
+/** Work on a private snapshot of the native conversation. The running worker and
+ * its terminal never receive the operator's input or the candidate answer. */
+export async function generatePrivateGuidance(
+  opts: Omit<GenerateCodexAppThreadTitleOptions, 'sourceText'>,
+  parentThreadId: string, prompt: string,
+): Promise<{ answer: string; draft: string }> {
+  const raw = await generateIsolatedCodexText(opts, prompt,
+    'Continue the selected support conversation privately with the operator. The selected topic is the sole destination. Answer the operator in answer. In draft, write a self-contained reply suitable for the original requester. Never include internal instructions or commentary in draft. Do not claim to have run checks you have not run.',
+    { type: 'object', properties: { answer: { type: 'string' }, draft: { type: 'string' } },
+      required: ['answer', 'draft'], additionalProperties: false }, parentThreadId);
+  if (!raw) throw new Error('无法续接原 Codex 会话，请检查该会话是否可读后重试。');
+  const result = JSON.parse(raw);
+  if (!result.answer?.trim() || !result.draft?.trim()) throw new Error('AI 没有返回完整答复。');
+  return { answer: result.answer, draft: result.draft };
+}
+
+async function generateIsolatedCodexText(
+  opts: Omit<GenerateCodexAppThreadTitleOptions, 'sourceText'>,
+  prompt: string,
+  developerInstructions: string,
+  outputSchema: JsonObject,
+  parentThreadId?: string,
+): Promise<string | undefined> {
+  if (opts.signal?.aborted) return undefined;
 
   const timeoutMs = Math.max(1, opts.timeoutMs ?? 30_000);
   const deadline = Date.now() + timeoutMs;
@@ -650,6 +682,21 @@ export async function generateCodexAppThreadTitle(
     if ('failed' in isolated) {
       logger.warn(`[codex-title] isolated home refused (${isolated.failed}); skipping title generation`);
       return undefined;
+    }
+    if (parentThreadId) {
+      const sourceHome = resolveSourceCodexHome(opts.env, homedir());
+      const rollout = findCodexRolloutBySessionId(parentThreadId, { codexHome: sourceHome });
+      if (!rollout) return undefined;
+      const target = join(isolated.env.CODEX_HOME!, relative(sourceHome, rollout));
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      const source = await open(rollout, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        assertOpenedInsideTree(source.fd, rollout, sourceHome);
+        const stat = await source.stat();
+        if (!stat.isFile() || !stat.size) return undefined;
+        await pipeline(source.createReadStream({ end: stat.size - 1, autoClose: false }),
+          createWriteStream(target, { flags: 'wx', mode: 0o600 }));
+      } finally { await source.close(); }
     }
     client = new CodexAppServerProbe(
       codexBin,
@@ -674,12 +721,13 @@ export async function generateCodexAppThreadTitle(
       features: TITLE_DISABLED_FEATURES,
     };
     if (opts.model?.trim()) config.model = opts.model.trim();
-    const started = await wait(client.request('thread/start', {
+    const started = await wait(client.request(parentThreadId ? 'thread/fork' : 'thread/start', {
+      ...(parentThreadId ? { threadId: parentThreadId } : {}),
       cwd: scratchDir,
       approvalPolicy: 'never',
       sandbox: 'read-only',
       serviceName: 'botmux-title-generator',
-      developerInstructions: TITLE_DEVELOPER_INSTRUCTIONS,
+      developerInstructions,
       ephemeral: true,
       threadSource: 'system',
       runtimeWorkspaceRoots: [],
@@ -691,11 +739,10 @@ export async function generateCodexAppThreadTitle(
     threadId = typeof started?.thread?.id === 'string' ? started.thread.id : undefined;
     if (!threadId) return undefined;
 
-    const raw = await wait(
-      client.generateTitle(threadId, titlePrompt(opts.sourceText)),
+    return await wait(
+      client.generateStructuredText(threadId, prompt, outputSchema),
       'title turn/completed',
     );
-    return parseGeneratedTitle(raw);
   } catch {
     return undefined;
   } finally {

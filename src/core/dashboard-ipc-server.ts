@@ -6597,6 +6597,19 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
 // 会话历史：实时拉取该会话所在话题/群的飞书消息（与 botmux history 同链路，
 // 消息体不落盘），给 dashboard 的会话历史弹窗。复杂卡片的「请升级」兜底文本
 // 用 message.get 的完整表示补齐；merge_forward 保持占位符（原型不展开）。
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const session = findOwnedSessionRecord(params.sessionId);
+  if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
+  const body = await readJsonBodyOrBadJson<{ notifyUser?: string; operatorUnionId?: string }>(req, res, 48_000);
+  if (body === BAD_JSON) return;
+  try {
+    const { handlePrivateGuidance } = await import('../services/private-guidance-lark.js');
+    const view = await handlePrivateGuidance(session, body, body?.notifyUser, body?.operatorUnionId);
+    return jsonRes(res, 200, view);
+  } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
+});
+
 ipcRoute('GET', '/api/sessions/:sessionId/history', async (req, res, params) => {
   const session = findSessionRecord(params.sessionId);
   if (!session) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
