@@ -79,6 +79,8 @@ export function readGuidanceHistory(dir: string, session: Pick<Session, 'session
   const record: RecordData = JSON.parse(readFileSync(base + '.json', 'utf8'));
   const entries: GuidanceHistoryEntry[] = [];
   for (const turn of record.turns) {
+    // A public turn can still be running while the operator's private turn waits in the queue.
+    if (turn.state === 'pending') continue;
     const attachments = (turn.attachments ?? turn.images ?? []).map((file, index) => ({
       ...file, path: join(base, turn.id, String(index)),
     }));
