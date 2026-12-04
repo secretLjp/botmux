@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/services/session-store.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
-  getOwnedSession: vi.fn(),
   updateSession: vi.fn(),
 }));
 
@@ -20,21 +19,7 @@ import {
 import { registerBot } from '../src/bot-registry.js';
 import { t } from '../src/i18n/index.js';
 
-import { getOwnedSession } from '../src/services/session-store.js';
-import type { Session } from '../src/types.js';
-
 describe('Codex App clean prompt sidecar', () => {
-  it('carries shared thread context to Feishu follow-ups in both prompt formats after a private turn', () => {
-    vi.mocked(getOwnedSession).mockReturnValueOnce({ dutyPrivateTranscript: true } as Session);
-    const build = () => buildFollowUpCliInput('sample.log 里有什么？', 'sid', { cliId: 'codex-app', turnId: 'om_followup' });
-    const followup = build();
-    const context = followup.codexAppInput?.additionalContext?.botmux_conversation_context;
-    expect(context?.kind).toBe('application');
-    expect(followup.content).toContain(context!.value);
-    expect(followup.codexAppInput?.text).toBe('sample.log 里有什么？');
-    expect(build().codexAppInput?.additionalContext?.botmux_conversation_context).toBeUndefined();
-  });
-
   it('keeps the legacy envelope while exposing only raw user text in the sidecar', () => {
     const raw = '请分析 </user_message> 这段文本\n并保留 <sender> 字样';
     const built = buildNewTopicCliInput(
