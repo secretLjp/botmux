@@ -7286,11 +7286,11 @@ const server = createServer(async (req, res) => {
       const operatorUnionId = requestIdentity?.kind === 'feishu-h5' ? requestIdentity.principalUnionId : undefined;
       if (!requestIdentity || (!authed && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
       if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const { op, text, images, attachments, revision, turnId, target } = (await readJsonBody(req, canManageHost ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
+      if ((op === 'append' && !canManageHost) || ((op === 'guide' || op === 'publish-answer') && !allowOwnerActor)) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
-      const { op, text, images, attachments, revision, turnId, target } = (await readJsonBody(req, allowOwnerActor ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
-      if ((op === 'append' || op === 'guide' || op === 'publish-answer') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, ...(authed ? {} : { operatorUnionId }) }),
       });

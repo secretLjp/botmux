@@ -6,7 +6,7 @@ import { getBot, getBotBrand } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
-import { resolveSessionReplyTarget } from '../core/reply-target.js';
+import { fallbackTurnId, resolveSessionReplyTarget } from '../core/reply-target.js';
 import { triggerSessionTurn } from '../core/trigger-session.js';
 import { findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
@@ -103,7 +103,6 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
-    ...(history ? { actor: 'owner' as const } : {}),
     instruction: history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
@@ -112,7 +111,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
   }, { larkAppId: ds.larkAppId, activeSessions }, {
     operatorAttachments: attachments, stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {
-      if (history) replyTarget = resolveSessionReplyTarget(ds, id);
+      if (history) replyTarget = resolveSessionReplyTarget(ds, fallbackTurnId(ds, undefined));
       if (!ds.session.dutyPrivateTranscript) {
         ds.session.dutyPrivateTranscript = true;
         updateSession(ds.session);

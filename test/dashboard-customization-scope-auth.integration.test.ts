@@ -148,3 +148,22 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...hostAdmin, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'ADMIN' })).status).toBe(200);
   }, 60_000);
 });
+
+it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
+  const { base, cookie } = await startDashboard();
+  const manager = { cookie, 'x-botmux-role': 'owner', 'x-botmux-scopes': 'dashboard:manage' };
+  const headers = { ...manager, origin: base, 'x-botmux-csrf': await csrfFor(base, manager) };
+  const path = '/api/sessions/missing-test-session/private-guidance';
+  // The empty registry returns 404 only after the request passes the route's permission check.
+  expect(await send(base, 'POST', path, headers, { op: 'append', text: 'test' }))
+    .toEqual({ status: 404, body: { error: 'unknown_session' } });
+  for (const op of ['guide', 'publish-answer']) {
+    expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
+  }
+  expect((await send(base, 'POST', path, { ...manager, origin: base }, { op: 'append' })).status).toBe(403);
+  for (const role of ['owner', 'guest']) {
+    const viewer = { cookie, 'x-botmux-role': role };
+    expect((await send(base, 'POST', path, { ...viewer, origin: base }, { op: 'append' })).status).toBe(403);
+  }
+  expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
+});
