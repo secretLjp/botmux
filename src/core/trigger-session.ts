@@ -1053,7 +1053,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardHistory = isHistoryInput(stableTurnId);
+  const hostInstructionOnly = dashboardHistory || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1218,7 +1219,7 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const privateHistoryContext = ownerActor && isDutyTurn(triggerId)
+  const privateHistoryContext = dashboardHistory || (ownerActor && isDutyTurn(triggerId))
     ? '<botmux_http_response_mode>该轮已绑定后台会话历史。最终回答仅返回值班人员的窗口，飞书发布由窗口内的按钮单独完成。直接回答本轮问题，不调用发信工具。</botmux_http_response_mode>'
     : '';
   const promptForSession = (target?: DaemonSession) => {

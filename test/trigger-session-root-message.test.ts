@@ -285,6 +285,32 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockForkWorker).not.toHaveBeenCalled();
   });
 
+  it('delivers private Dashboard input to the original worker with multiple operators and no bot owner', async () => {
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app', allowedUsers: ['ou_staff_a', 'ou_staff_b'],
+    }]))[0]!);
+    const worker = { send: vi.fn() };
+    const ds = existingDs({ worker: worker as any });
+    ds.session.cliId = 'codex-app';
+    const req: TriggerRequest = {
+      source: { type: 'ui', connectorId: 'duty-sessions' },
+      target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+      envelope: { format: 'text', sourceName: '值班人员', trusted: false },
+      instruction: 'private clue',
+      presentation: { topicMessage: null, thinking: 'hidden' },
+    };
+    const result = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: 'trg_duty_history_fixture' });
+    expect(result.ok).toBe(true);
+    const [input] = worker.send.mock.calls[0]!;
+    expect(input.codexAppInput.text).toBe(req.instruction);
+    expect(input.content).toContain('<botmux_http_response_mode>');
+    expect(input.trustedCaller).toBeUndefined();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
   describe('owner identified by union_id', () => {
     const OWNER = 'ou_fixture_owner';
     const OWNER_UNION = 'on_fixture_owner';

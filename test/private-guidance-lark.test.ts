@@ -65,7 +65,8 @@ it('returns history replies to the operator and publishes exactly the earlier an
     await vi.waitFor(async () => expect((await open()).turns.at(-1)?.answer).toBe(answer));
   }
   const [request, , internal] = dispatch.mock.lastCall!;
-  expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
+  expect(request.actor).toBeUndefined();
+  expect(request).toMatchObject({ target: { sessionId: session.sessionId },
     presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
   expect(internal.stableTurnId).toMatch(/^trg_duty_/);
   expect(publish).not.toHaveBeenCalled();
@@ -100,4 +101,34 @@ it('uses the runner queue snapshot for the arrow without creating another assist
   await handlePrivateGuidance(session, { op: 'guide', target: before.active!.target });
   expect(guide).toHaveBeenLastCalledWith(ds, JSON.stringify(['gen', 7, 'om_C']));
   expect(dispatch.mock.calls).toHaveLength(calls);
+});
+
+it.each([
+  ['thread', undefined, { mode: 'thread', rootMessageId: 'om_thread' }],
+  ['chat', undefined, { mode: 'plain', chatId: 'oc_group' }],
+  ['chat', false, { mode: 'thread', rootMessageId: 'om_old' }],
+  ['chat', true, { mode: 'quote', rootMessageId: 'om_old' }],
+] as const)('retains the original %s target (quoteOnly=%s) when a later message arrives', async (scope, quoteOnly, expected) => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    cliSessionId: randomUUID(), dutyPrivateTranscript: true, larkAppId: 'app', rootMessageId: 'om_thread' } as Session;
+  const ds = { session, scope, chatId: session.chatId, larkAppId: 'app',
+    currentReplyTarget: quoteOnly === undefined ? undefined : { rootMessageId: 'om_old', turnId: 'om_input', quoteOnly } };
+  live.set(session.sessionId, ds);
+  const open = async () => {
+    const view = await handlePrivateGuidance(session, { op: 'open' }, 'on_staff');
+    if (!('turns' in view)) throw Error('missing history');
+    return view;
+  };
+  const { revision } = await open();
+  await expect(handlePrivateGuidance(session, { op: 'append', text: 'denied', revision }, 'on_denied')).rejects.toThrow('值班人员');
+  dispatch.mockImplementationOnce(async (_req, _deps, internal) => {
+    internal.validateBeforeDispatch();
+    ds.currentReplyTarget = { rootMessageId: 'om_new', turnId: 'om_next', quoteOnly: false };
+    return { ok: true, output: { content: 'private answer' } };
+  });
+  await handlePrivateGuidance(session, { op: 'append', text: 'private clue', revision }, 'on_staff');
+  await vi.waitFor(async () => expect((await open()).turns[0].target).toEqual(expected));
+  const done = await open();
+  await handlePrivateGuidance(session, { op: 'publish-answer', turnId: done.turns[0].id, revision: done.revision }, 'on_staff');
+  expect(publish).toHaveBeenLastCalledWith(session.sessionId, 'private answer', done.turns[0].id, expected, expect.any(Function));
 });
