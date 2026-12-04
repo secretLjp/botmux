@@ -56,7 +56,7 @@ import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './f
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, sessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { readQuotedMessages } from './cli/quoted-read.js';
@@ -11539,7 +11539,14 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const { messages, retrieval } = await readHistoryMessages(appId, raw, readOptions, withCardJson, {
+      // A peer lookup or a wider group scan must never acquire another session's private history.
+      const ownSession = !sessionIdArg || sid === (findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID);
+      const withGuidance = ownSession && (scopeArg === 'session' || scopeArg === 'thread');
+      const guidance = withGuidance
+        ? (await import('./services/private-guidance.js')).readGuidanceHistory(resolveDataDir(), { sessionId: sid, larkAppId: appId })
+        : [];
+      const window = sessionHistoryWindow(raw, guidance, limit);
+      const { messages, retrieval } = await readHistoryMessages(appId, window, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
       // Range guidance, emitted at the moment the model is actually reading
@@ -11577,8 +11584,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
         messages,
         total: messages.length,
         incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
-        rangeHint,
+        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window.length >= limit },
+        rangeHint: guidance.length ? rangeHint + ' 本会话还含后台私聊记录（source=dashboard），可作为排查上下文，仅飞书消息代表群内发言。后台附件通过 attachments[].path 读取；后台长文本使用 --view full，勿用 botmux quoted。' : rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
         ...(readOptions.view === 'index' || messages.some(m => (m as any).resources?.length || m.msgType === 'interactive') ? {
