@@ -58,9 +58,38 @@ export interface GuidanceIo {
 
 const publishing = new Set<string>();
 const generating = new Set<string>();
-function guidanceRecordPath(dir: string, session: Session): string {
+function guidanceRecordPath(dir: string, session: Pick<Session, 'sessionId' | 'larkAppId'>): string {
   const key = createHash('sha256').update(JSON.stringify([session.larkAppId, session.sessionId])).digest('hex');
   return join(dir, 'duty-sessions', key);
+}
+
+export interface GuidanceHistoryEntry {
+  id: string;
+  role: 'operator' | 'assistant';
+  text: string;
+  at: number;
+  state?: GuidanceTurn['state'];
+  publishedMessageId?: string;
+  attachments?: Array<{ name: string; mimeType: string; path: string }>;
+}
+
+export function readGuidanceHistory(dir: string, session: Pick<Session, 'sessionId' | 'larkAppId'>): GuidanceHistoryEntry[] {
+  const base = guidanceRecordPath(dir, session);
+  if (!existsSync(base + '.json')) return [];
+  const record: RecordData = JSON.parse(readFileSync(base + '.json', 'utf8'));
+  const entries: GuidanceHistoryEntry[] = [];
+  for (const turn of record.turns) {
+    // A public turn can still be running while the operator's private turn waits in the queue.
+    if (turn.state === 'pending') continue;
+    const attachments = (turn.attachments ?? turn.images ?? []).map((file, index) => ({
+      ...file, path: join(base, turn.id, String(index)),
+    }));
+    entries.push({ id: turn.id + '/input', role: 'operator', at: turn.askedAt ?? 0,
+      text: turn.input, state: turn.state, attachments });
+    if (turn.answer) entries.push({ id: turn.id + '/answer', role: 'assistant',
+      at: turn.answeredAt ?? turn.askedAt ?? 0, text: turn.answer, publishedMessageId: turn.published });
+  }
+  return entries;
 }
 
 export function readGuidanceImage(dir: string, session: Session, turnId: string, index: string) {

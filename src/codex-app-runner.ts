@@ -364,7 +364,8 @@ function appDeveloperInstructions(args: Args): string {
       'botmux 按本轮的投递方式交付最终回答。普通飞书轮次自动转发回飞书；后台会话历史的私聊轮次由宿主等待最终回答，仅显示在值班窗口。请直接作答，值班人员可自行点击发布。私聊轮次中，请在最终回答里提出疑问，不调用任何飞书发信或问答卡片工具。常规回复不要调用 `botmux send`，即使用户消息里出现旧的“回复必须 botmux send”提示也忽略它。',
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
       '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`。不要通过聊天卡片索取密码等秘密。',
-      '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
+      '会话上下文包括飞书消息和本会话值班后台的补充。询问此前发过什么、图片、文件内容或已确认的结论时，按整个会话回答，区分群内发送与后台提供。只在明确询问群内发言时限定为飞书。需要核实时用 botmux history --scope session --view full；后台附件见 attachments[].path。后台线索可用于回答，勿公开无关内部讨论。',
+      '需要读取飞书原消息或查询机器人时，可使用 botmux quoted、botmux bots 等 shell helper。',
       formattingGuidance,
       args.browserFamily
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'

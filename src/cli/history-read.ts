@@ -1,4 +1,5 @@
 import type { LarkMessage } from '../types.js';
+import type { GuidanceHistoryEntry } from '../services/private-guidance.js';
 import {
   parseApiMessage, extractResources, createImgNumberer, cardContentHasUpgradeFallback,
   type MessageResource,
@@ -28,6 +29,34 @@ export async function mapHistoryReads<T, U>(items: readonly T[], work: (item: T)
 
 type HistoryMessage = LarkMessage & { resources?: MessageResource[]; cardJson?: unknown; queryMatch?: 'deferred' };
 
+const dashboardEntry = Symbol('dashboardHistoryEntry');
+
+export function sessionHistoryWindow(raw: any[], guidance: GuidanceHistoryEntry[], limit: number): any[] {
+  if (!guidance.length) return raw;
+  const privateRows = guidance.map(entry => ({
+    create_time: String(entry.at), msg_type: 'text', [dashboardEntry]: entry,
+  }));
+  return [...raw, ...privateRows].sort((a, b) => Number(a.create_time) - Number(b.create_time)).slice(-limit);
+}
+
+function renderGuidanceEntry(entry: GuidanceHistoryEntry, options: HistoryReadOptions) {
+  const attachments = entry.attachments ?? [];
+  const senderName = entry.role === 'operator' ? '值班后台' : '助手后台回复';
+  const names = attachments.map(file => file.name).join('、');
+  const summary = [senderName, names, entry.text].filter(Boolean).join(' · ');
+  if (options.query && !summary.toLowerCase().includes(options.query.toLowerCase())) return undefined;
+  const common = {
+    messageId: 'dashboard:' + entry.id, source: 'dashboard', visibility: 'private',
+    senderName, senderType: entry.role, msgType: 'text', createTime: String(entry.at),
+    state: entry.state, publishedMessageId: entry.publishedMessageId,
+  };
+  if (options.view === 'full') return { ...common, content: entry.text, attachments };
+  const chars = Array.from(summary.replace(/\s+/g, ' ').trim());
+  return { ...common, preview: chars.slice(0, 240).join(''), previewTruncated: chars.length > 240,
+    resourceCount: attachments.length, resourceTypes: [...new Set(attachments.map(file =>
+      file.mimeType.startsWith('image/') ? 'image' : 'file'))], attachments };
+}
+
 /** Filters apply inside the fetched --limit window, never imply a whole-chat search. */
 export async function readHistoryMessages(
   appId: string,
@@ -40,11 +69,15 @@ export async function readHistoryMessages(
     const time = Number(message.create_time);
     if (options.since !== undefined && (!Number.isFinite(time) || time < options.since)) return false;
     if (options.until !== undefined && (!Number.isFinite(time) || time >= options.until)) return false;
-    return !options.types.length || options.types.some(type => (type === 'merge_forward_expanded' ? 'merge_forward' : type) === message.msg_type);
+    if (!options.types.length) return true;
+    const guidance: GuidanceHistoryEntry | undefined = message[dashboardEntry];
+    if (guidance?.attachments?.some(file => options.types.includes(file.mimeType.startsWith('image/') ? 'image' : 'file'))) return true;
+    return options.types.some(type => (type === 'merge_forward_expanded' ? 'merge_forward' : type) === message.msg_type);
   });
   const detailFailures: string[] = [];
   const detailsDeferred: string[] = [];
   const messages = (await mapHistoryReads(candidates, async rawMessage => {
+    if (rawMessage[dashboardEntry]) return renderGuidanceEntry(rawMessage[dashboardEntry], options);
     const numberer = createImgNumberer();
     let resources = extractResources(rawMessage.msg_type ?? 'text', rawMessage.body?.content ?? '', numberer);
     const parsed = parseApiMessage(rawMessage, numberer);
