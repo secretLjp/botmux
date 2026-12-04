@@ -1,9 +1,9 @@
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
-import { privateGuidance, readGuidanceImage, type GuidanceIo } from '../src/services/private-guidance.js';
+import { latestGuidanceAttachments, privateGuidance, readGuidanceImage, type GuidanceIo } from '../src/services/private-guidance.js';
 
 it('keeps one private conversation per session when its current reply target changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'guidance-'));
@@ -121,6 +121,7 @@ it('retains an image-only input after a failed answer and restricts the original
   expect(turn.images).toEqual([{ name: 'shot.png', mimeType: 'image/png' }]);
   expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(Buffer.from(image.dataBase64, 'base64'));
   expect(readGuidanceImage(dir, { ...session, sessionId: 'other' }, turn.id, '0')).toBeUndefined();
+  expect(latestGuidanceAttachments(dir, session)).toEqual([]);
 });
 
 it('keeps mixed files and screenshots in order and restores the original download bytes', async () => {
@@ -138,6 +139,10 @@ it('keeps mixed files and screenshots in order and restores the original downloa
   await privateGuidance(dir, session, { op: 'append', text: '', attachments: files, revision: (await open()).revision }, io);
   const [turn] = (await open()).turns;
   expect(turn.attachments).toEqual([{ name, mimeType: 'application/octet-stream' }, { name: 'screen.gif', mimeType: 'image/gif' }]);
+  const refs = latestGuidanceAttachments(dir, session);
+  expect(refs.map(file => file.name)).toEqual([name, 'screen.gif']);
+  expect(readFileSync(refs[0].path)).toEqual(log);
+  expect(latestGuidanceAttachments(dir, { ...session, sessionId: 'other' })).toEqual([]);
   expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(log);
   expect(readGuidanceImage(dir, session, turn.id, '1')?.bytes).toEqual(Buffer.from('GIF89a'));
   expect(io.generate).toHaveBeenCalledWith(expect.any(String), [

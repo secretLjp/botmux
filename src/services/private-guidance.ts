@@ -63,6 +63,21 @@ function guidanceRecordPath(dir: string, session: Session): string {
   return join(dir, 'duty-sessions', key);
 }
 
+export function latestGuidanceAttachments(dir: string, session: Session): Array<{ name: string; path: string }> {
+  const base = guidanceRecordPath(dir, session);
+  try {
+    const record: RecordData = JSON.parse(readFileSync(base + '.json', 'utf8'));
+    for (const turn of [...record.turns].reverse()) {
+      if (!turn.history || !turn.answeredAt || turn.state === 'failed' || turn.state === 'pending') continue;
+      const files = turn.attachments ?? turn.images;
+      if (files?.length) return files.map((file, index) => ({ name: file.name, path: join(base, turn.id, String(index)) }));
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') logger.warn('Could not read dashboard attachment references', error);
+  }
+  return [];
+}
+
 export function readGuidanceImage(dir: string, session: Session, turnId: string, index: string) {
   const base = guidanceRecordPath(dir, session);
   if (!/^[0-9a-f-]{36}$/.test(turnId) || !/^\d$/.test(index) || !existsSync(base + '.json')) return;
