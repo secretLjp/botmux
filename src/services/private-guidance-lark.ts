@@ -2,14 +2,15 @@ import { guidanceQueueSnapshot, guidanceReceipt } from '../utils/duty-steering.j
 import { materializeDashboardImages } from '../core/dashboard-images.js';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
-import { getBot, getBotBrand } from '../bot-registry.js';
+import { getBot, getBotBrand, getStrictOwnerOpenId } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
-import { resolveSessionReplyTarget } from '../core/reply-target.js';
+import { fallbackTurnId, resolveSessionReplyTarget } from '../core/reply-target.js';
 import { triggerSessionTurn } from '../core/trigger-session.js';
 import { findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
+import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { extractAuthoredMessageText, extractCardContent } from '../im/lark/message-parser.js';
@@ -29,7 +30,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
-  const request = body as { op?: unknown; target?: unknown; text?: unknown } | null;
+  const request = body as { op?: unknown; target?: unknown; text?: unknown; coManager?: { unionId?: string } } | null;
   if (request?.op === 'summary') {
     if (session.cliId !== 'codex-app' || session.chatType === 'p2p' || !session.chatId.startsWith('oc_')) {
       throw new Error('请选择 Codex App 群会话');
@@ -50,7 +51,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
       if (request?.op !== 'append') return correctOriginalSession(session, text);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', attachments);
+      const result = await dispatchOperatorInput(session, text, 'history', attachments, request.coManager);
       if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
@@ -84,13 +85,17 @@ async function openingQuestion(session: Session) {
   };
 }
 
-async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history', attachments?: LarkAttachment[]) {
+async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history', attachments?: LarkAttachment[], coManager?: { unionId?: string }) {
   const ds = findActiveBySessionId(session.sessionId);
   const activeSessions = getActiveSessionsRegistry();
   if (!ds || !activeSessions || ds.larkAppId !== session.larkAppId || !ds.session.cliSessionId) {
     throw new Error('原 Codex 会话未就绪');
   }
   const history = mode === 'history';
+  const asOwner = history && !coManager && !!getStrictOwnerOpenId(ds.larkAppId);
+  const dashboardOperator = history && !asOwner ? {
+    sender: coManager?.unionId ? await resolveVerifiedUserIdentityByUnionId(ds.larkAppId, coManager.unionId) : undefined,
+  } : undefined;
   const id = (history ? 'trg_duty_history_' : 'trg_duty_') + randomUUID();
   const steer = computeCodexAppSteerable({
     humanSender: true, adopted: !!ds.adoptedFrom, isForeignBot: false, isBotSenderType: false,
@@ -103,16 +108,16 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
-    ...(history ? { actor: 'owner' as const } : {}),
+    ...(asOwner ? { actor: 'owner' as const } : {}),
     instruction: history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    operatorAttachments: attachments, stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
+    dashboardOperator, operatorAttachments: attachments, stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {
-      if (history) replyTarget = resolveSessionReplyTarget(ds, id);
+      if (history) replyTarget = resolveSessionReplyTarget(ds, dashboardOperator ? fallbackTurnId(ds, undefined) : id);
       if (!ds.session.dutyPrivateTranscript) {
         ds.session.dutyPrivateTranscript = true;
         updateSession(ds.session);

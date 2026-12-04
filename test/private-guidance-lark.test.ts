@@ -23,7 +23,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 vi.mock('../src/core/trigger-session.js', () => ({ triggerSessionTurn: dispatch }));
 vi.mock('../src/bot-registry.js', async original => ({
   ...await original<typeof import('../src/bot-registry.js')>(),
-  getDashboardAdminOpenIds: () => ['ou_staff'], getBot: () => ({ config: {} }),
+  getStrictOwnerOpenId: () => 'ou_owner', getDashboardAdminOpenIds: () => ['ou_staff'], getBot: () => ({ config: {} }),
 }));
 
 it('keeps internal turns off the group transport and publishes only the selected draft', async () => {
@@ -68,6 +68,12 @@ it('returns history replies to the operator and publishes exactly the earlier an
   expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
     presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
   expect(internal.stableTurnId).toMatch(/^trg_duty_/);
+  expect(internal.dashboardOperator).toBeUndefined();
+  dispatch.mockResolvedValueOnce({ ok: true, output: { content: 'co-manager answer' } });
+  await call({ op: 'append', text: 'other operator', coManager: {}, revision: (await open()).revision });
+  await vi.waitFor(async () => expect((await open()).turns.at(-1)?.answer).toBe('co-manager answer'));
+  expect(dispatch.mock.lastCall![0].actor).toBeUndefined();
+  expect(dispatch.mock.lastCall![2].dashboardOperator).toBeDefined();
   expect(publish).not.toHaveBeenCalled();
   const history = await open();
   const selected = history.turns[0].id;

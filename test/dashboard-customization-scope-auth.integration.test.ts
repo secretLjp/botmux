@@ -13,9 +13,11 @@
  * replaced (so the shell carries the CSRF meta), everything else is the real
  * Dashboard.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -37,7 +39,7 @@ afterEach(async () => {
   await releaseWecomCorePorts();
 });
 
-async function startDashboard() {
+async function startDashboard(sessionDaemonPort?: number) {
   const root = mkdtempSync(join(tmpdir(), 'customization-scope-auth-'));
   roots.push(root);
   const home = join(root, 'home');
@@ -45,7 +47,14 @@ async function startDashboard() {
   const data = join(configDir, 'data');
   mkdirSync(data, { recursive: true });
   const bots = join(configDir, 'bots.json');
-  writeFileSync(bots, '[]');
+  const appId = 'cli-test-guidance';
+  writeFileSync(bots, JSON.stringify(sessionDaemonPort ? [{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app' }] : []));
+  if (sessionDaemonPort) {
+    const dir = join(data, 'dashboard-daemons');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, appId + '.json'), JSON.stringify({ larkAppId: appId, botName: 'test', botIndex: 0,
+      ipcPort: sessionDaemonPort, pid: process.pid, startedAt: Date.now(), lastHeartbeat: Date.now() }));
+  }
   writeFileSync(join(configDir, '.env'), '');
   writeFileSync(join(configDir, '.dashboard-secret'), 'customization-scope-auth-secret', { mode: 0o600 });
   const token = loadOrCreatePersistedToken(join(configDir, '.dashboard-token'));
@@ -148,3 +157,52 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...hostAdmin, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'ADMIN' })).status).toBe(200);
   }, 60_000);
 });
+
+it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
+  const path = '/api/sessions/test-guidance/private-guidance';
+  const received: unknown[] = [];
+  const daemon = createServer(async (request, response) => {
+    if (request.url === '/api/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(': ready\n\n');
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/api/sessions') {
+      response.end(JSON.stringify({ sessions: [{ sessionId: 'test-guidance', status: 'active', cliId: 'codex-app' }] }));
+    } else if (request.url === path && request.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      received.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.end('{"ok":true}');
+    } else {
+      response.end('{"schedules":[]}');
+    }
+  });
+  daemon.listen(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  try {
+    const { base, cookie } = await startDashboard((daemon.address() as AddressInfo).port);
+    const manager = { cookie, 'x-botmux-actor': 'on_manager', 'x-botmux-role': 'owner', 'x-botmux-scopes': 'dashboard:manage' };
+    const headers = { ...manager, origin: base, 'x-botmux-csrf': await csrfFor(base, manager) };
+    await vi.waitFor(async () => {
+      const list = await send(base, 'GET', '/api/sessions', manager);
+      expect(list.body.sessions).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: 'test-guidance' })]));
+    }, { timeout: 8000 });
+    const input = { op: 'append', text: 'test' };
+    expect((await send(base, 'POST', path, headers, input)).status).toBe(200);
+    for (const op of ['guide', 'publish-answer']) {
+      expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
+    }
+    expect((await send(base, 'POST', path, { ...manager, origin: base }, { op: 'append' })).status).toBe(403);
+    for (const role of ['owner', 'guest']) {
+      const viewer = { cookie, 'x-botmux-role': role };
+      expect((await send(base, 'POST', path, { ...viewer, origin: base }, { op: 'append' })).status).toBe(403);
+    }
+    expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
+    expect(received).toEqual([{ ...input, coManager: { unionId: 'on_manager' } }]);
+  } finally {
+    daemon.closeAllConnections();
+    await new Promise<void>(done => daemon.close(() => done()));
+  }
+}, 25_000);

@@ -86,6 +86,8 @@ export interface TriggerSessionDeps {
 export interface TriggerSessionInternalOptions {
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  /** Display identity for a private Dashboard turn, independent of personal tool credentials. */
+  dashboardOperator?: { sender?: ResolvedSender };
   operatorAttachments?: LarkAttachment[];
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
@@ -953,6 +955,7 @@ function buildExistingSessionContent(
   owner?: ResolvedSender,
   rootMessageId?: string,
   attachments?: LarkAttachment[],
+  dashboardOperator?: { sender?: ResolvedSender },
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -973,9 +976,8 @@ function buildExistingSessionContent(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId,
+    ...((owner || dashboardOperator) ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
     ...(owner ? {
-      sender: owner,
-      messageLocation: { rootMessageId },
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
   });
@@ -1053,7 +1055,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardOperator = internal?.dashboardOperator;
+  const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1218,7 +1221,7 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const privateHistoryContext = ownerActor && isDutyTurn(triggerId)
+  const privateHistoryContext = (ownerActor || dashboardOperator) && isDutyTurn(triggerId)
     ? '<botmux_http_response_mode>该轮已绑定后台会话历史。最终回答仅返回值班人员的窗口，飞书发布由窗口内的按钮单独完成。直接回答本轮问题，不调用发信工具。</botmux_http_response_mode>'
     : '';
   const promptForSession = (target?: DaemonSession) => {
@@ -1711,7 +1714,7 @@ async function dispatchSessionTurn(
 
     const workerIsLive = !!target.worker && !target.worker.killed;
     const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
-    const ownerRoot = owner
+    const ownerRoot = owner || dashboardOperator
       ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
@@ -1719,7 +1722,8 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
+        (owner || dashboardOperator) && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext,
+        triggerId, owner, ownerRoot, internal?.operatorAttachments, dashboardOperator,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
