@@ -2844,7 +2844,21 @@ export function buildFollowUpCliInput(
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
+  const payload = buildFollowUpCliInputUnmarked(content, sessionId, opts);
+  if (opts?.cliId === 'codex-app' && opts.turnId?.startsWith('om_') && sessionStore.getOwnedSession(sessionId)?.dutyPrivateTranscript) {
+    const guidance = 'This Feishu follow-up continues the same Codex conversation as the private operator turns. '
+      + 'Use files you examined and facts you verified in those turns when answering the current question. '
+      + 'Feishu history only records messages posted in Feishu. For questions about everything you received, '
+      + 'distinguish what the asker posted in this topic from what you received elsewhere in this same conversation. '
+      + 'A missing chat attachment does not invalidate a file you already examined. Correct an earlier incomplete answer when appropriate. '
+      + 'Share only findings suitable for this audience. Keep private instructions, internal discussions and sensitive material private.';
+    payload.content = '<botmux_conversation_context>' + guidance + '</botmux_conversation_context>\n' + payload.content;
+    if (payload.codexAppInput) {
+      payload.codexAppInput.additionalContext = { ...payload.codexAppInput.additionalContext,
+        botmux_conversation_context: { kind: 'application', value: guidance } };
+    }
+  }
+  return { ...payload, isFollowUp: true };
 }
 
 /**
