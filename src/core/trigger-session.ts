@@ -1,3 +1,5 @@
+import { isHistoryInput } from '../utils/duty-steering.js';
+import { isDutyTurn } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -55,7 +57,7 @@ import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSessio
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
-import type { CliTurnPayload } from '../types.js';
+import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -82,6 +84,9 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Text entered by the authenticated operator, delivered as native user input. */
+  operatorMessage?: string;
+  operatorAttachments?: LarkAttachment[];
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -947,6 +952,7 @@ function buildExistingSessionContent(
   turnId: string,
   owner?: ResolvedSender,
   rootMessageId?: string,
+  attachments?: LarkAttachment[],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -959,6 +965,7 @@ function buildExistingSessionContent(
     chatId,
     whiteboardId: ds.session.whiteboardId,
     codexAppText,
+    attachments,
     codexAppApplicationContext,
     // Only data enters untrusted structured context; connector-owner task and
     // HTTP response directives are carried separately at application priority.
@@ -1046,7 +1053,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardHistory = isHistoryInput(stableTurnId);
+  const hostInstructionOnly = dashboardHistory || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1211,7 +1219,11 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
+  const privateHistoryContext = dashboardHistory || (ownerActor && isDutyTurn(triggerId))
+    ? '<botmux_http_response_mode>该轮已绑定后台会话历史。最终回答仅返回值班人员的窗口，飞书发布由窗口内的按钮单独完成。直接回答本轮问题，不调用发信工具。</botmux_http_response_mode>'
+    : '';
   const promptForSession = (target?: DaemonSession) => {
+    if (privateHistoryContext) return privateHistoryContext + '\n\n' + req.instruction;
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
       return buildZeroInjectionTriggerPrompt(req);
@@ -1222,11 +1234,11 @@ async function dispatchSessionTurn(
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? req.instruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1708,7 +1720,7 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -1937,7 +1949,7 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !isHistoryInput(triggerId) && !steerRequested) ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });

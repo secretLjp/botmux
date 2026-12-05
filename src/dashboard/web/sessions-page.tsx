@@ -1,3 +1,4 @@
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
 import { useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
@@ -125,6 +126,8 @@ import {
   UserBridgeComposer,
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
+
+import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
 
@@ -390,20 +393,6 @@ type CreateSessionImage = {
   dataBase64: string;
   previewUrl: string;
 };
-
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
-
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
-  });
-}
 
 type IdleCleanupCounts = { idle: number; dormant: number };
 
@@ -1216,6 +1205,7 @@ export function HistoryModal(props: {
   onClose: () => void;
   onLoadMore?: () => void;
   footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1312,6 +1302,7 @@ export function HistoryModal(props: {
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
                 onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
               />
             ) : null}
@@ -2427,6 +2418,17 @@ export function SessionsPage(): React.JSX.Element {
     () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
     [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
+    && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -3200,10 +3202,25 @@ export function SessionsPage(): React.JSX.Element {
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
-        state={historyState}
+        state={historyWithNotes}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">已发到{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
         onClose={closeHistoryModal}
         onLoadMore={loadMoreSessionHistory}
-        footer={historyState ? (
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}
@@ -3211,7 +3228,7 @@ export function SessionsPage(): React.JSX.Element {
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
           />
-        ) : undefined}
+        </>) : undefined}
       />
       {createDialogEl ? createPortal(
         <CreateSessionDialog

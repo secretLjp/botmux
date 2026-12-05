@@ -1,3 +1,6 @@
+import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
+import { recordSessionTurnReplies } from '../services/session-turns.js';
+import { dutyTurnInProgress, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -1953,6 +1956,7 @@ function finalOutputPolicyTurnId(msg: { turnId: string; replyTurnId?: string }):
 function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): OutputSink {
   if (isSilentMessageListenerSession(ds.session)) return { kind: 'suppressed', reason: 'silent_message_listener' };
   const policyTurnId = finalOutputPolicyTurnId(msg);
+  if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
   const origin = journal.sink(ds.session.sessionId, msg.turnId);
   if (origin && origin.kind !== 'im') return origin;
@@ -2406,6 +2410,16 @@ export function collectSessionTurnGarbage(ds: DaemonSession): string[] {
   return collectProvenIdentityContents(config.session.dataDir, ds.session.sessionId, retained);
 }
 
+export async function publishDutyReply(sessionId: string, text: string, uuid: string, replyTarget?: FrozenSessionReplyTarget, beforeWrite?: () => void): Promise<string> {
+  const ds = findActiveBySessionId(sessionId);
+  if (!ds) throw new Error('原会话已关闭，无法发送');
+  if (privateReplyEnabled(ds.session)) throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
+  const receipt = await requireCallbacks().sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId,
+    undefined, { uuid, sourceSessionId: sessionId, replyTarget, beforeWrite });
+  if (!receipt) throw new Error('未收到发送回执');
+  return receipt;
+}
+
 /** Direct access to the active-sessions Map. Reserved for callers that need
  *  to mutate (e.g. resumeSession reactivating a closed record); read-only
  *  callers should prefer listActiveSessions / findActiveBySessionId. */
@@ -2495,6 +2509,7 @@ export function isResumeRecoveryPlaceholder(ds: DaemonSession): boolean {
 // takes effect without a daemon restart. The `/card` command can override it
 // per-session via `ds.streamingCardForced` (manually summon a live card).
 function streamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
+  if (ds.session.dutyPrivateTranscript || dutyTurnInProgress(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
@@ -6554,6 +6569,7 @@ export function managedAuxUiSuppressedFor(
   turnId?: string,
   dispatchAttempt?: number,
 ): boolean {
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   try {
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
@@ -6578,7 +6594,7 @@ export function screenshotSourceSuppressed(
   turnId?: string,
   dispatchAttempt?: number,
 ): boolean {
-  return managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt) || isSubstituteTurn(ds, turnId);
+  return !!ds.session.dutyPrivateTranscript || managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt) || isSubstituteTurn(ds, turnId);
 }
 
 type CaptureTuple = { turnId?: string; dispatchAttempt?: number };
@@ -18076,12 +18092,24 @@ export function interruptCodexAppTurn(
   ds: DaemonSession,
   target = ds.codexAppInterruptTarget,
 ): Promise<CodexAppInterruptStatus> {
+  return requestCodexTurnControl(ds, target);
+}
+
+export function guideCodexAppQueue(ds: DaemonSession, targetKey: string): Promise<CodexAppInterruptStatus> {
+  const target = ds.codexAppInterruptTarget;
+  if (!target?.guide || targetKey !== guidanceQueueSnapshot(target, ds.session.codexAppDispatchLedger)?.target) {
+    return Promise.resolve('stale_turn');
+  }
+  return requestCodexTurnControl(ds, target, target.guide.tailId);
+}
+
+function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codexAppInterruptTarget'], tailId?: string): Promise<CodexAppInterruptStatus> {
   const worker = ds.worker;
   if (!worker || worker.killed || !target || target !== ds.codexAppInterruptTarget
       || ds.session.status !== 'active' || isSessionTransferring(ds) || isSessionRestartInFlight(ds)) {
     return Promise.resolve('stale_turn');
   }
-  const key = `${target.generation}:${target.turnEpoch}`;
+  const key = JSON.stringify([target.generation, target.turnEpoch, tailId]);
   const pending = pendingCodexAppInterrupts.get(ds);
   if (pending?.target === key && pending.worker === worker) return pending.result;
   const requestId = randomUUID();
@@ -18103,7 +18131,9 @@ export function interruptCodexAppTurn(
     worker.on('message', onMessage);
     worker.once('exit', onExit);
     try {
-      worker.send({ type: 'codex_app_interrupt', requestId, generation: target.generation, turnEpoch: target.turnEpoch } satisfies DaemonToWorker);
+      const command = { requestId, generation: target.generation, turnEpoch: target.turnEpoch };
+      worker.send((tailId ? { type: 'codex_app_guide_queue', ...command, tailId }
+        : { type: 'codex_app_interrupt', ...command }) satisfies DaemonToWorker);
     } catch {
       finish('delivery_failed');
     }
@@ -19510,7 +19540,7 @@ function codexAppDeliverySinkForTurn(
   if (ds.session.docCommentTargets?.[turnId] || ds.docCommentTurns?.has(turnId)) {
     return 'doc_comment';
   }
-  if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
+  if (isDutyTurn(turnId) || ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
   if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
   return 'lark';
 }
@@ -24950,6 +24980,7 @@ function setupWorkerHandlers(
   /** Auxiliary worker UI is never an authorized output channel for a dedicated
    * VC receiver. Dashboard/audit state is still updated before these guards. */
   const managedAuxUiSuppressed = (turnId?: string, dispatchAttempt?: number): boolean => {
+    if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
     // Feishu chat to render a card/reaction into. Suppress ALL auxiliary UI at
@@ -36663,6 +36694,16 @@ function deliverFinalOutput(
         // explicitly specifying 'final' here is an intentional forward-compatible
         // contract to preserve deliberate intent when legacy worker semantics
         // are eventually decoupled.
+        if (ds.session.dutyPrivateTranscript && messageId.startsWith('om_')) {
+          // Native bridge finals can reach Feishu without passing through the CLI send ledger.
+          try {
+            recordSessionTurnReplies(config.session.dataDir, ds.session.sessionId, msg.turnId, [
+              { messageId, responseKind: 'final', at: Date.now() },
+            ]);
+          } catch (error) {
+            logger.warn(`[${t}] Could not record delivered history reply: ${error}`);
+          }
+        }
         recordTurnTerminalCarrier(ds, msg.turnId, {
           messageId,
           kind: sendReplyFile ? 'non_patchable' : 'standard_reply_card',
