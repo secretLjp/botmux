@@ -542,6 +542,7 @@ export function decideDashboardAuth(opts: {
  */
 export interface WorkbenchOperationCapabilities {
   canRequestGuidance?: boolean;
+  canAppendPrivateHistory?: boolean;
   canLocate: boolean;
   canControl: boolean;
   canInteract: boolean;

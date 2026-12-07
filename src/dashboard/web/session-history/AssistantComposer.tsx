@@ -132,7 +132,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </button>;
 }
 
-export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
+export function AssistantComposer({ history, ownerActions }: { history: ReturnType<typeof usePrivateHistory>; ownerActions: boolean }) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<File[]>([]);
   const [allowPublish, setAllowPublish] = useState(false);
@@ -142,7 +142,7 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
   const picker = useRef<HTMLInputElement>(null);
   const { view, error, sending, request } = history;
   const disabled = !view || sending || reading;
-  const mayPublish = allowPublish && view?.canAgentPublish === true;
+  const mayPublish = ownerActions && allowPublish && view?.canAgentPublish === true;
   const canSend = !disabled && (!!text.trim() || (!mayPublish && attachments.length > 0));
   function addFiles(files: File[]) {
     if (!files.length || sending || reading) return;
@@ -177,7 +177,7 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
   return <div className="user-bridge-composer">
     <div className="user-bridge-header guidance-header">
       <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-      {view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
+      {ownerActions && view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
         <div className="guidance-queue-summary">
           <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
           <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
@@ -212,7 +212,7 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg>
           添加文件
         </button>
-        {view?.canAgentPublish && <label className="guidance-publish-permission">
+        {ownerActions && view?.canAgentPublish && <label className="guidance-publish-permission">
           <input type="checkbox" checked={mayPublish} disabled={disabled}
             onChange={e => setAllowPublish(e.target.checked)} />
           允许本轮代发到原群或话题
