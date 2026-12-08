@@ -18,7 +18,7 @@ import {
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
-import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
+import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
@@ -28941,7 +28941,8 @@ function setupWorkerHandlers(
       ds.lastScreenStatus === 'limited'
       && !!ds.usageLimit
       && usageLimitStateKey(ds.usageLimit) === limitKey);
-    if (ds.rateLimitNotifiedKey !== notifyKey) {
+    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
+    if (limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
       ds.rateLimitNotifiedKey = notifyKey;
       const notifyBody = tr(
         limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
@@ -29426,6 +29427,15 @@ function setupWorkerHandlers(
     const admittedExecution = sessionController?.admittedExecution();
     const currentTurn = admittedExecution?.turnId ?? ds.currentTurnId ?? fallbackTurnId(ds, undefined);
     const turnId = sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn;
+    if (limit.source === 'codex-app-terminal') {
+      // Keep the cooldown visible, but never hand private/older work to a bot in this chat.
+      if (!frameTurnId || turnId !== frameTurnId || ds.session.vcMeetingReceiver) return;
+      const entry = ds.session.codexAppDispatchLedger?.find(item =>
+        item.turnId === frameTurnId && item.dispatchAttempt === dispatchAttempt);
+      const sink = entry?.deliverySink ?? virtualDeliverySinkForChatId(ds.chatId)
+        ?? codexAppDeliverySinkForTurn(ds, frameTurnId, dispatchAttempt);
+      if (sink !== 'lark') return;
+    }
     if (turnId && turnId !== frameTurnId) {
       const latestAttempt = ds.turnDispatchAttemptHighWater;
       const attempt = admittedExecution?.turnId === turnId ? admittedExecution.dispatchAttempt
@@ -37056,10 +37066,10 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
-            rememberHttpTerminal(ds, msg.turnId);
             const failure = new Error(`${isClaudeProviderFailure ? 'Claude' : 'Worker'} turn failed: ${failureCode}`);
             if (waitPromise.reject) waitPromise.reject(failure);
             else waitPromise.resolve(`ERROR: ${failure.message}`);
+            rememberHttpTerminal(ds, msg.turnId);
             ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
@@ -37258,9 +37268,9 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
+            waitPromise.resolve('');
             rememberHttpTerminal(ds, msg.turnId);
             ds.pendingWaitPromises?.delete(msg.turnId);
-            waitPromise.resolve('');
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
               + 'completed-empty (explicit final delivered over IM)',
@@ -37355,11 +37365,11 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
-            rememberHttpTerminal(ds, msg.turnId);
-            ds.pendingWaitPromises?.delete(msg.turnId);
             const failure = new Error(`Worker turn failed: ${TURN_ENDED_UNOBSERVED}`);
             if (waitPromise.reject) waitPromise.reject(failure);
             else waitPromise.resolve(`ERROR: ${failure.message}`);
+            rememberHttpTerminal(ds, msg.turnId);
+            ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
               + `failed (${TURN_ENDED_UNOBSERVED})`,
@@ -37503,9 +37513,9 @@ function setupWorkerHandlers(
           // request would hang to its timeout.
           const pendingWait = ds.pendingWaitPromises?.get(msg.turnId);
           if (pendingWait) {
-            ds.pendingWaitPromises?.delete(msg.turnId);
-            rememberHttpTerminal(ds, msg.turnId);
             pendingWait.resolve('');
+            rememberHttpTerminal(ds, msg.turnId);
+            ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(`[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} completed-empty (nothing-to-send)`);
           }
           const pendingAsync = ds.asyncTriggerResults?.get(msg.turnId);
@@ -40929,10 +40939,17 @@ function deliverFinalOutput(
     if (failedWait || failedAsync) {
       let completedAlready = false;
       if (failedWait) {
-        ds.pendingWaitPromises?.delete(msg.turnId);
         const error = new Error(`Worker turn failed: ${failureCode}`);
-        if (failedWait.reject) failedWait.reject(error);
-        else failedWait.resolve(`ERROR: ${error.message}`);
+        try {
+          if (failedWait.reject) failedWait.reject(error);
+          else failedWait.resolve(`ERROR: ${error.message}`);
+        } catch (writeError) {
+          if (!isHistoryInput(msg.turnId)) throw writeError;
+          logger.error(`[${t}] Failed to persist private guidance failure: ${String(writeError)}`);
+          onComplete?.(false);
+          return;
+        }
+        ds.pendingWaitPromises?.delete(msg.turnId);
       }
       if (failedAsync) {
         const failedAt = Date.now();
@@ -40993,7 +41010,14 @@ function deliverFinalOutput(
     // input is still in the CLI queue. Rebind by the durable dispatchTurnId;
     // never turn this private final into an IM fallback.
     try {
-      recordLateGuidanceFinal(config.session.dataDir, ds.session, finalOutputPolicyTurnId(msg), msg.content);
+      const id = finalOutputPolicyTurnId(msg);
+      const persisted = msg.turnFailed && isHistoryInput(id)
+        ? recordLateGuidanceFailure(config.session.dataDir, ds.session, id)
+        : recordLateGuidanceFinal(config.session.dataDir, ds.session, id, msg.content);
+      if (isHistoryInput(id) && !persisted) {
+        onComplete?.(false);
+        return;
+      }
     } catch (error) {
       logger.error(`[${t}] Failed to persist late private guidance output: ${error instanceof Error ? error.message : String(error)}`);
       onComplete?.(false);
@@ -41296,7 +41320,11 @@ function deliverFinalOutput(
             targetChatId: ds.chatId,
           }
         : undefined;
-      let visibleAssistantText = msg.content;
+      let visibleAssistantText = msg.turnFailed && msg.codexAppRateLimitRetryLabel && !managedReceiver
+        ? tr('worker.rate_limit_notify.rate', {
+            cliName: storedSessionCliDisplayName(ds), retryLabel: msg.codexAppRateLimitRetryLabel,
+          }, localeForBot(ds.larkAppId))
+        : msg.content;
       // A listener-chat @mention is a direct human IM turn. Its normal sink is
       // already plain text, but an existing receiver context may have taught
       // the model the automatic delivery's decision envelope. Do not expose
