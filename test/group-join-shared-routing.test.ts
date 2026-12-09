@@ -862,6 +862,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     const { daemon, registry } = modules;
     const botName = 'Test Assistant & Team';
     const internalPrompt = 'PRIVATE_BOOTSTRAP_PROMPT';
+    const customBody = 'More details? @{botName}';
     const appId = `app_join_status_${replyMode}`;
     const chatId = `oc_join_status_${replyMode}`;
     const { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus } =
@@ -871,6 +872,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
       allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
       autoStartOnGroupJoinPrompt: internalPrompt, defaultWorkingDir: tempDir(`status-${replyMode}`),
       regularGroupReplyMode: replyMode, disableStreamingCard: true,
+      groupJoinStatusCardBody: replyMode === 'chat' ? customBody : undefined,
     });
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
@@ -887,7 +889,8 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     expect(startCard).toBeDefined();
     expect(startCard?.[1]).toBe(replyMode === 'chat' ? chatId : 'om_join_seed');
     expect(JSON.parse(startCard![2]).elements[0].text).toMatchObject({
-      tag: 'plain_text', content: expect.stringContaining(botName),
+      tag: 'plain_text',
+      content: replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`),
     });
     expect(startCard![2]).not.toContain(internalPrompt);
 
@@ -899,6 +902,8 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     const [, messageId, completedCard] = mocks.updateMessage.mock.calls[0];
     expect(messageId).toBe(replyMode === 'chat' ? 'om_join_seed' : 'om_reply');
     expect(JSON.parse(completedCard).header.template).toBe('green');
+    expect(JSON.parse(completedCard).elements[0].text.content)
+      .toEqual(replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`));
     expect(completedCard).not.toContain(internalPrompt);
     expect([...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls].filter(call => call[3] === 'interactive')).toHaveLength(1);
   });

@@ -99,6 +99,21 @@ describe('card-prefs store — 主动开工 fields', () => {
     expect(readConfig().groupJoinStatusCard).toBeUndefined();
   });
 
+  it('saves and clears status card text without changing the kickoff message', async () => {
+    const kickoff = 'Kickoff seed';
+    const body = 'More details? @{botName}';
+    writeConfig({ autoStartOnGroupJoinSeed: kickoff });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(config => registry.registerBot(config));
+    await store.updateBotCardPrefs('app_default', { groupJoinStatusCardBody: ` ${body} ` });
+    expect(store.getBotCardPrefs('app_default').groupJoinStatusCardBody).toBe(body);
+    expect(registry.loadBotConfigs()[0].groupJoinStatusCardBody).toBe(body);
+    await store.updateBotCardPrefs('app_default', { groupJoinStatusCardBody: ' ' });
+    expect(store.getBotCardPrefs('app_default').groupJoinStatusCardBody).toBe('');
+    expect(registry.loadBotConfigs()[0].groupJoinStatusCardBody).toBeUndefined();
+    expect(readConfig().autoStartOnGroupJoinSeed).toBe(kickoff);
+  });
+
   it('publishes recap revocation to live config before a queued card settlement', async () => {
     writeConfig({ replyCardRecap: true });
     const { registry, store, awaySummaryFocusRevocation } = await freshModules();

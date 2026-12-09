@@ -15,8 +15,9 @@ export function isGroupJoinStatusTurn(
 
 function renderStatus(ds: DaemonSession, status: Parameters<typeof buildGroupJoinStatusCard>[1]): string {
   const locale = localeForBot(ds.larkAppId);
-  const name = effectiveBotDisplayName(getBot(ds.larkAppId), t('card.group_join.assistant', undefined, locale));
-  return buildGroupJoinStatusCard(name, status, locale);
+  const bot = getBot(ds.larkAppId);
+  const name = effectiveBotDisplayName(bot, t('card.group_join.assistant', undefined, locale));
+  return buildGroupJoinStatusCard(name, status, locale, bot.config.groupJoinStatusCardBody);
 }
 
 export function publishGroupJoinStatus(ds: DaemonSession, turnId: string | undefined): void {

@@ -463,7 +463,10 @@ export function buildGroupJoinStatusCard(
   botName: string,
   status: 'working' | 'completed' | 'incomplete',
   locale?: Locale,
+  customBody?: string,
 ): string {
+  const body = customBody || t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
+    undefined, locale);
   return JSON.stringify(wideCard({
     header: cardHeader(t(`card.group_join.${status}`, undefined, locale),
       status === 'working' ? 'blue' : status === 'completed' ? 'green' : 'grey'),
@@ -471,8 +474,7 @@ export function buildGroupJoinStatusCard(
       tag: 'div',
       text: {
         tag: 'plain_text',
-        content: t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
-          { botName }, locale),
+        content: body.replaceAll('{botName}', () => botName),
       },
     }],
     extraConfig: { update_multi: true },
