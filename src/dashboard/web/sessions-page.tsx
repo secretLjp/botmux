@@ -52,6 +52,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import { dashboardLoginHref } from './auth-login.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
@@ -217,6 +218,17 @@ export function useSessionHistoryState() {
       try {
         const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
         if (requestGenRef.current !== seq) return;
+        if (r.status === 401 || r.status === 403) {
+          const accessError: HistoryState['accessError'] = r.status === 403 || r.headers.get('x-botmux-auth-scope') === 'workbench'
+            ? { kind: 'forbidden' }
+            : {
+              kind: 'sign-in',
+              loginUrl: dashboardLoginHref(r.headers.get('x-botmux-login-url') ?? undefined,
+                `#/sessions?history=${encodeURIComponent(row.sessionId)}`),
+            };
+          setHistoryState({ sessionId: row.sessionId, loading: false, messages: [], accessError });
+          return;
+        }
         const body = await r.json().catch(() => ({}));
         if (requestGenRef.current !== seq) return;
         if (!r.ok || body?.ok === false) {
@@ -1413,7 +1425,19 @@ export function HistoryModal(props: {
                 ) : null}
               </div>
             ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
+            {props.state.accessError ? (
+              <div className="history-error" role="status">
+                {props.state.accessError.kind === 'forbidden' ? t('sessions.history.forbidden') : (
+                  <>
+                    <strong>{t('sessions.history.signIn')}</strong>
+                    {props.state.accessError.loginUrl
+                      ? <p><a className="auth-login-link primary" href={props.state.accessError.loginUrl} target="_top" rel="noopener">{t('sessions.history.openSignIn')}</a></p>
+                      : <p>{t('sessions.history.localSignIn')}</p>}
+                  </>
+                )}
+              </div>
+            ) : null}
+            {!props.state.loading && !props.state.error && !props.state.accessError && props.state.messages.length === 0 ? (
               <div className="history-error">
                 {props.state.hasMore && props.onLoadMore ? (
                   <div className="fh-load-more-bar">
@@ -1448,7 +1472,7 @@ export function HistoryModal(props: {
               />
             ) : null}
           </div>
-          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
+          {props.footer && !props.state.accessError ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -2792,7 +2816,8 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
+    ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
