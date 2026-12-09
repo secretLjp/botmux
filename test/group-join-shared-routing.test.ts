@@ -858,7 +858,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     );
   });
 
-  it.each(['chat', 'shared', 'new-topic'] as const)('the opted-in %s join posts one prompt-free status card and updates it in place', async replyMode => {
+  it.each(['chat', 'chat-topic', 'latest-message'] as const)('the opted-in %s join posts one prompt-free status card and updates it in place', async replyMode => {
     const { daemon, registry } = modules;
     const botName = 'Test Assistant & Team';
     const internalPrompt = 'PRIVATE_BOOTSTRAP_PROMPT';
@@ -871,9 +871,16 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
       larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', displayName: botName,
       allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
       autoStartOnGroupJoinPrompt: internalPrompt, defaultWorkingDir: tempDir(`status-${replyMode}`),
-      regularGroupReplyMode: replyMode, disableStreamingCard: true,
+      regularGroupReplyMode: replyMode === 'latest-message' ? 'shared' : replyMode, disableStreamingCard: true,
+      ...(replyMode === 'latest-message' ? { autoStartOnGroupJoinAnchor: 'latest-message' } : {}),
       groupJoinStatusCardBody: replyMode === 'chat' ? customBody : undefined,
     });
+    const existingRoot = 'om_existing_opening_context';
+    if (replyMode === 'latest-message') {
+      mocks.listChatMessages.mockResolvedValueOnce([{
+        message_id: existingRoot, msg_type: 'text', create_time: '1700000000000',
+      }]);
+    }
 
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
     const [ds, input, { turnId }] = mocks.forkWorker.mock.calls[0];
@@ -887,7 +894,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     const [startCard] = [...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls]
       .filter(call => call[3] === 'interactive');
     expect(startCard).toBeDefined();
-    expect(startCard?.[1]).toBe(replyMode === 'chat' ? chatId : 'om_join_seed');
+    expect(startCard?.[1]).toBe(replyMode === 'latest-message' ? existingRoot : chatId);
     expect(JSON.parse(startCard![2]).elements[0].text).toMatchObject({
       tag: 'plain_text',
       content: replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`),
@@ -900,12 +907,35 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
     await settleGroupJoinStatus(ds, turnId, 'completed');
     expect(mocks.updateMessage).toHaveBeenCalledOnce();
     const [, messageId, completedCard] = mocks.updateMessage.mock.calls[0];
-    expect(messageId).toBe(replyMode === 'chat' ? 'om_join_seed' : 'om_reply');
+    expect(messageId).toBe(replyMode === 'latest-message' ? 'om_reply' : 'om_join_seed');
     expect(JSON.parse(completedCard).header.template).toBe('green');
     expect(JSON.parse(completedCard).elements[0].text.content)
       .toEqual(replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`));
     expect(completedCard).not.toContain(internalPrompt);
     expect([...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls].filter(call => call[3] === 'interactive')).toHaveLength(1);
+  });
+
+  it.each(['shared', 'new-topic', 'topic-group'] as const)('preserves the %s join seed without adding a special status card', async mode => {
+    const { daemon, registry } = modules;
+    const appId = `app_join_preserved_${mode}`;
+    const chatId = `oc_join_preserved_${mode}`;
+    const seed = 'Existing custom kickoff text';
+    registry.registerBot({
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
+      autoStartOnGroupJoinSeed: seed, defaultWorkingDir: tempDir(`preserved-${mode}`),
+      regularGroupReplyMode: mode === 'topic-group' ? 'chat' : mode,
+    });
+    if (mode === 'topic-group') {
+      mocks.getChatContext.mockImplementationOnce(async () => ({
+        chatId, name: 'Topic group', description: '', mode: 'topic', fetchStatus: 'ok',
+      }));
+    }
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    expect(mocks.sendMessage).toHaveBeenCalledExactlyOnceWith(appId, chatId, seed, 'text');
+    const [ds] = mocks.forkWorker.mock.calls[0];
+    expect(ds.groupJoinStatusCard).toBeUndefined();
   });
 
   it('等待仓库选择时把卡片和延迟首轮留在同一个话题', async () => {

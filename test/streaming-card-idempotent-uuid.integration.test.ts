@@ -42,7 +42,9 @@ import {
   postTurnStartingCard,
   scheduleCardPatch,
   setActiveSessionsRegistry,
+  streamingCardDisabled,
 } from '../src/core/worker-pool.js';
+import { publishGroupJoinStatus, settleGroupJoinStatus } from '../src/core/group-join-status-card.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
@@ -359,6 +361,46 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     rmSync(home, { recursive: true, force: true });
     vi.unstubAllEnvs();
     __testOnly_resetLarkGate();
+  });
+
+  it.each([false, true])('replaces only the join status card and respects regular card settings on the next turn (disabled=%s)', async disableStreamingCard => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      replyCardMode: 'legacy', groupJoinStatusCard: true, disableStreamingCard,
+    });
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    const joinTurn = 'join_opening';
+    ds.groupJoinStatusCard = { turnId: joinTurn };
+    ds.currentTurnId = joinTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = joinTurn;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+
+    publishGroupJoinStatus(ds, joinTurn);
+    expect(await postTurnStartingCard(ds, sessionReply, joinTurn)).toBe(false);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: joinTurn });
+    worker.emit('message', { type: 'screen_update', content: 'running', status: 'working', turnId: joinTurn });
+    await flush();
+    expect(streamingCardDisabled(ds, joinTurn)).toBe(disableStreamingCard);
+    expect(sim.liveMessages()).toHaveLength(1);
+    const [joinCard] = sim.liveMessages();
+    expect(joinCard?.destination).toBe(CHAT);
+    expect(extractCardNonce(joinCard!.content)).toBeUndefined();
+    await settleGroupJoinStatus(ds, joinTurn, 'completed');
+    expect(sim.patches.map(patch => patch.messageId)).toEqual([joinCard!.messageId]);
+
+    const nextTurn = 'om_user_followup';
+    ds.currentTurnId = nextTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = nextTurn;
+    ds.streamCardTurnGeneration = 2;
+    expect(await postTurnStartingCard(ds, sessionReply, nextTurn)).toBe(!disableStreamingCard);
+    await flush();
+    const regularCards = sim.liveMessages().filter(card => extractCardNonce(card.content));
+    expect(regularCards).toHaveLength(disableStreamingCard ? 0 : 1);
+    expect(sim.liveMessages().map(card => card.messageId)).toContain(joinCard!.messageId);
   });
 
   it('reuses one per-turn uuid and card_nonce across postTurnStartingCard and 3 screen_update retries under HTTP 500 code=2200, reconciles stale body via PATCH, and rotates/recalls on next turn', async () => {
