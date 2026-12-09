@@ -45,6 +45,7 @@ import {
   streamingCardDisabled,
 } from '../src/core/worker-pool.js';
 import { publishGroupJoinStatus, settleGroupJoinStatus } from '../src/core/group-join-status-card.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
@@ -366,7 +367,18 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
   it.each([false, true])('replaces only the join status card and respects regular card settings on the next turn (disabled=%s)', async disableStreamingCard => {
     registerBot({
       larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
-      replyCardMode: 'legacy', groupJoinStatusCard: true, disableStreamingCard,
+      replyCardMode: 'legacy', replyDelivery: 'send', cotEnabled: true,
+      groupJoinStatusCard: true, disableStreamingCard,
+    });
+    const request = mocks.request.getMockImplementation()!;
+    let thinkingPosts = 0;
+    mocks.request.mockImplementation(async input => {
+      if (input.url !== '/open-apis/im/v1/message_cot') return request(input);
+      if (input.method === 'POST') {
+        thinkingPosts++;
+        return { code: 0, data: { cot_id: 'cot_next', message_id: 'om_cot_next' } };
+      }
+      return { code: 0 };
     });
     const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
     const worker = createFakeWorker();
@@ -376,12 +388,18 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     ds.currentTurnId = joinTurn;
     ds.streamCardPending = true;
     ds.streamCardPendingTurnId = joinTurn;
+    beginReplyTargetTurn(ds, undefined, joinTurn, undefined, { synthetic: true });
     setupWorkerHandlers(ds, worker as any, undefined, 1);
 
     publishGroupJoinStatus(ds, joinTurn);
     expect(await postTurnStartingCard(ds, sessionReply, joinTurn)).toBe(false);
     worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: joinTurn });
     worker.emit('message', { type: 'screen_update', content: 'running', status: 'working', turnId: joinTurn });
+    const emitThinking = (turnId: string) => worker.emit('message', {
+      type: 'thinking_update', sessionId: ds.session.sessionId, turnId,
+      entries: [{ kind: 'thinking', text: 'Checking the example' }],
+    });
+    emitThinking(joinTurn);
     await flush();
     expect(streamingCardDisabled(ds, joinTurn)).toBe(disableStreamingCard);
     expect(sim.liveMessages()).toHaveLength(1);
@@ -389,6 +407,13 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(joinCard?.destination).toBe(CHAT);
     expect(extractCardNonce(joinCard!.content)).toBeUndefined();
     await settleGroupJoinStatus(ds, joinTurn, 'completed');
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: joinTurn, status: 'completed',
+    });
+    await flush();
+    expect(ds.lastTurnTerminalTurnId).toBe(joinTurn);
+    expect(thinkingPosts).toBe(0);
+    expect(sim.liveMessages().map(card => card.messageId)).toEqual([joinCard!.messageId]);
     expect(sim.patches.map(patch => patch.messageId)).toEqual([joinCard!.messageId]);
 
     const nextTurn = 'om_user_followup';
@@ -397,7 +422,9 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     ds.streamCardPendingTurnId = nextTurn;
     ds.streamCardTurnGeneration = 2;
     expect(await postTurnStartingCard(ds, sessionReply, nextTurn)).toBe(!disableStreamingCard);
+    emitThinking(nextTurn);
     await flush();
+    expect(thinkingPosts).toBe(1);
     const regularCards = sim.liveMessages().filter(card => extractCardNonce(card.content));
     expect(regularCards).toHaveLength(disableStreamingCard ? 0 : 1);
     expect(sim.liveMessages().map(card => card.messageId)).toContain(joinCard!.messageId);

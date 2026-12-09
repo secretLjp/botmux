@@ -37848,6 +37848,8 @@ function setupWorkerHandlers(
                 + `no standard reply card (carrier=${carrier ? carrier.kind : 'none'})`);
             }
 
+            if ((kind === 'completed' || kind === 'silent') && isGroupJoinStatusTurn(ds, msg.turnId)) return undefined;
+
             // With no explicit/fallback body, the live streaming card is
             // already the last visible carrier. Keep the thread quiet and
             // render the terminal wording there. CARD_POSTING_SENTINEL is
