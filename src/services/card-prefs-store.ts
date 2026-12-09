@@ -178,6 +178,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   autoStartOnGroupJoinPrompt: string;
   /** 主动开工 — 场景① custom join seed message ('' = built-in i18n text). */
   autoStartOnGroupJoinSeed: string;
+  groupJoinStatusCard: boolean;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
@@ -256,6 +257,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: c.autoStartOnGroupJoin === true,
       autoStartOnGroupJoinPrompt: typeof c.autoStartOnGroupJoinPrompt === 'string' ? c.autoStartOnGroupJoinPrompt : '',
       autoStartOnGroupJoinSeed: typeof c.autoStartOnGroupJoinSeed === 'string' ? c.autoStartOnGroupJoinSeed : '',
+      groupJoinStatusCard: c.groupJoinStatusCard === true,
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
@@ -316,6 +318,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: false,
       autoStartOnGroupJoinPrompt: '',
       autoStartOnGroupJoinSeed: '',
+      groupJoinStatusCard: false,
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
@@ -509,6 +512,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnGroupJoin', patch.autoStartOnGroupJoin);
     applyStr(entry, 'autoStartOnGroupJoinPrompt', patch.autoStartOnGroupJoinPrompt);
     applyStr(entry, 'autoStartOnGroupJoinSeed', patch.autoStartOnGroupJoinSeed);
+    apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
@@ -583,6 +587,7 @@ async function updateBotCardPrefsInternal(
         autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true,
         autoStartOnGroupJoinPrompt: typeof entry.autoStartOnGroupJoinPrompt === 'string' ? entry.autoStartOnGroupJoinPrompt : '',
         autoStartOnGroupJoinSeed: typeof entry.autoStartOnGroupJoinSeed === 'string' ? entry.autoStartOnGroupJoinSeed : '',
+        groupJoinStatusCard: entry.groupJoinStatusCard === true,
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
@@ -744,6 +749,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.autoStartOnGroupJoinSeed !== undefined) {
     bot.config.autoStartOnGroupJoinSeed = patch.autoStartOnGroupJoinSeed.trim() ? patch.autoStartOnGroupJoinSeed : undefined;
+  }
+  if (patch.groupJoinStatusCard !== undefined) {
+    bot.config.groupJoinStatusCard = patch.groupJoinStatusCard || undefined;
   }
   if (patch.autoStartExcludedChats !== undefined) bot.config.autoStartExcludedChats = patch.autoStartExcludedChats;
   if (patch.autoStartOnNewTopic !== undefined) {

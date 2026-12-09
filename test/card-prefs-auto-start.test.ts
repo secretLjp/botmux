@@ -86,6 +86,19 @@ describe('card-prefs store — 主动开工 fields', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  it('round-trips the initial status card independently of regular status cards', async () => {
+    writeConfig({ autoStartOnGroupJoin: true, disableStreamingCard: true });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(config => registry.registerBot(config));
+    expect(store.getBotCardPrefs('app_default').groupJoinStatusCard).toBe(false);
+    expect(await store.updateBotCardPrefs('app_default', { groupJoinStatusCard: true }))
+      .toMatchObject({ ok: true, prefs: { groupJoinStatusCard: true, disableStreamingCard: true } });
+    expect(registry.loadBotConfigs()[0].groupJoinStatusCard).toBe(true);
+    expect(await store.updateBotCardPrefs('app_default', { groupJoinStatusCard: false }))
+      .toMatchObject({ ok: true, prefs: { groupJoinStatusCard: false, autoStartOnGroupJoin: true } });
+    expect(readConfig().groupJoinStatusCard).toBeUndefined();
+  });
+
   it('publishes recap revocation to live config before a queued card settlement', async () => {
     writeConfig({ replyCardRecap: true });
     const { registry, store, awaySummaryFocusRevocation } = await freshModules();

@@ -22,6 +22,7 @@ import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
+import { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus } from './group-join-status-card.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -3001,6 +3002,7 @@ export function isResumeRecoveryPlaceholder(ds: DaemonSession): boolean {
 // takes effect without a daemon restart. The `/card` command can override it
 // per-session via `ds.streamingCardForced` (manually summon a live card).
 export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
+  if (isGroupJoinStatusTurn(ds, turnId)) return true;
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session)) return true;
@@ -28170,6 +28172,7 @@ function forkWorkerPrepared(
   } catch (err) {
     logger.error(`[${t}] Failed to record attached worker ownership: ${err instanceof Error ? err.message : String(err)}`);
   }
+  publishGroupJoinStatus(ds, initMsg.turnId);
   reportAdmission('accepted');
   return true;
 }
@@ -33528,6 +33531,9 @@ function setupWorkerHandlers(
             turnId: msg.turnId,
             dispatchAttempt: msg.dispatchAttempt,
           });
+          if (prevStatus === 'working' || prevStatus === 'analyzing') {
+            void settleGroupJoinStatus(ds, screenTurnId, 'completed');
+          }
         }
         ds.awaySummaryPending = msg.awaySummaryPending === true;
         // Worker observations, so stale frames carry facts as truly as live ones.

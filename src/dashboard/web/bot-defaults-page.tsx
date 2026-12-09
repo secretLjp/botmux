@@ -877,6 +877,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     botToBotSameDir: body.botToBotSameDir,
     autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: body.autoStartOnGroupJoin,
+    groupJoinStatusCard: body.groupJoinStatusCard,
     autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
@@ -7243,6 +7244,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
   const [onJoin, setOnJoin] = useState(bot.autoStartOnGroupJoin === true);
+  const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
@@ -7259,6 +7261,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
     setOnJoin(bot.autoStartOnGroupJoin === true);
+    setJoinStatusCard(bot.groupJoinStatusCard === true);
     setOnTopic(bot.autoStartOnNewTopic === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -7269,6 +7272,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
     bot.autoStartOnGroupJoin,
+    bot.groupJoinStatusCard,
     bot.autoStartOnGroupJoinPrompt,
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
@@ -7323,6 +7327,17 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
         onChange={checked => {
           setOnJoin(checked);
           void savePatch({ autoStartOnGroupJoin: checked }, 'join');
+        }}
+      />
+      <ToggleRow
+        checked={joinStatusCard}
+        disabled={busy === 'joinStatusCard'}
+        dataAction="toggle-group-join-status-card"
+        title={tr('botDefaults.groupJoinStatusCard')}
+        help={tr('botDefaults.groupJoinStatusCardHelp')}
+        onChange={checked => {
+          setJoinStatusCard(checked);
+          void savePatch({ groupJoinStatusCard: checked }, 'joinStatusCard');
         }}
       />
       <div className="bd-row">

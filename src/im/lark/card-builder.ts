@@ -459,6 +459,26 @@ export function getCliDisplayName(cliId: CliId): string {
   return CLI_DISPLAY_NAMES[cliId] ?? cliId;
 }
 
+export function buildGroupJoinStatusCard(
+  botName: string,
+  status: 'working' | 'completed' | 'incomplete',
+  locale?: Locale,
+): string {
+  return JSON.stringify(wideCard({
+    header: cardHeader(t(`card.group_join.${status}`, undefined, locale),
+      status === 'working' ? 'blue' : status === 'completed' ? 'green' : 'grey'),
+    elements: [{
+      tag: 'div',
+      text: {
+        tag: 'plain_text',
+        content: t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
+          { botName }, locale),
+      },
+    }],
+    extraConfig: { update_multi: true },
+  }));
+}
+
 /** Escape Lark markdown special characters in user-controlled strings.
  *  `<`/`>` are escaped too so an attacker-controlled name (e.g. a foreign
  *  bot's app name surfaced in the grant card) cannot inject a literal

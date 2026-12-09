@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   replyMessage: vi.fn(async () => 'om_reply'),
   scanMultipleProjects: vi.fn(() => [] as Array<{ name: string; path: string; type: 'repo' | 'worktree'; branch: string }>),
   sendMessage: vi.fn(async () => 'om_join_seed'),
+  updateMessage: vi.fn<(appId: string, messageId: string, card: string) => Promise<void>>(async () => undefined),
 }));
 
 vi.mock('../src/core/ask-broker.js', async () => ({
@@ -59,6 +60,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     listChatMessages: mocks.listChatMessages,
     replyMessage: mocks.replyMessage,
     sendMessage: mocks.sendMessage,
+    updateMessage: mocks.updateMessage,
   };
 });
 
@@ -842,6 +844,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
 
     const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
     expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(ds?.groupJoinStatusCard).toBeUndefined();
     expect(ds?.scope).toBe('chat');
     expect(ds?.session.currentReplyTarget).toBeUndefined();
     // 平铺 chat 没有用户消息可锚定，首轮携带 daemon-owned 合成 turn id（join_ 前缀），
@@ -853,6 +856,51 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
       expect.objectContaining({ turnId: expect.stringMatching(/^join_/) }),
       expect.any(Object),
     );
+  });
+
+  it.each(['chat', 'shared', 'new-topic'] as const)('the opted-in %s join posts one prompt-free status card and updates it in place', async replyMode => {
+    const { daemon, registry } = modules;
+    const botName = 'Test Assistant & Team';
+    const internalPrompt = 'PRIVATE_BOOTSTRAP_PROMPT';
+    const appId = `app_join_status_${replyMode}`;
+    const chatId = `oc_join_status_${replyMode}`;
+    const { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus } =
+      await import('../src/core/group-join-status-card.js');
+    registry.registerBot({
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', displayName: botName,
+      allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
+      autoStartOnGroupJoinPrompt: internalPrompt, defaultWorkingDir: tempDir(`status-${replyMode}`),
+      regularGroupReplyMode: replyMode, disableStreamingCard: true,
+    });
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const [ds, input, { turnId }] = mocks.forkWorker.mock.calls[0];
+    expect(input.content).toContain(internalPrompt);
+    expect(ds.session.title).not.toContain(internalPrompt);
+    expect(isGroupJoinStatusTurn(ds, turnId)).toBe(true);
+    expect(isGroupJoinStatusTurn(ds, 'om_later_mention')).toBe(false);
+
+    publishGroupJoinStatus(ds, turnId);
+    publishGroupJoinStatus(ds, turnId);
+    const [startCard] = [...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls]
+      .filter(call => call[3] === 'interactive');
+    expect(startCard).toBeDefined();
+    expect(startCard?.[1]).toBe(replyMode === 'chat' ? chatId : 'om_join_seed');
+    expect(JSON.parse(startCard![2]).elements[0].text).toMatchObject({
+      tag: 'plain_text', content: expect.stringContaining(botName),
+    });
+    expect(startCard![2]).not.toContain(internalPrompt);
+
+    await settleGroupJoinStatus(ds, 'om_later_mention', 'completed');
+    expect(mocks.updateMessage).not.toHaveBeenCalled();
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(mocks.updateMessage).toHaveBeenCalledOnce();
+    const [, messageId, completedCard] = mocks.updateMessage.mock.calls[0];
+    expect(messageId).toBe(replyMode === 'chat' ? 'om_join_seed' : 'om_reply');
+    expect(JSON.parse(completedCard).header.template).toBe('green');
+    expect(completedCard).not.toContain(internalPrompt);
+    expect([...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls].filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 
   it('等待仓库选择时把卡片和延迟首轮留在同一个话题', async () => {
