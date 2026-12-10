@@ -7779,7 +7779,8 @@ const server = createServer(async (req, res) => {
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
       const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor || coManager ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
-      if (coManager && !authed && op !== 'open' && op !== 'append') return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const historyOnly = coManager && !authed;
+      if (historyOnly && op !== 'open' && op !== 'append') return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const privateAppend = op === 'append' && coManager && allowPublish !== true;
       if (!allowOwnerActor && !privateAppend && (op === 'append' || op === 'guide' || op === 'publish-answer')) {
         return jsonRes(res, 403, { error: '需要后台管理员身份' });
@@ -7788,7 +7789,8 @@ const server = createServer(async (req, res) => {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish,
           ...(operatorUnionId && !authed ? { operatorUnionId } : {}),
-          ...(privateAppend ? { coManager: { unionId: requestIdentity.principalUnionId } } : {}),
+          ...(historyOnly ? { historyOnly } : {}),
+          ...(historyOnly || privateAppend ? { coManager: { unionId: requestIdentity.principalUnionId } } : {}),
         }),
       });
       res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -7835,12 +7837,14 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const mid = decodeURIComponent(m[2]);
       const rkey = decodeURIComponent(m[3]);
-      if (mid.startsWith('duty-image-') && !allowOwnerActor && !coManager) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const guidanceMedia = mid.startsWith('duty-image-');
+      if (guidanceMedia && !allowOwnerActor && !coManager) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const mediaQuery = guidanceMedia ? (coManager ? '?historyOnly=1' : '') : url.search;
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(
         owner,
-        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search ?? ''}`,
+        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${mediaQuery}`,
         { method: 'GET' },
       );
       const body = Buffer.from(await upstream.arrayBuffer());
