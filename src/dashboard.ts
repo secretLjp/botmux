@@ -7785,7 +7785,8 @@ const server = createServer(async (req, res) => {
       if (!allowOwnerActor && !privateAppend && (op === 'append' || op === 'guide' || op === 'publish-answer')) {
         return jsonRes(res, 403, { error: '需要后台管理员身份' });
       }
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
+      const guidanceRoute = historyOnly || privateAppend ? 'private-guidance-v2' : 'private-guidance';
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/${guidanceRoute}`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish,
           ...(operatorUnionId && !authed ? { operatorUnionId } : {}),
@@ -7839,12 +7840,13 @@ const server = createServer(async (req, res) => {
       const rkey = decodeURIComponent(m[3]);
       const guidanceMedia = mid.startsWith('duty-image-');
       if (guidanceMedia && !allowOwnerActor && !coManager) return jsonRes(res, 403, { error: '需要后台管理员身份' });
-      const mediaQuery = guidanceMedia ? (coManager ? '?historyOnly=1' : '') : url.search;
+      const mediaRoute = guidanceMedia && coManager ? 'private-history-media' : 'media';
+      const mediaQuery = guidanceMedia ? '' : url.search;
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(
         owner,
-        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${mediaQuery}`,
+        `/api/sessions/${encodeURIComponent(sid)}/${mediaRoute}/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${mediaQuery}`,
         { method: 'GET' },
       );
       const body = Buffer.from(await upstream.arrayBuffer());
