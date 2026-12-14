@@ -891,6 +891,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: body.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: body.sessionHistoryLinkInCard ?? bot.sessionHistoryLinkInCard,
     goalStatusCard: body.goalStatusCard,
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
@@ -912,6 +913,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     botToBotSameDir: body.botToBotSameDir,
     autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: body.autoStartOnGroupJoin,
+    groupJoinStatusCard: body.groupJoinStatusCard,
+    groupJoinStatusCardBody: body.groupJoinStatusCardBody,
     autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
@@ -8393,6 +8396,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
   const [onJoin, setOnJoin] = useState(bot.autoStartOnGroupJoin === true);
+  const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
+  const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
@@ -8409,6 +8414,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
     setOnJoin(bot.autoStartOnGroupJoin === true);
+    setJoinStatusCard(bot.groupJoinStatusCard === true);
+    setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -8419,6 +8426,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
     bot.autoStartOnGroupJoin,
+    bot.groupJoinStatusCard,
+    bot.groupJoinStatusCardBody,
     bot.autoStartOnGroupJoinPrompt,
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
@@ -8475,6 +8484,36 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     />
   </>;
   const greeting = <>
+    <ToggleRow
+      checked={joinStatusCard}
+      disabled={busy === 'joinStatusCard'}
+      dataAction="toggle-group-join-status-card"
+      title={tr('botDefaults.groupJoinStatusCard')}
+      help={tr('botDefaults.groupJoinStatusCardHelp')}
+      onChange={checked => {
+        setJoinStatusCard(checked);
+        void savePatch({ groupJoinStatusCard: checked }, 'joinStatusCard');
+      }}
+    />
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.groupJoinStatusCardBodyHelp')}>{tr('botDefaults.groupJoinStatusCardBody')}</FieldTitle>
+        <textarea
+          data-input="groupJoinStatusCardBody"
+          rows={2}
+          placeholder={bot.groupJoinStatusCardBodyDefault}
+          value={joinStatusCardBody}
+          onChange={event => setJoinStatusCardBody(event.currentTarget.value)}
+        />
+      </label>
+      <div className="actions">
+        <button type="button" data-action="save-group-join-status-card-body" disabled={busy === 'joinStatusCardBody'}
+          onClick={() => void savePatch({ groupJoinStatusCardBody: joinStatusCardBody }, 'joinStatusCardBody')}>
+          {tr('botDefaults.save')}
+        </button>
+        {statusKey === 'joinStatusCardBody' && <StatusSpan status={status} />}
+      </div>
+    </div>
     <div className="bd-row">
       <label>
         <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
@@ -8564,7 +8603,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
@@ -11214,6 +11253,14 @@ export function CardBehaviorSection(props: {
                 void savePatch({ writableTerminalLinkInCard: checked }, 'writable', () => setWritableLink(previous));
               }}
             />
+            {providerOf(bot) === 'lark' && <ToggleRow
+              checked={bot.sessionHistoryLinkInCard === true}
+              disabled={busy !== null}
+              dataAction="toggle-session-history-link"
+              title={tr('botDefaults.sessionHistoryLink')}
+              help={tr('botDefaults.sessionHistoryLinkHelp')}
+              onChange={checked => void savePatch({ sessionHistoryLinkInCard: checked }, 'session-history-link')}
+            />}
             <ToggleRow
               checked={replyActions}
               disabled={busy !== null}

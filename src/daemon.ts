@@ -38,6 +38,8 @@ import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
+import { settleGroupJoinStatus } from './core/group-join-status-card.js';
+import { streamingCardSession } from './core/session-history-link.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
@@ -8439,7 +8441,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
     const previousIdleLabel = idleCardLabel(ds);
     const frozenCard = buildStreamingCard(
-      ds.session.sessionId, sessionAnchorId(ds), readUrl, prevTitle,
+      streamingCardSession(ds), sessionAnchorId(ds), readUrl, prevTitle,
       ds.lastScreenContent ?? '', previousStatus, effectiveCliId,
       prevMode, ds.streamCardNonce, ds.currentImageKey,
       !!ds.adoptedFrom, false, localeForBot(ds.larkAppId), previousUsageLimit,
@@ -33445,15 +33447,9 @@ async function handleBotAdded(
     }
 
     const promptBody = opts?.forcePrompt ?? resolveGroupJoinPrompt(botCfg.autoStartOnGroupJoinPrompt, localeForBot(larkAppId));
-    const title = ((opts?.forcePrompt ?? botCfg.autoStartOnGroupJoinPrompt?.trim())
-      || tr('daemon.auto_start_join_title', undefined, localeForBot(larkAppId))).substring(0, 50);
     // 入群 seed 消息文案：bot 配置了 autoStartOnGroupJoinSeed 用之，否则回退内置 i18n。
     const joinSeedText = botCfg.autoStartOnGroupJoinSeed?.trim()
       || tr('daemon.auto_start_join_seed', undefined, localeForBot(larkAppId));
-    // Ordinary group joins always carry a task. Explicit forcePrompt='' (e.g.
-    // meeting prewarm) still bypasses that default; Codex App uses the localized
-    // title only for its non-blank visible sidecar in that forced-empty path.
-    const codexAppText = promptBody || title;
 
     // Pick scope + anchor. 话题群 或 普通群 new-topic 模式 → seed a topic and
     // anchor thread-scope there；其余普通群 → chat-scope anchored at chatId。
@@ -33502,6 +33498,17 @@ async function handleBotAdded(
     const needsSharedReply = mode === 'group'
       && regularGroupMode === 'shared'
       && scope === 'chat';
+    const showJoinStatusCard = !forced && botCfg.groupJoinStatusCard === true
+      && !opensOwnTopic && !needsSharedReply
+      && larkTransportEnabled({ chatId, apiOnly: botCfg.apiOnly });
+    const locale = localeForBot(larkAppId);
+    const title = showJoinStatusCard ? tr('card.group_join.title', undefined, locale)
+      : ((opts?.forcePrompt ?? botCfg.autoStartOnGroupJoinPrompt?.trim())
+        || tr('daemon.auto_start_join_title', undefined, locale)).substring(0, 50);
+    // Ordinary group joins always carry a task. Explicit forcePrompt='' (e.g.
+    // meeting prewarm) still bypasses that default; Codex App uses the localized
+    // title only for its non-blank visible sidecar in that forced-empty path.
+    const codexAppText = promptBody || title;
 
     const { pinnedWorkingDir, pinnedFromBotDefault } = await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
@@ -33546,6 +33553,7 @@ async function handleBotAdded(
       // 新建话题：session 刚创建、尚无 cliId / cliLaunchSnapshot（`/cli use` 只能在之后触发），bot 配置是唯一来源。
       pendingCodexAppText: isCodexAppCliId(botCfg.cliId) ? codexAppText : undefined,
       pendingChatContext: chatContext,
+      ...(showJoinStatusCard ? { groupJoinStatusCard: { turnId: joinTurnId } } : {}),
       ...(!forced && botCfg.autoStartOnGroupJoinGateRequired === true ? {
         pendingGroupJoinContext: {
           event: 'chat.bot_added' as const,
@@ -40557,6 +40565,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       workflowMainWake.onInputAccepted(ds.session.sessionId, turnId);
     },
     async onTurnTerminal(ds, terminal, context) {
+      if (ds.session.workerGeneration === context.workerGeneration) {
+        void settleGroupJoinStatus(ds, terminal.turnId, terminal.status === 'completed' ? 'completed' : 'incomplete');
+      }
       workflowMainWake.onTurnEnded(ds.session.sessionId, terminal.turnId);
       if((ds.session as sessionStore.InternalTaskSession).internalTask && ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
       const internalParentDeliveryPending = new InternalParentWaitStore(config.session.dataDir).ownsDelivery({

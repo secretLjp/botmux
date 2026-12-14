@@ -101,6 +101,8 @@ export interface UserBridgeComposerProps {
   /** Enables the in-shell private assistant mode when the session supports it. */
   assistantHistory?: AssistantHistory;
   assistantEnabled?: boolean;
+  assistantOwnerActions?: boolean;
+  preferAssistant?: boolean;
 }
 
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];
@@ -288,7 +290,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [attachments, setAttachments] = useState<PendingBridgeAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
-  const [mode, setMode] = useState<ComposerMode>('bridge');
+  const [mode, setMode] = useState<ComposerMode>(props.preferAssistant && assistantEnabled ? 'assistant' : 'bridge');
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [formatOpen, setFormatOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -393,7 +395,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setExpanded(false);
     setFormatOpen(false);
     setActivePanel(null);
-    setMode('bridge');
+    setMode(props.preferAssistant ? 'assistant' : 'bridge');
     setMentionQuery('');
     setMembers([]);
     setEmojiQuery('');
@@ -456,7 +458,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       controller.abort();
       clearRefreshTimers();
     };
-  }, [props.open, props.sessionId, platform, clearRefreshTimers, clearAttachments]);
+  }, [props.open, props.sessionId, props.preferAssistant, platform, clearRefreshTimers, clearAttachments]);
 
   const readyBridges = useMemo(
     () => (status?.bridges ?? []).filter(bridge => (
@@ -1153,7 +1155,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   if (!props.open || !props.sessionId) return null;
 
   const assistantFallback = assistantEnabled && props.assistantHistory
-    ? <AssistantComposer key={props.sessionId} history={props.assistantHistory} draft={assistantDraft} />
+    ? <AssistantComposer key={props.sessionId} history={props.assistantHistory} ownerActions={props.assistantOwnerActions === true} draft={assistantDraft} />
     : null;
   if (!status || !status.available || status.bridges.length === 0) return assistantFallback;
   if (sessionContext && sessionContext.supported === false) return assistantFallback;
@@ -1188,6 +1190,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const privateView = props.assistantHistory?.view;
   const showPrivateStatus = Boolean(
     assistantEnabled
+    && props.assistantOwnerActions
     && mode === 'bridge'
     && privateView?.active
     && ((privateView.active.queued ?? 0) > 0 || privateView.busy || privateView.active.question),
@@ -1252,7 +1255,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
             data-testid="assistant-mode-panel"
             hidden={mode !== 'assistant'}
           >
-            <AssistantEditor history={props.assistantHistory} embedded draft={assistantDraft} />
+            <AssistantEditor history={props.assistantHistory} ownerActions={props.assistantOwnerActions === true} embedded draft={assistantDraft} />
             <div className="ub-toolbar ub-assistant-mode-toolbar">{mode === 'assistant' ? modeSwitch : null}</div>
           </div>
         ) : null}

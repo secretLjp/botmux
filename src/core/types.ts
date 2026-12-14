@@ -480,6 +480,11 @@ export interface DaemonSession {
    *  chat metadata this is trusted routing context and cannot be reconstructed
    *  from group text. In-memory only; cleared with the opening buffers. */
   pendingGroupJoinContext?: GroupJoinContext;
+  groupJoinStatusCard?: {
+    turnId: string;
+    delivery?: Promise<string | undefined>;
+    settled?: true;
+  };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
    *  worktree setup delays the first fork. Never persisted or reconstructed. */
   pendingTrustedCaller?: TrustedCaller;
@@ -1356,8 +1361,8 @@ export interface DaemonSession {
     resolve: (text: string) => void;
     reject?: (err: Error) => void;
     createdAt?: number;
-    /** Duty turns arm their response budget when the worker actually starts
-     *  them, not while they sit behind another turn in the queue. */
+    /** Mark a duty turn active when its worker starts. Only synchronous callers
+     *  with a deadline also start a response timer. */
     start?: () => void;
     started?: boolean;
     /** The synchronous caller timed out, but the exact duty turn is still live;
