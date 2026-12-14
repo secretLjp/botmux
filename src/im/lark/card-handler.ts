@@ -2528,6 +2528,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return handleCompletionProposalAction(data, larkAppId, deps.completionProposalDeps);
   }
 
+  if (value?.action === 'knowledge_capture' || value?.action === 'knowledge_retry') {
+    if (!larkAppId || !operatorOpenId || !isBotAdmin(larkAppId, operatorOpenId)) {
+      return { toast: { type: 'warning', content: '仅 Bot 主人或协管可以收录' } };
+    }
+    const { handleCapture } = await import('../../services/knowledge-capture.js');
+    return handleCapture(larkAppId, operatorOpenId, cardMessageId ?? data.message_id, data.context?.open_chat_id, value);
+  }
+
   if (['feedback_custom_action', 'feedback_submit', 'feedback_reason', 'feedback_comment', 'skill_feedback_submit'].includes(value?.action ?? '') && larkAppId) {
     const { handleSkillFeedbackCardAction } = await import('./skill-feedback-card.js');
     const { getSkillFeedbackStore } = await import('../../services/skill-feedback-store.js');

@@ -12270,6 +12270,8 @@ import {
   type ReplyLayout,
 } from './im/lark/reply-card-style.js';
 import { buildFeedbackElement } from './im/lark/skill-feedback-card.js';
+import { attachCaptureButton } from './im/lark/knowledge-capture-card.js';
+import { captureEnabled } from './services/knowledge-capture-config.js';
 import { buildReplyCardActionOverflow } from './im/lark/reply-card-actions.js';
 import { buildCompletionProposalElement } from './im/lark/completion-proposal-card.js';
 import { composeFinalCardSections, customFinalCardError } from './im/lark/final-card-sections.js';
@@ -17752,6 +17754,7 @@ async function cmdSend(
     primarySentAtMs = sentAtMs;
     let messageId: string;
     let feedbackBaseCard: Record<string, unknown> | undefined;
+    let captureReply = false;
     let failedAttachments: { path: string; error: string }[] = [];
     let failedVideoAttachments: { path: string; coverPath: string; error: string }[] = [];
     // Message ids of the attachment messages themselves. Attachments go out as
@@ -17997,9 +18000,10 @@ async function cmdSend(
           && !overrideChatId && !sendInto
           && !(s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch'
             || process.env.BOTMUX_READ_ISOLATION === '1' || sandboxEnabled())
-          && sid && anchorId
-          && getBot(appId)?.config?.replyCardActions === true) {
-          replyCardMenu = buildReplyCardActionOverflow({
+          && sid && anchorId) {
+          captureReply = !!currentTurnId && !customReplyCard && !s.workflowNode && !s.headless
+            && captureEnabled(getBot(appId)?.config?.knowledgeCapture, s.chatType === 'p2p');
+          if (getBot(appId)?.config?.replyCardActions === true) replyCardMenu = buildReplyCardActionOverflow({
             larkAppId: appId,
             chatId: targetChatId,
             rootId: anchorId,
@@ -18044,7 +18048,7 @@ async function cmdSend(
       reportCardRenderDiagnostics(renderDiagnostics);
       if (!budget.fits) console.error(`botmux send: 卡片请求体约 ${budget.bytes} 字节，超过飞书 30KB 上限，可能被拒收`);
       const withOncall = withOncallGroup(JSON.stringify(canonicalCard));
-      const replyCardJson = withWorkflowEntry(withOncall);
+      const replyCardJson = withWorkflowEntry(captureReply ? attachCaptureButton(withOncall, localeForBot(appId) === 'en') : withOncall);
       if (feedbackBaseCard && oncallGroupCard) feedbackBaseCard = oncallGroupCard;
       if (feedbackBaseCard && replyCardJson !== withOncall) feedbackBaseCard = JSON.parse(replyCardJson);
       const replyStore = new TurnReplyCardStore(resolveDataDir());
@@ -18347,7 +18351,10 @@ async function cmdSend(
           // turn.completed webhooks are a completion concern, not a feedback
           // one: they must keep firing with the card turned off.
           webhookDestinations: feedbackWebhookDestinations,
-          context: { ...(resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) } : {}) },
+          context: {
+            ...(captureReply ? { capture: { start: Date.parse(s.createdAt), dm: s.chatType === 'p2p',
+              thread: s.scope === 'thread', input: deliveryTurnId } } : {}),
+            ...(resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) } : {}) },
         });
       } catch (error) {
         indexError = error;

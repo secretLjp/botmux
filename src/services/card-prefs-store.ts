@@ -206,6 +206,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   summaryMemory: boolean;
   /** Target path for summary memory. Relative paths resolve against the current project root. */
   summaryMemoryPath: string;
+  knowledgeCapture?: import('./knowledge-capture-config.js').KnowledgeCapture;
 }
 
 /** Current card prefs for a bot (`usageDisplay` defaults to 'streaming';
@@ -277,6 +278,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupMentionMode: c.regularGroupMentionMode === 'topic' || c.regularGroupMentionMode === 'never' || c.regularGroupMentionMode === 'ambient'
         ? c.regularGroupMentionMode : 'always',
       docSubscribeDefaultMode: c.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+      knowledgeCapture: c.knowledgeCapture,
       summaryMemory: c.summaryMemory === true,
       summaryMemoryPath: typeof c.summaryMemoryPath === 'string' && c.summaryMemoryPath.trim() ? c.summaryMemoryPath.trim() : 'summary.md',
     };
@@ -550,6 +552,7 @@ async function updateBotCardPrefsInternal(
     applyMode(entry, 'regularGroupReplyMode', patch.regularGroupReplyMode);
     applyMention(entry, 'regularGroupMentionMode', patch.regularGroupMentionMode);
     applyDocMode(entry, 'docSubscribeDefaultMode', patch.docSubscribeDefaultMode);
+    if (patch.knowledgeCapture) entry.knowledgeCapture = patch.knowledgeCapture;
     apply(entry, 'summaryMemory', patch.summaryMemory);
     applyStr(entry, 'summaryMemoryPath', patch.summaryMemoryPath);
     committedReactionEmojis = {
@@ -631,6 +634,7 @@ async function updateBotCardPrefsInternal(
           ? entry.regularGroupMentionMode
           : 'always',
         docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+        knowledgeCapture: entry.knowledgeCapture,
         summaryMemory: entry.summaryMemory === true,
         summaryMemoryPath: typeof entry.summaryMemoryPath === 'string' && entry.summaryMemoryPath.trim() ? entry.summaryMemoryPath.trim() : 'summary.md',
       },
@@ -830,6 +834,7 @@ async function updateBotCardPrefsInternal(
   if (patch.docSubscribeDefaultMode !== undefined) {
     bot.config.docSubscribeDefaultMode = patch.docSubscribeDefaultMode === 'all' ? 'all' : undefined;
   }
+  if (patch.knowledgeCapture) bot.config.knowledgeCapture = patch.knowledgeCapture;
   if (patch.summaryMemory !== undefined) {
     bot.config.summaryMemory = patch.summaryMemory || undefined;
   }

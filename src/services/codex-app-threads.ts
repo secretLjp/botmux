@@ -707,7 +707,7 @@ export async function generateCodexAppNextStep(
   }
 }
 
-async function generateIsolatedCodexText(
+export async function generateIsolatedCodexText(
   opts: Omit<GenerateCodexAppThreadTitleOptions, 'sourceText'>,
   prompt: string,
   developerInstructions: string,

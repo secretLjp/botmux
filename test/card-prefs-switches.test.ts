@@ -34,6 +34,17 @@ function createBotsFixture(prefix: string, bots: Record<string, unknown>[]) {
   return { path, read: () => JSON.parse(readFileSync(path, 'utf8')) };
 }
 
+it('persists knowledge capture across reload for the configured bot alone', async () => {
+  const { defaultCapture } = await import('../src/services/knowledge-capture-config.js');
+  createBotsFixture('capture-prefs-', ['cli_capture', 'cli_other'].map(larkAppId => ({ larkAppId, larkAppSecret: 'test', cliId: 'codex-app' })));
+  const knowledgeCapture = { ...defaultCapture, enabled: true };
+  expect((await updateBotCardPrefs('cli_capture', { knowledgeCapture })).ok).toBe(true);
+  expect(getBotCardPrefs('cli_capture').knowledgeCapture).toEqual(knowledgeCapture);
+  loadBotConfigs().forEach(registerBot);
+  expect(getBotCardPrefs('cli_capture').knowledgeCapture).toEqual(knowledgeCapture);
+  expect(getBotCardPrefs('cli_other').knowledgeCapture).toBeUndefined();
+});
+
 describe('bot-scoped browser approval preferences', () => {
   const browser = { enabled: true, family: 'edge', pluginRoot: '/tmp/example-browser-plugin' };
   const fixture = () => createBotsFixture('site-policy-store-', [

@@ -21,6 +21,7 @@ import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
+import { defaultCapture, parseCapture, type KnowledgeCapture } from '../../services/knowledge-capture-config.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
 import { botCliDisplayOptions, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
@@ -908,6 +909,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     senderTag: body.senderTag,
     senderTagHideEmail: body.senderTagHideEmail,
     hideLocalAddresses: body.hideLocalAddresses,
+    knowledgeCapture: body.knowledgeCapture ?? bot.knowledgeCapture,
     summaryMemory: body.summaryMemory,
     summaryMemoryPath: body.summaryMemoryPath,
     botToBotSameDir: body.botToBotSameDir,
@@ -2222,6 +2224,7 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('knowledge-capture')}><KnowledgeCaptureSection key={bot.larkAppId} bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSection {...sectionProps.feedback} {...feedbackProps} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -12005,6 +12008,64 @@ function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot 
       </div>
     </div>
   );
+}
+
+export function KnowledgeCaptureSection({ bot, patchBot }: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const [draft, setDraft] = useState(bot.knowledgeCapture ?? defaultCapture);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const change = (patch: Partial<KnowledgeCapture>) => {
+    setDraft({ ...draft, ...patch });
+    setStatus(null);
+  };
+  async function submit(checkCapture: boolean) {
+    const knowledgeCapture = parseCapture(draft);
+    if (!knowledgeCapture) return setStatus({ text: tr('botDefaults.captureInvalid') });
+    setBusy(true);
+    try {
+      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`, { knowledgeCapture, checkCapture });
+      if (!res.ok) throw new Error(res.body?.error);
+      if (!checkCapture) {
+        patchBot(bot.larkAppId, { knowledgeCapture });
+        setDraft(knowledgeCapture);
+      }
+      setStatus({ text: tr(checkCapture ? 'botDefaults.captureChecked' : 'botDefaults.cardPrefSaved') });
+    } catch (error) { setStatus({ text: '✗ ' + (error as Error).message }); }
+    finally { setBusy(false); }
+  }
+  return <section className="bd-section">
+    <h3 className="bd-section-title">{tr('botDefaults.knowledgeCapture')}</h3>
+    <div className="bd-row"><label><input type="checkbox" checked={draft.enabled} disabled={busy}
+      onChange={e => change({ enabled: e.currentTarget.checked })}/> {tr('botDefaults.captureEnable')}</label></div>
+    <p className="hint">{tr('botDefaults.captureHelp')}</p>
+    <fieldset disabled={busy} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(210px, 100%), 1fr))', gap: 12, border: 0, padding: 0, minWidth: 0 }}>
+      <label>{tr('botDefaults.captureChats')}
+        <select style={{width:'100%'}} value={draft.chats} onChange={e => change({ chats: e.currentTarget.value as KnowledgeCapture['chats'] })}>
+          <option value="all">{tr('botDefaults.captureAll')}</option><option value="p2p">{tr('botDefaults.captureDM')}</option><option value="group">{tr('botDefaults.captureGroup')}</option>
+        </select></label>
+      <label>{tr('botDefaults.captureScope')}
+        <select style={{width:'100%'}} value={draft.scope} onChange={e => change({ scope: e.currentTarget.value as KnowledgeCapture['scope'] })}>
+          <option value="turn">{tr('botDefaults.captureTurn')}</option><option value="related">{tr('botDefaults.captureRelated')}</option><option value="session">{tr('botDefaults.captureSession')}</option>
+        </select></label>
+      <label>{tr('botDefaults.captureName')}<input style={{width:'100%'}} value={draft.name} maxLength={80} onChange={e => change({ name: e.currentTarget.value })}/></label>
+      <label style={{gridColumn:'1 / -1'}}>{tr('botDefaults.capturePrompt')}
+        <textarea rows={4} style={{width:'100%'}} maxLength={8000} value={draft.prompt} onChange={e => change({ prompt: e.currentTarget.value })}/></label>
+      <label>{tr('botDefaults.captureDestination')}
+        <select style={{width:'100%'}} value={draft.destination} onChange={e => {
+          const destination = e.currentTarget.value as KnowledgeCapture['destination'];
+          change({ destination, target: bot.knowledgeCapture?.destination === destination ? bot.knowledgeCapture.target : destination === 'markdown' ? defaultCapture.target : '' });
+        }}><option value="markdown">Markdown</option><option value="docx">{tr('botDefaults.captureDoc')}</option></select></label>
+      <label style={{gridColumn:'1 / -1'}}>{tr('botDefaults.captureTarget')}
+        <input type="text" style={{width:'100%'}} value={draft.target} placeholder={draft.destination === 'docx' ? 'https://…/docx/…' : defaultCapture.target}
+          onChange={e => change({ target: e.currentTarget.value })}/></label>
+    </fieldset>
+    <div className="actions">
+      <button type="button" disabled={busy} onClick={() => void submit(true)}>{tr('botDefaults.captureCheck')}</button>
+      <button type="button" className="primary" disabled={busy} onClick={() => void submit(false)}>{tr('botDefaults.captureSave')}</button>
+      <StatusSpan status={status} attr={{ 'data-capture-status': '' }} />
+    </div>
+  </section>;
 }
 
 function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {

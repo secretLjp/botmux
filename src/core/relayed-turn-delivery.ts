@@ -44,6 +44,7 @@ export async function recordRelayedTurnDelivery(input: {
   store: Pick<CompatibleFeedbackStore, 'findDeliveryByPlatformMessage' | 'recordTurnDelivery'>;
   webhookDestinations?: FeedbackWebhookDestination[];
   teamId?: string;
+  capture?: boolean;
   feedback?: { policy: FeedbackPolicy; requesterSubjectId?: string };
 }): Promise<RelayedTurnDeliveryResult> {
   const { ds, body, store } = input;
@@ -93,7 +94,11 @@ export async function recordRelayedTurnDelivery(input: {
       requesterSubjectId: input.feedback.requesterSubjectId,
       baseCard: { schema: '2.0', body: { elements: [buildFeedbackElement(input.feedback.policy)] } },
     } : {}),
-    context: input.teamId ? { teamId: input.teamId } : {},
+    context: {
+      ...(input.teamId ? { teamId: input.teamId } : {}),
+      ...(input.capture ? { capture: { start: Date.parse(ds.session.createdAt), dm: ds.session.chatType === 'p2p',
+        thread: ds.session.scope === 'thread', input: turnId } } : {}),
+    },
   });
   return { ok: true, deliveryId: delivery.deliveryId, duplicate: false };
 }

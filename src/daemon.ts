@@ -41697,6 +41697,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
     }
     if (!cfg.apiOnly) startAdminUnionsPublisher(cfg.larkAppId);
+    // Capture recovery uses the resolved owner/co-owner open IDs.
+    if (!cfg.apiOnly && bot.config.knowledgeCapture?.enabled) {
+      const { recoverCaptures } = await import('./services/knowledge-capture.js');
+      recoverCaptures(cfg.larkAppId);
+    }
 
     // Resolve blockedUsers 黑名单（P1c）。复用 allowedUsers 同一套解析器与同一
     // sidecar（retainKeys 取两侧并集，见 resolveCacheRetainKeys）。与 allowed 块的
