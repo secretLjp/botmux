@@ -4,7 +4,8 @@ import { hasDutyPublishPermission } from '../src/utils/duty-turn.js';
 import type { Session } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { writeRoleReplyPrivately } from '../src/core/role-resolver.js';
-import { getActiveSessionsRegistry, publishDutyReply, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { closeSession, getActiveSessionsRegistry, publishDutyReply, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { decideDashboardAuth } from '../src/dashboard/auth.js';
 import { handlePrivateGuidance } from '../src/services/private-guidance-lark.js';
 import { dutyPublicationUuid } from '../src/services/duty-publication.js';
@@ -63,34 +64,6 @@ it('keeps internal turns off the group transport and publishes only the selected
   expect(publish.mock.calls).toEqual([[session.sessionId, 'answer for group', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
 });
 
-it('preserves existing guidance records when a co-manager opens or appends to private history', async () => {
-  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
-    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
-  const { call, open, dispatch, publish } = fixture(session);
-  dispatch.mockResolvedValue({ ok: true, output: { content: '{"answer":"staff only","draft":"unpublished draft"}' } });
-  await call({ op: 'ask', text: 'legacy correction', revision: (await open()).revision });
-  await vi.waitFor(async () => expect((await open()).turns[0]?.draft).toBe('unpublished draft'));
-  const coManager = { unionId: 'on_manager' };
-  const opened = await call({ op: 'open', coManager });
-  if (!('revision' in opened)) throw new Error('missing conversation');
-  expect(opened.canAgentPublish).toBe(false);
-  expect(opened.turns).toMatchObject([{ input: 'legacy correction', draft: 'unpublished draft' }]);
-  dispatch.mockResolvedValue({ ok: true, output: { content: 'private answer' } });
-  const appended = await call({ op: 'append', text: 'private question', revision: opened.revision, coManager });
-  if (!('revision' in appended)) throw new Error('missing conversation');
-  expect(appended.turns.map(turn => turn.input)).toEqual(['legacy correction', 'private question']);
-  await vi.waitFor(async () => {
-    const current = await call({ op: 'open', coManager });
-    if (!('revision' in current)) throw new Error('missing conversation');
-    expect(current.turns.map(turn => turn.answer)).toEqual(['staff only', 'private answer']);
-  });
-  expect((await open()).turns.map(turn => turn.draft)).toEqual(['unpublished draft', '']);
-  const [request, , options] = dispatch.mock.lastCall!;
-  expect(request.actor).toBeUndefined();
-  expect(options?.dashboardOperator).toEqual({ sender: undefined });
-  expect(publish).not.toHaveBeenCalled();
-});
-
 it('returns history replies to the operator and publishes exactly the earlier answer selected', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
@@ -145,6 +118,38 @@ it('keeps an accepted history turn running until its final arrives', async () =>
   expect(answered.turns[0]).toMatchObject({ answer: 'answer after the caller stopped waiting', answeredAt: expect.any(Number) });
   await call({ op: 'publish-answer', turnId: answered.turns[0]!.id, revision: answered.revision });
   expect(publish).toHaveBeenCalledOnce();
+});
+
+it('settles a running private turn when the operator closes the session', async () => {
+  const previous = getActiveSessionsRegistry();
+  vi.useFakeTimers();
+  sessionStore.init('app');
+  try {
+    const session = sessionStore.createSession('oc_group', 'om_original', 'example', 'group', 'thread');
+    Object.assign(session, { larkAppId: 'app', cliId: 'codex-app', cliSessionId: randomUUID() });
+    sessionStore.updateSession(session);
+    const { ds, call, open, dispatch } = fixture(session, { scope: 'thread', chatId: session.chatId });
+    setActiveSessionsRegistry(new Map([[session.rootMessageId, ds]]));
+    dispatch.mockResolvedValue({ ok: true, action: 'queued' });
+    await call({ op: 'append', text: 'private task', revision: (await open()).revision });
+    await vi.advanceTimersByTimeAsync(0);
+    const turn = (await open()).turns[0]!;
+    expect(turn.state).toBe('running');
+    const sink = dispatch.mock.calls[0]![2]!;
+    ds.pendingWaitPromises = new Map([[turn.dispatchTurnId!, {
+      started: true, resolve: sink.onLateFinalOutput!, reject: sink.onLateFailure!,
+    }]]);
+
+    await closeSession(session.sessionId, { explicitClose: true, userClosed: true, awaitWorkerExit: false });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(sessionStore.getSessionFresh(session.sessionId)?.status).toBe('closed');
+    expect((await open()).turns[0]).toMatchObject({ state: 'failed', answeredAt: expect.any(Number) });
+    expect(ds.pendingWaitPromises?.has(turn.dispatchTurnId!)).toBe(false);
+  } finally {
+    setActiveSessionsRegistry(previous);
+    sessionStore.init('app', { owner: false });
+    vi.useRealTimers();
+  }
 });
 
 it.each(['accepted-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
@@ -264,4 +269,32 @@ it.each([
   const { open, dispatch } = fixture(session);
   await expect(open()).rejects.toThrow('后台接收本轮答复');
   expect(dispatch).not.toHaveBeenCalled();
+});
+
+it('preserves existing guidance records when a co-manager opens or appends to private history', async () => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  const { call, open, dispatch, publish } = fixture(session);
+  dispatch.mockResolvedValue({ ok: true, output: { content: '{"answer":"staff only","draft":"unpublished draft"}' } });
+  await call({ op: 'ask', text: 'legacy correction', revision: (await open()).revision });
+  await vi.waitFor(async () => expect((await open()).turns[0]?.draft).toBe('unpublished draft'));
+  const coManager = { unionId: 'on_manager' };
+  const opened = await call({ op: 'open', coManager });
+  if (!('revision' in opened)) throw new Error('missing conversation');
+  expect(opened.canAgentPublish).toBe(false);
+  expect(opened.turns).toMatchObject([{ input: 'legacy correction', draft: 'unpublished draft' }]);
+  dispatch.mockResolvedValue({ ok: true, output: { content: 'private answer' } });
+  const appended = await call({ op: 'append', text: 'private question', revision: opened.revision, coManager });
+  if (!('revision' in appended)) throw new Error('missing conversation');
+  expect(appended.turns.map(turn => turn.input)).toEqual(['legacy correction', 'private question']);
+  await vi.waitFor(async () => {
+    const current = await call({ op: 'open', coManager });
+    if (!('revision' in current)) throw new Error('missing conversation');
+    expect(current.turns.map(turn => turn.answer)).toEqual(['staff only', 'private answer']);
+  });
+  expect((await open()).turns.map(turn => turn.draft)).toEqual(['unpublished draft', '']);
+  const [request, , options] = dispatch.mock.lastCall!;
+  expect(request.actor).toBeUndefined();
+  expect(options?.dashboardOperator).toEqual({ sender: undefined });
+  expect(publish).not.toHaveBeenCalled();
 });

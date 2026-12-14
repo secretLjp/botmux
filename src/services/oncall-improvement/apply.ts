@@ -1,11 +1,30 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { homedir } from 'node:os';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.js';
+import type { CliId } from '../../adapters/cli/types.js';
 import { invalidateTeamRoleCache, readTeamRoleStrict, teamRolePaths, withTeamRoleLock, type RoleInjectMode } from '../../core/role-resolver.js';
-import { discoverProjectSkills } from '../../core/skills/discovery.js';
+import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
+import { planSkillPublication, versionSkill, type SkillPublication, type SkillRegistry } from './skill-source.js';
 import { sha256, type FileSnapshot, type ImprovementProposal, type ImprovementStore } from './store.js';
+
+export interface ImprovementSkillCandidate {
+  name: string;
+  path: string;
+  scope?: 'project' | 'user';
+  sourceLabel?: string;
+}
+
+export interface ImprovementSkillCandidateOptions {
+  cliId?: CliId;
+  includeUserSkills?: boolean;
+  /** Trace snapshots record oversized entries without making them editable. */
+  includeOversizedEntrypoints?: boolean;
+  /** Revalidate saved selections across later CLI changes; not needed for the current-CLI picker. */
+  includeAllCliSkills?: boolean;
+}
 
 export interface ImprovementTarget {
   id: string;
@@ -25,25 +44,115 @@ function assertSkillPath(path: string): void {
     || !lstatSync(path).isFile() || lstatSync(path).nlink !== 1) throw new Error('invalid_skill_path');
 }
 
-export function improvementSkillCandidates(workingDir?: string): Array<{ name: string; path: string }> {
-  if (!workingDir) return [];
-  const selected = workingDir.startsWith('~/') ? join(homedir(), workingDir.slice(2)) : workingDir;
-  if (!isAbsolute(selected)) return [];
-  let canonical: string;
-  try { canonical = realpathSync(selected); } catch { return []; }
-  const roots = [join(canonical, '.agents', 'skills'), join(canonical, '.botmux', 'skills')];
-  return discoverProjectSkills(canonical).flatMap(skill => {
-    const path = join(skill.rootDir, 'SKILL.md');
+function expandHomePath(path: string): string {
+  if (path === '~') return homedir();
+  if (path.startsWith('~/')) return join(homedir(), path.slice(2));
+  return path;
+}
+
+function compactHomeLabel(path: string): string {
+  const home = homedir();
+  if (path === home) return '~';
+  if (path.startsWith(`${home}${sep}`)) return `~/${path.slice(home.length + 1)}`;
+  return path;
+}
+
+function scanCanonicalSkillRoot(
+  rootPath: string,
+  scope: 'project' | 'user',
+  sourceLabel: string,
+  seenRoots: Set<string>,
+  seenPaths: Set<string>,
+  includeOversizedEntrypoints = false,
+): ImprovementSkillCandidate[] {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(rootPath);
+  } catch {
+    return [];
+  }
+  // Project roots were historically required to be real directories beneath the
+  // canonical workspace; do not let a linked root re-label outside files as project skills.
+  if (scope === 'project' && canonicalRoot !== rootPath) return [];
+  if (seenRoots.has(canonicalRoot)) return [];
+  seenRoots.add(canonicalRoot);
+  let entries;
+  try {
+    entries = readdirSync(canonicalRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: ImprovementSkillCandidate[] = [];
+  for (const entry of entries) {
+    // Reject symlinks inside a skill root to preserve the no-symlink TOCTOU boundary.
+    if (!entry.isDirectory()) continue;
+    const path = join(canonicalRoot, entry.name, 'SKILL.md');
+    if (seenPaths.has(path)) continue;
     try {
-      // Discover uses realpath. Require the same candidate to be addressable by
-      // its canonical project entry, even when the scanner followed a link.
-      const root = dirname(dirname(path));
-      if (skill.source.type !== 'project' || skill.source.root !== skill.rootDir || !roots.includes(root)) return [];
+      if (dirname(dirname(path)) !== canonicalRoot) continue;
       assertSkillPath(path);
-      if (lstatSync(path).size > maximumFileBytes) return [];
-      return [{ name: skill.name, path }];
-    } catch { return []; }
-  });
+      const oversized = lstatSync(path).size > maximumFileBytes;
+      if (oversized && !includeOversizedEntrypoints) continue;
+      let name = entry.name;
+      try {
+        const parsed = oversized ? undefined : readSkillFrontmatter(readFileSync(path, 'utf8')).name?.trim();
+        if (parsed) name = parsed;
+      } catch { /* Fall back to directory name. */ }
+      seenPaths.add(path);
+      out.push({ name, path, scope, sourceLabel });
+    } catch { /* Skip invalid, symlinked, hardlinked, or oversized entries. */ }
+  }
+  return out;
+}
+
+export function improvementSkillCandidates(
+  workingDir?: string,
+  options?: ImprovementSkillCandidateOptions,
+): ImprovementSkillCandidate[] {
+  const seenRoots = new Set<string>();
+  const seenPaths = new Set<string>();
+  const projectCandidates: ImprovementSkillCandidate[] = [];
+  if (workingDir) {
+    const selected = expandHomePath(workingDir);
+    if (isAbsolute(selected)) {
+      let canonical: string | undefined;
+      try { canonical = realpathSync(selected); } catch { canonical = undefined; }
+      if (canonical) {
+        const projectRoots: Array<{ dir: string; label: string }> = [
+          { dir: join(canonical, '.agents', 'skills'), label: '.agents/skills' },
+          { dir: join(canonical, '.botmux', 'skills'), label: '.botmux/skills' },
+          { dir: join(canonical, '.claude', 'skills'), label: '.claude/skills' },
+          { dir: join(canonical, '.codex', 'skills'), label: '.codex/skills' },
+        ];
+        for (const root of projectRoots) {
+          projectCandidates.push(...scanCanonicalSkillRoot(root.dir, 'project', root.label, seenRoots, seenPaths, options?.includeOversizedEntrypoints));
+        }
+      }
+    }
+  }
+  const userCandidates: ImprovementSkillCandidate[] = [];
+  if (options?.includeUserSkills) {
+    const home = homedir();
+    const userRootPaths: string[] = [
+      join(home, '.botmux', 'skills'),
+      join(home, '.agents', 'skills'),
+    ];
+    const cliIds = options.includeAllCliSkills ? ALL_CLI_IDS : options.cliId ? [options.cliId] : [];
+    for (const cliId of cliIds) {
+      try {
+        const adapter = createCliAdapterSync(cliId);
+        if (adapter.claudeDataDir) userRootPaths.push(join(expandHomePath(adapter.claudeDataDir), 'skills'));
+        if (adapter.skillsDir) userRootPaths.push(expandHomePath(adapter.skillsDir));
+      } catch { /* Unknown or unavailable CLI adapter should not block other skill roots. */ }
+    }
+    userRootPaths.push(join(home, '.codex', 'skills'), join(home, '.claude', 'skills'));
+    for (const rootPath of userRootPaths) {
+      userCandidates.push(...scanCanonicalSkillRoot(rootPath, 'user', compactHomeLabel(rootPath), seenRoots, seenPaths, options.includeOversizedEntrypoints));
+    }
+  }
+  const byName = (a: ImprovementSkillCandidate, b: ImprovementSkillCandidate) =>
+    a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+  return [...projectCandidates.sort(byName), ...userCandidates.sort(byName)];
 }
 
 function readFileValue(path: string): FileValue | null {
@@ -143,6 +252,7 @@ type ApplyOptions = {
   store: ImprovementStore; appId: string; dataDir: string;
   current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => boolean;
   allowedSkills: () => Set<string>;
+  publishing?: () => { registries: Record<string, SkillRegistry>; paths: Set<string> } | undefined;
   afterWrite?: (index: number) => void;
 };
 
@@ -159,7 +269,7 @@ function withTargets<T>(options: ApplyOptions, role: boolean, skillPaths: string
 
 // A crashed application is compensated. A crashed rollback resumes in the
 // same direction. Every write is safe to retry if its result was already durable.
-function restore(options: ApplyOptions, snapshots: FileSnapshot[]): boolean {
+function restore(options: ApplyOptions, snapshots: FileSnapshot[], proposal: ImprovementProposal): boolean {
   let conflict = false;
   for (const item of snapshots) {
     try {
@@ -167,7 +277,14 @@ function restore(options: ApplyOptions, snapshots: FileSnapshot[]): boolean {
       const restoreFile = (leaf: string, fd?: number) => {
         const actual = readFileValue(leaf);
         if (same(actual, item.before)) return;
-        if (!same(actual, item.after)) { conflict = true; return; }
+        if (!same(actual, item.after)) {
+          const edit = item.file.kind === 'skill' && proposal.edits.find(e => e.target.kind === 'skill' && e.target.path === path);
+          const published = edit && proposal.publications?.find(p => p.targetId === edit.targetId && ['published', 'local_changed'].includes(p.status));
+          if (!published || !item.after || !same(actual, versioned(item.after, published))) {
+            conflict = true;
+            return;
+          }
+        }
         writeFileValue(leaf, item.before, fd);
       };
       if (item.file.kind === 'skill') withSkillFile(path, restoreFile);
@@ -250,7 +367,23 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
       }
       if (!options.current(found)) throw new Error('authority_changed');
       invalidateTeamRoleCache(options.appId);
-      finish(options, id, 'applying', 'applied');
+      const publishing = options.publishing?.();
+      const publications = publishing && edits.flatMap(edit => {
+        if (edit.target.kind !== 'skill' || !publishing.paths.has(edit.target.path)) return [];
+        const { path } = edit.target;
+        const item = snapshots.find(s => s.file.kind === 'skill' && s.file.path === path);
+        if (!item?.before || same(item.before, item.after)
+          || skillFrontmatterHeader(text(item.before)) !== skillFrontmatterHeader(edit.content)) return [];
+        const plan = planSkillPublication(text(item.before), publishing.registries, edit.targetId);
+        return plan ? [plan] : [];
+      });
+      options.store.transaction(state => {
+        const proposal = state.proposals.find(p => p.id === id && p.state === 'applying');
+        if (!proposal) return { value: undefined, changed: false };
+        proposal.state = 'applied';
+        if (publications?.length) proposal.publications = publications;
+        return { value: undefined };
+      });
     });
   } catch {
     const state = options.store.read().proposals.find(p => p.id === id)?.state;
@@ -278,7 +411,7 @@ export function recoverImprovement(options: ApplyOptions, id: string): void {
     withTargets(options, snapshots.some(s => s.file.kind !== 'skill'), validPaths, () => {
       const fresh = options.store.read().proposals.find(p => p.id === id);
       if (fresh?.state !== found.state) return;
-      const restored = restore(options, snapshots.filter(s => s.file.kind !== 'skill' || validPaths.includes(s.file.path)));
+      const restored = restore(options, snapshots.filter(s => s.file.kind !== 'skill' || validPaths.includes(s.file.path)), found);
       invalidateTeamRoleCache(options.appId);
       const success = restored && !invalid;
       finish(options, id, found.state, success ? 'rolled_back' : 'conflict',
@@ -295,10 +428,49 @@ export function rollbackImprovement(options: ApplyOptions, id: string, owner: st
     const p = state.proposals.find(proposal => proposal.id === id);
     if (!p || p.owner !== owner || p.version !== version || !p.hasSnapshot) return { value: false, changed: false };
     if (p.state === 'rolled_back' || p.state === 'rolling_back') return { value: true, changed: false };
-    if (p.state !== 'applied' || !options.store.loadProposal(p)?.snapshots?.length) return { value: false, changed: false };
+    if (p.state !== 'applied' || p.publications?.some(job => job.status === 'publishing' || job.status === 'syncing') || !options.store.loadProposal(p)?.snapshots?.length) return { value: false, changed: false };
     p.state = 'rolling_back';
     return { value: true };
   });
   if (claimed) recoverImprovement(options, id);
   return claimed;
+}
+
+function versioned(file: FileValue, publication: SkillPublication): FileValue {
+  const result = encoded(versionSkill(text(file), publication), file.mode);
+  if (Buffer.byteLength(result.bytes, 'base64') > maximumFileBytes) throw new Error('invalid_target_file');
+  return result;
+}
+
+export function publicationSnapshot(proposal: ImprovementProposal, job: SkillPublication) {
+  const edit = proposal.edits.find(item => item.targetId === job.targetId);
+  if (edit?.target.kind !== 'skill') throw new Error('missing_skill_snapshot');
+  const { path } = edit.target;
+  const item = proposal.snapshots?.find(s => s.file.kind === 'skill' && s.file.path === path);
+  if (!item?.after) throw new Error('missing_skill_snapshot');
+  const after = item.after;
+  const release = versioned(after, job);
+  return {
+    path, after: Buffer.from(after.bytes, 'base64'), release: Buffer.from(release.bytes, 'base64'),
+    isCurrent: () => withSkillFile(path, leaf => same(readFileValue(leaf), after)),
+    commit: (companionsMatch: () => boolean) => {
+      try {
+        return withFileLockSync(path, () => withSkillFile(path, (leaf, fd) => {
+          const actual = readFileValue(leaf);
+          const alreadyVersioned = same(actual, release);
+          if ((!alreadyVersioned && !same(actual, after)) || !companionsMatch()) return false;
+          if (alreadyVersioned) {
+            const directory = fd ?? openSync(dirname(leaf), constants.O_RDONLY);
+            try { fsyncSync(directory); } finally { if (fd === undefined) closeSync(directory); }
+            return true;
+          }
+          writeFileValue(leaf, release, fd);
+          return true;
+        }), { maxWaitMs: 0 });
+      } catch (error) {
+        if (isChangedTarget(error)) return false;
+        throw error;
+      }
+    },
+  };
 }

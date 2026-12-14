@@ -13,6 +13,7 @@ import {
   withDb,
 } from './opencode.js';
 
+import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { delay } from '../../utils/timing.js';
 
 /**
@@ -44,6 +45,74 @@ import { delay } from '../../utils/timing.js';
 
 const OPENCODE_PASTE_THRESHOLD = 150;
 
+/** OpenCode 2.5.1 的空输入框占位符是 `Ask anything…` 加一条轮换的引号示例
+ * （`Ask anything… "Fix broken tests"`）；窄屏会把示例截断到只剩开引号，极窄时
+ * 只剩前缀。只有这些「整行就是占位符」的形状算占位符：引号示例闭合后若还有
+ * 真人文字（如 `Ask anything… "Fix broken tests" please review this`），是真草稿，
+ * 必须拦住，否则 bot 正文会被追加到人工草稿后合并提交。 */
+function isOpenCode2ComposerPlaceholder(text: string, fullLine: string, width: number | undefined): boolean {
+  const value = text.trim();
+  if (value === 'Ask anything…') return true;
+  // 完整占位符：前缀 + 唯一一个闭合引号示例，行尾不得再有文字。
+  if (/^Ask anything…\s+"[^"]*"$/.test(value)) return true;
+  // 未闭合引号本身不可区分窄屏截断与宽屏真人草稿：仅当该行顶到右边界（截断证据）
+  // 且已知宽度时才按截断占位豁免；无宽度证据按真草稿处理（fail-closed）。
+  if (/^Ask anything…\s+"[^"]*$/.test(value)) {
+    if (width === undefined) return false;
+    const endCol = [...fullLine.replace(/\s+$/, '')].length;
+    return width - endCol <= 1;
+  }
+  return false;
+}
+
+/** 从分隔行向上扫描输入框的 ┃ 内容行；遇到第一个非 ┃ 行即停止。 */
+function opencode2DraftRowsHaveText(rows: string[], width: number | undefined): boolean {
+  for (const line of rows) {
+    const row = /^\s*┃\s*(.*)$/.exec(line);
+    if (!row) break;
+    if (row[1] && !isOpenCode2ComposerPlaceholder(row[1], line, width)) return true;
+  }
+  return false;
+}
+
+/** 2.5.1 的输入区在底边、模型行和空行上方。关闭弹窗后可能已经有人开始打字。
+ * `width` 为终端列数（worker 传缓存的 renderCols）；缺省时用 ╹▀ 底边宽度推断。 */
+export function openCode2ComposerHasDraft(viewport: string, width?: number): boolean {
+  const lines = stripAnsiScreenText(viewport).split(/\r?\n/).reverse();
+  // 不透明主题：底边 ╹▀▀… 是最稳的几何锚点（edge+1 是模型行，edge+2 是空 ┃ 分隔行）。
+  const edgeLine = lines.find(line => /^\s*╹▀{8,}/.test(line));
+  const edge = edgeLine ? lines.indexOf(edgeLine) : -1;
+  const paneWidth = width ?? (edgeLine ? [...edgeLine.trimEnd()].length : undefined);
+  if (edge >= 0 && /^\s*┃\s*$/.test(lines[edge + 2])) {
+    return opencode2DraftRowsHaveText(lines.slice(edge + 3), paneWidth);
+  }
+  // 透明主题（内置 lucent-orng 等 promptBg.a===0）按上游 prompt 组件把 ╹/▀ 渲染成
+  // 空格，底边整行消失。此时不能按模型名锚定——agent 行是动态的（Build/Plan/Shell/
+  // Review/自定义 agent）。改用纯几何：反向找到最靠底的「空 ┃ 分隔行」，且它紧邻的
+  // 下一行（屏幕下方）是一条非空 ┃ 的 agent/模型行；分隔行往上即内容行。
+  const separator = lines.findIndex((line, i) => i > 0
+    && /^\s*┃\s*$/.test(line)
+    && /^\s*┃\s+\S/.test(lines[i - 1] ?? ''));
+  if (separator >= 0) {
+    return opencode2DraftRowsHaveText(lines.slice(separator + 1), paneWidth);
+  }
+  return false;
+}
+
+/** 托管终端默认关闭升级弹窗，保留用户显式设置和其他 CLI 配置。 */
+export function openCode2CliConfigContent(content: string | undefined): string {
+  if (!content) return '{"highlights":false}';
+  let config: unknown;
+  try {
+    config = JSON.parse(content);
+  } catch {
+    // 非标准 JSON 交给 OpenCode 自己解析。
+    return content;
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || 'highlights' in config) return content;
+  return JSON.stringify({ ...config, highlights: false });
+}
+
 // The published next builds from 14598 through 16396 predate the root --auto
 // option (upstream 771174b5c3). The daemon retains "2 v" from "opencode2 v…"
 // when stripping the executable name. Other channels have independent versions.
@@ -52,6 +121,15 @@ function lacksRootAutoFlag(cliVersion: string | undefined): boolean {
   if (!nightly) return false;
   const build = Number(nightly[1]);
   return build >= 14598 && build <= 16396;
+}
+
+/** worker 预检与适配器共用的原生恢复目标解析；合法持久化 ID 优先，其余按 Botmux 标记反查。 */
+export function resolveOpenCode2ResumeSessionId(
+  botmuxSessionId: string,
+  persistedCliSessionId: string | undefined,
+): string | undefined {
+  if (isOpenCodeSessionId(persistedCliSessionId)) return persistedCliSessionId;
+  return latestOpenCodeSessionForBotmuxSession(botmuxSessionId, 'v2');
 }
 
 export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
@@ -80,7 +158,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
       }
       // 注意：没有 --model —— V2 TUI 顶层不接受该标志（传了直接打帮助退出）。
       const openCodeSessionId = resume
-        ? (isOpenCodeSessionId(resumeSessionId) ? resumeSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2'))
+        ? resolveOpenCode2ResumeSessionId(sessionId, resumeSessionId)
         : undefined;
       if (openCodeSessionId) {
         args.push('--session', openCodeSessionId);
@@ -95,7 +173,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
     passesInitialPromptViaArgs: false,
 
     buildResumeCommand({ sessionId, cliSessionId }) {
-      const sid = isOpenCodeSessionId(cliSessionId) ? cliSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2');
+      const sid = resolveOpenCode2ResumeSessionId(sessionId, cliSessionId);
       if (!sid) return null;
       return `opencode2 -s ${sid}`;
     },
@@ -106,7 +184,7 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
      *  （worker 落回全新会话并提示），避免 `Session not found` exit 1 被放大成
      *  daemon 自动重启 crash-loop。DB 读不了 → undefined，交给 worker 二级护栏。 */
     checkResumeTargetExists({ sessionId, cliSessionId }) {
-      const sid = isOpenCodeSessionId(cliSessionId) ? cliSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v2');
+      const sid = resolveOpenCode2ResumeSessionId(sessionId, cliSessionId);
       if (!sid) {
         return withDb(() => true) === null ? undefined : false;
       }
@@ -156,10 +234,9 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
     },
 
     completionPattern: undefined,
-    readyPattern: undefined,
-    // Bubble Tea has no reliable prompt anchor: require 4s of silence before
-    // the FIRST paste so cold start / resume→fresh cannot type into a booting
-    // TUI; later cycles return to the normal 2s window.
+    readyPattern: /ctrl\+p\s+commands/i,
+    deferFirstPromptTimeoutUntilReady: true,
+    // 软超时后仍等待 Composer 页脚，就绪后还需满足首次输入的静默窗口。
     firstPromptQuiescenceMs: 4_000,
     busyPattern: undefined,
     isSessionBusy({ sessionId, cliSessionId, isCliProcessAlive }) {

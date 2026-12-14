@@ -26,6 +26,7 @@ import {
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
 import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
+import { resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../../services/reply-footer.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
 import { isLocalCliOpenEnabled } from '../../services/local-cli-opener.js';
@@ -40,6 +41,7 @@ import {
 import { modelPinText } from '../../core/model-pin.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
+import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
@@ -188,6 +190,7 @@ export function contextCompactThreshold(): number {
 const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly string[] }> = [
   { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard', 'replyCardActions', 'replyCardNextStep', 'replyCardRecap'] },
   { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic'] },
+  { sec: 'card.config.sec.worktree', keys: ['defaultWorkingDirAutoWorktreeNotify'] },
   { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots', 'larkUserOwnerFallback'] },
 ];
 
@@ -1103,6 +1106,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
   /** Idle replacement label may co-occur on a combined label object. */
@@ -1332,7 +1336,7 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel },
+  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
@@ -1350,10 +1354,11 @@ function pushStreamBody(
   }
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
+    const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${progress}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1406,7 +1411,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale) : null;
+  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1492,6 +1497,8 @@ export function buildStreamingCard(
   startupFailureReason?: string,
   /** Omitted for static/frozen cards that have no live owner to accept a pin. */
   moreActionsPinned?: boolean,
+  /** Display policy is kept separate from native usage facts. */
+  footerPreferences?: ReplyFooterPreferences,
 ): string {
   const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
   const effectiveCliId = cliId ?? 'claude-code';
@@ -1512,7 +1519,7 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle });
+  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer
@@ -1585,8 +1592,9 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
-  // The Advisor note sits right under the row holding the Advisor button. Plain
-  // text: in the non-bare case it carries the CLI's own words.
+  // The Advisor note (latest `/advisor` result, shown while no picker choice
+  // is saved) sits right under the button row. Plain text: in the non-bare
+  // case it carries the CLI's own words.
   const advisorNote = !adoptMode && !isRemoteCliId(cliId) && usage?.advisorNote
     ? { tag: 'note', elements: [{ tag: 'plain_text', content: usage.advisorNote.kind === 'on'
       ? t('card.advisor.on', { name: usage.advisorNote.name }, locale)
@@ -1687,6 +1695,7 @@ export function buildStreamingCard(
   }
   const effortControl = !adoptMode && usage?.reasoningControl;
   const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
@@ -1704,7 +1713,7 @@ export function buildStreamingCard(
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -1805,6 +1814,40 @@ export function buildStreamingCard(
     } else {
       elements.push({ tag: 'action', actions: [effortSelect] });
       elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    }
+  }
+  // Advisor picker (bots.json claudeAdvisorButton): this session only, applied
+  // by an in-place reload. Same shape and placement as the effort picker.
+  if (advisorControl) {
+    const advisorTitle = t('card.advisor.select', undefined, locale);
+    const advisorLabel = (choice: string) => choice === 'default' ? t('card.advisor.option_default', undefined, locale)
+      : choice === 'off' ? t('card.advisor.option_off', undefined, locale)
+        : t('card.advisor.option_on', { name: claudeAdvisorModelDisplayName(choice.slice('on:'.length)) }, locale);
+    const advisorSelect = {
+      tag: 'select_static',
+      placeholder: { tag: 'plain_text', content: advisorTitle },
+      initial_option: advisorControl.selected,
+      options: advisorControl.choices.map(choice => ({
+        text: { tag: 'plain_text', content: `${advisorTitle}: ${advisorLabel(choice)}` },
+        value: choice,
+      })),
+      value: { action: 'set_claude_advisor', ...actionBase, expected_advisor: advisorControl.selected },
+    };
+    const advisorScope = t(!advisorControl.pending ? 'card.advisor.scope'
+      : advisorControl.nextStart ? 'card.advisor.pending_next_start' : 'card.advisor.pending_reload', undefined, locale);
+    if (foldedMorePanelElements) {
+      foldedMorePanelElements.push({
+        ...advisorSelect,
+        width: 'fill',
+        margin: '6px 0px 0px 0px',
+      }, {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: advisorScope,
+      });
+    } else {
+      elements.push({ tag: 'action', actions: [advisorSelect] });
+      elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: advisorScope }] });
     }
   }
 
@@ -2556,6 +2599,11 @@ export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
                       width: 'fill',
                       default_value: quota === undefined ? '' : String(quota),
                       placeholder: { tag: 'plain_text', content: t('card.grant.quota_placeholder', undefined, locale) },
+                    },
+                    {
+                      tag: 'markdown',
+                      text_size: 'notation',
+                      content: `<font color="grey">${t('card.grant.quota_hint', { max: MAX_GRANT_QUOTA }, locale)}</font>`,
                     },
                   ],
                 },

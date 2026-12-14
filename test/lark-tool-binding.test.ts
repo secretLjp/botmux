@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { larkToolBindingPath, larkToolChildEnv, larkToolPrompt, larkToolPromptFromEnv, parseLarkToolInvocation as parseInvocation, prepareLarkToolEnv, readLarkToolBinding, usesLarkToolBinding, hasLarkToolBinding, cleanupLarkToolBinding, larkToolLoopbackService, sessionLarkToolBound } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir, sessionIdentityDataDir } from '../src/core/cli-identity.js';
+import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from '../src/core/lark-document-budget.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS, TOTAL_BUDGET_MS } from '../src/platform/credential-grant-budget.js';
 import { readLarkToolHelp, fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnSyncTsScript, spawnTsScript } from './helpers/ts-runner.js';
+import { larkToolExecutionArgs } from '../src/core/lark-tool-command.js';
 
 let dir: string;
 beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'lark-tool-binding-'))); });
@@ -29,7 +31,7 @@ describe('managed lark-cli binding', () => {
       forwardHeaders: ['content-type', 'x-botmux-lark-session'],
       attestProcessPeer: true,
       // The route can run a platform grant: the relay must outlast it.
-      upstreamTimeoutMs: GRANT_ROUTE_CLIENT_TIMEOUT_MS,
+      upstreamTimeoutMs: LARK_DOCUMENT_CLIENT_TIMEOUT_MS,
     });
     expect(GRANT_ROUTE_CLIENT_TIMEOUT_MS).toBeGreaterThan(TOTAL_BUDGET_MS);
   });
@@ -144,9 +146,21 @@ describe('managed lark-cli binding', () => {
   it.each([
     ['--profile='], ['--as='], ['--as', 'owner'],
     ['--as', 'bot', '--as=user'], ['--profile=cli_current', '--profile=cli_current'],
-    ['profile', 'use', 'other'], ['config', 'init'], ['auth', 'login'], ['update'],
+    ['profile', 'use', 'other'], ['config', 'init'], ['auth', 'login'], ['auth', 'logout'], ['update'],
   ].map(args => ({ args })))('refuses account changes or conflicting selectors: $args', ({ args }) => {
     expect(() => parseLarkToolInvocation(args, defaults)).toThrow();
+  });
+  it('permits read-only auth diagnostics without changing the bound account', () => {
+    for (const sub of ['status', 'scopes']) {
+      const parsed = parseInvocation(['auth', sub, '--json'], defaults, readLarkToolHelp);
+      expect(parsed).toMatchObject({ mode: 'bot', offline: false, supportsAs: false });
+      expect(larkToolExecutionArgs(parsed)).toEqual(['auth', sub, '--json']);
+    }
+    // auth check inspects the user token's scopes; it has no --as of its own.
+    const parsed = parseInvocation(['auth', 'check', '--scope', 'docx:document:create'], defaults, readLarkToolHelp);
+    expect(parsed).toMatchObject({ mode: 'user', offline: false, supportsAs: false });
+    expect(larkToolExecutionArgs(parsed)).toEqual(['auth', 'check', '--scope', 'docx:document:create']);
+    expect(() => parseLarkToolInvocation(['auth', 'check', '--as', 'bot'], defaults)).toThrow();
   });
   it('allows switching to other profiles via --profile as passthrough', () => {
     const parsed = parseLarkToolInvocation(['docs', '+fetch', '--profile', 'cli_other'], defaults);
@@ -270,6 +284,47 @@ describe('managed lark-cli binding', () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
+  it.each([['check', 'user'], ['scopes', 'bot'], ['status', 'bot']] as const)(
+    'executes read-only auth %s through the bound %s identity without injecting unsupported flags', async (sub, mode) => {
+      const bin = join(dir, 'bin'); mkdirSync(bin);
+      const real = join(bin, 'lark-cli');
+      writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript()
+        + 'process.stdout.write(JSON.stringify({app:process.env.LARKSUITE_CLI_APP_ID,args:process.argv.slice(2)}));\n');
+      chmodSync(real, 0o755);
+      symlinkSync(nodeTsRunnerPrefix().command, join(bin, 'node'));
+      const env = { PATH: bin, HOME: dir };
+      const binding = prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'auth-session', appId: defaults.appId });
+      const requests: unknown[] = [];
+      const server = createServer(async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        requests.push(JSON.parse(body));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, appId: defaults.appId, mode,
+          credentialType: mode === 'user' ? 'user_access_token' : 'tenant_access_token', credential: 'test-only-token' }));
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      try {
+        binding.ipcPort = (server.address() as { port: number }).port;
+        writeFileSync(larkToolBindingPath(dir, 'auth-session'), JSON.stringify(binding), { mode: 0o600 });
+        const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+          const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+            '--binding', larkToolBindingPath(dir, 'auth-session'), '--', 'auth', sub,
+          ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+          let out = '', err = '';
+          child.stdout!.on('data', data => { out += data; });
+          child.stderr!.on('data', data => { err += data; });
+          child.once('error', reject);
+          child.once('close', code => resolve({ code, out, err }));
+        });
+        expect(result.code, result.err).toBe(0);
+        expect(requests).toEqual([{ mode }]);
+        expect(JSON.parse(result.out)).toEqual({ app: defaults.appId, args: ['auth', sub] });
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    },
+  );
   it('the guidance of a binding whose --as user is native never sends the agent to botmux auth request', () => {
     for (const locale of ['en', 'zh']) {
       for (const headless of [false, true]) {

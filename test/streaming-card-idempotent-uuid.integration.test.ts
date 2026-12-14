@@ -513,6 +513,40 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.wireAttempts).toHaveLength(1);
   });
 
+  it.each([false, true])('marks the join card incomplete on explicit close (late receipt=%s)', async lateReceipt => {
+    vi.useFakeTimers();
+    try {
+      const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      const turnId = 'join_opening';
+      ds.groupJoinStatusCard = { turnId };
+      ds.currentTurnId = turnId;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mocks.create.mockImplementationOnce(async req => {
+        const result = await sim.handlePost('create', req.data.receive_id, req.data);
+        if (lateReceipt) await promise;
+        return result;
+      });
+      publishGroupJoinStatus(ds, turnId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sim.liveMessages()).toHaveLength(1);
+      const messageId = sim.liveMessages()[0]!.messageId;
+      expect(ds.session.pendingGroupJoinStatusCard?.messageId).toBe(lateReceipt ? undefined : messageId);
+
+      await closeSession(ds.session.sessionId, { explicitClose: true, userClosed: true, awaitWorkerExit: false });
+      worker.killed = true;
+      worker.emit('exit', null, 'SIGTERM');
+      resolve();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
+      const saved = sessionStore.getSessionFresh(ds.session.sessionId)!;
+      expect(saved.status).toBe('closed');
+      expect(saved.pendingGroupJoinStatusCard).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('marks an unfinished join card incomplete only on exit of its current worker', async () => {
     const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
     const turnId = 'join_opening';

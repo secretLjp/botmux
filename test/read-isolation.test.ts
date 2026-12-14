@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { stripComments } from './helpers/bun-leg-selectors.js';
 import {
   evaluateReadIsolationGate,
@@ -23,6 +25,7 @@ import {
   botHomePath,
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
+  writeWorkerSendCred,
   assertSafeAppId,
   normalizeIsolationPath,
   shouldRedirectCliData,
@@ -116,6 +119,54 @@ describe('per-bot private storage primitives', () => {
     for (const bad of ['a/b', '..', '.', '...', 'x/../y', '']) {
       expect(() => assertSafeAppId(bad)).toThrow();
     }
+  });
+});
+
+describe('worker send-cred write', () => {
+  let root = '';
+  afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); root = ''; });
+
+  it('keeps the live per-bot credential when a worker has no secret', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const credential = { larkAppId: 'cli_test', larkAppSecret: 'test-only-secret', brand: 'feishu' as const };
+    writeWorkerSendCred(dataDir, credential);
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const original = readFileSync(path, 'utf8');
+    const inode = statSync(path).ino;
+    // A no-transport session of the same bot (HTTP virtual chat, apiOnly) gets no secret.
+    for (const larkAppSecret of [undefined, '', '  ']) {
+      writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret, apiOnly: true });
+      expect(readFileSync(path, 'utf8')).toBe(original);
+    }
+    writeWorkerSendCred(dataDir, { ...credential, larkAppSecret: 'rotated-test-only-secret' });
+    expect(JSON.parse(readFileSync(path, 'utf8')).larkAppSecret).toBe('rotated-test-only-secret');
+    // Still in place: a running Linux mask stays attached to this inode.
+    expect(statSync(path).ino).toBe(inode);
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it('creates no credential file for a worker without a secret', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret: '' });
+    expect(existsSync(sendCredFilePath(dataDir, 'cli_test'))).toBe(false);
+  });
+
+  it('writes only a relay descriptor for hosted workers, even if a secret remains on the input', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const canary = 'hosted-send-cred-canary-3ab79f';
+    writeWorkerSendCred(dataDir, {
+      larkAppId: 'cli_test', larkAppSecret: canary, larkHosted: true, brand: 'feishu', feedback: { enabled: true },
+    });
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).not.toContain(canary);
+    expect(JSON.parse(raw)).toEqual({
+      larkAppId: 'cli_test', larkHosted: true, brand: 'feishu', feedback: { enabled: true },
+    });
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
   });
 });
 
@@ -919,6 +970,42 @@ describe('isolatedPaneReattachSafe — start-time contract bump forces cold resp
     // lack BOTMUX_READ_ISOLATION. Anything ≥ 8 is fine; reverting to ≤ 7 would
     // silently warm-reattach those broken panes.
     expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThan(7);
+  });
+
+  it('cold-spawns a committed v25 pane whose process lacks the current hosted/direct marker', () => {
+    const hostedMarkerLegacy = JSON.stringify({
+      version: 25,
+      bootId: 'pre-hosted-transport-marker',
+      state: 'committed',
+      capabilities: ['credential', 'read', 'write'],
+    });
+    expect(isolatedPaneReattachSafe(hostedMarkerLegacy, ['credential', 'read', 'write'])).toBe(false);
+  });
+
+  it('cold-spawns on a direct/hosted transport mismatch, including a v26 marker without the field', () => {
+    const capabilities = ['credential', 'read', 'write'] as const;
+    const expected = (larkHosted: boolean) => ({
+      requiredCapabilities: capabilities, exactCapabilities: true, larkHosted,
+    });
+    const legacyDirect = JSON.stringify({
+      version: 26, bootId: 'direct-without-transport', state: 'committed',
+      capabilities: [...capabilities],
+    });
+    const direct = isolationPaneMarkerContent('direct-current', capabilities, undefined, false);
+    const hosted = isolationPaneMarkerContent('hosted-current', capabilities, undefined, true);
+    expect(isolatedPaneReattachSafe(legacyDirect, expected(false))).toBe(false);
+    expect(isolatedPaneReattachSafe(direct, expected(false))).toBe(true);
+    expect(isolatedPaneReattachSafe(hosted, expected(true))).toBe(true);
+    expect(isolatedPaneReattachSafe(direct, expected(true))).toBe(false);
+
+    const migrate = (marker: string, larkHosted: boolean) => evaluatePersistentPaneMigration({
+      appliedIsolationCapabilities: [...capabilities], isolationCapableBackend: true, noTransport: false,
+      isolationMarkerPresent: true, policyOffTombstonePresent: false, policyOffTombstoneValid: false,
+      paneProbe: 'exists', pendingProvenancePresent: false,
+      isolationMarkerReattachSafe: isolatedPaneReattachSafe(marker, expected(larkHosted)),
+    });
+    expect(migrate(direct, true)).toEqual({ action: 'kill-then-cold-spawn', clearAfterKill: true });
+    expect(migrate(direct, false)).toEqual({ action: 'reattach' });
   });
 
   it('rejects a pre-v11 NO-state marker (the pre-spawn-write shape) → forces cold-spawn once', () => {

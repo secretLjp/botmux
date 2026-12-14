@@ -34,6 +34,7 @@ import { bytecloudExportBlocked, forgetBytedcliSessionPolicyReader } from './byt
  */
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, type Dirent } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -41,12 +42,12 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
-import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath } from '../utils/child-env.js';
+import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
-import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { readCliAuthEpoch, captureCliAuthEpochFile, CLI_AUTH_EPOCH_ROOT } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
@@ -689,6 +690,9 @@ export interface BytedCliIdentity extends TurnBound {
    *  text for a missing region. See {@link BytedcliRegionalJwtSource}. */
   regionalCloudJwtSource?: BytedcliRegionalJwtSource;
   regionalCloudJwtStates?: BytedcliPublishedRegionStates;
+  /** Generic, token-free platform credentials page URL surfaced when a
+   *  platform-backed regional call is refused for missing site authorization. */
+  platformCredentialsUrl?: string;
   /** This proven publication can ask the platform again within the turn. */
   retryRegionalCloudJwts?: true;
   /** See {@link LarkCliIdentity.openId}. */
@@ -858,6 +862,23 @@ const BYTEDCLI_REGIONAL_STATE_VARS: Record<BytedcliRegion, string> = {
   cn: 'BOTMUX_IDENTITY_REGIONAL_STATE_CN',
 };
 const BYTEDCLI_REGIONAL_RETRY_VAR = 'BOTMUX_IDENTITY_REGIONAL_RETRY';
+const BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR = 'BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL';
+
+/** Accept only a plain http(s) URL without userinfo, query or fragment so a
+ *  refusal hint never relays a personal token or one-time OAuth link. */
+function safePlatformCredentialsUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+      || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
 const BYTEDCLI_REGION_STATE_HINTS: Partial<Record<BytedcliPublishedRegionState, string>> = {
   not_authorized: '发起人尚未授权这个站点，请前往平台凭据页授权后发一条新消息再试。',
   reauth_required: '发起人在这个站点的授权已失效，请前往平台凭据页重新授权后发一条新消息再试。',
@@ -1031,6 +1052,12 @@ function bytedcliRegionalSelection(): string[] {
     `        __botmux_hint=${shellSingleQuote('平台本次没有返回该分区的票。' + retryHint + '若仍缺这张票，请在平台凭据页确认该站点授权。')}`,
     '      fi ;;',
     '    esac',
+    `    if [ -n "$${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR}" ]; then`,
+    `      case "$__botmux_state:$${BYTEDCLI_REGIONAL_SOURCE_VAR}" in`,
+    '        pending:*|failed:*|*:local|*:platform-legacy) ;;',
+    `        *) __botmux_hint="$__botmux_hint"${shellSingleQuote(' 平台凭据页：')}"$${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR}" ;;`,
+    '      esac',
+    '    fi',
     // printf's format carries no prose: the site is the caller's argument.
     "    printf '%s%s%s%s%s%s%s\\n' "
       + `${shellSingleQuote('botmux: bytedcli 这次调用的站点 ')} "$__botmux_gsite" `
@@ -1045,7 +1072,7 @@ function bytedcliRegionalSelection(): string[] {
     // Once the fallback was selected, a concurrent publication that gains a
     // regional JWT must not replace the default ticket we actually resolved.
     '  if [ -n "$__botmux_regional" ] && [ "$__botmux_followup_region" != default ]; then BYTEDCLI_USER_CLOUD_JWT=$__botmux_regional; fi',
-    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
+    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
   ];
 }
 
@@ -1113,6 +1140,8 @@ export function renderIdentityEnv(identity: CliIdentity): string {
       const key = BYTEDCLI_REGIONAL_STATE_VARS[region as BytedcliRegion];
       if (key && state) pairs.push([key, state]);
     }
+    const platformCredentialsUrl = safePlatformCredentialsUrl(identity.platformCredentialsUrl);
+    if (platformCredentialsUrl) pairs.push([BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR, platformCredentialsUrl]);
     // Same variable the lark-cli device-code identity uses: the wrapper scopes
     // HOME to this exec only (see renderIdentityWrapper).
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
@@ -1124,6 +1153,23 @@ export function renderIdentityEnv(identity: CliIdentity): string {
   if ('openId' in identity && identity.openId) pairs.push([OPEN_ID_VAR, identity.openId]);
   const header = '# botmux trigger-user identity — rewritten each turn, do not edit\n';
   return header + pairs.map(([k, v]) => `${k}=${quoteFor(k, v)}`).join('\n') + '\n';
+}
+
+const SNAPSHOT_EPOCH_KEYS = ['BOTMUX_IDENTITY_AUTH_EPOCH_PATH', 'BOTMUX_IDENTITY_AUTH_EPOCH',
+  'BOTMUX_IDENTITY_PERSON_EPOCH_PATH', 'BOTMUX_IDENTITY_PERSON_EPOCH'] as const;
+
+/** Single-file identities carry only revocation metadata in addition to their
+ * existing env. Directory binds let another daemon's atomic epoch write retire
+ * an old snapshot without needing access to that daemon's session data dir. */
+function captureSingleIdentityEpochStamp(identity: CliIdentity): string {
+  if (!('openId' in identity) || !isUsableOpenId(identity.openId)
+    || ('mode' in identity && identity.mode === 'denied')) return '';
+  const keys = [identity.openId, personOf(identity.openId)?.unionId].filter((key): key is string => !!key);
+  const before = keys.map(key => readCliAuthEpoch(key));
+  const stamps = keys.map(captureCliAuthEpochFile);
+  if (stamps.some((stamp, index) => stamp.epoch !== before[index])) throw new Error('cli_authorization_changed');
+  return stamps.map((stamp, index) =>
+    `${SNAPSHOT_EPOCH_KEYS[index * 2]}=${shellSingleQuote(stamp.path)}\n${SNAPSHOT_EPOCH_KEYS[index * 2 + 1]}=${shellSingleQuote(String(stamp.epoch))}\n`).join('');
 }
 
 /** The deny message is prose and legitimately spans lines; a credential never
@@ -1293,7 +1339,10 @@ export function writeSessionIdentity(
     throw new Error('ByteCloud credential export is unavailable for a strict session');
   }
   const identity = publishedIdentityShape(sessionDataDir, sessionId, published);
-  const body = renderIdentityEnv(identity);
+  // The primary and its companions carry the SAME authority snapshot. A
+  // revocation between their writes must retire all of the old credentials.
+  const epochStamp = model === 'proven' ? '' : captureSingleIdentityEpochStamp(identity);
+  const body = renderIdentityEnv(identity) + epochStamp;
   const path = sessionIdentityPath(sessionDataDir, sessionId, identity.tool, identity.turnId);
   if (model === 'proven') {
     if (!identity.turnId) throw new Error('[cli-identity] proven identity requires a turn id');
@@ -1321,7 +1370,7 @@ export function writeSessionIdentity(
       for (const companion of companionsOf(identity)) {
         atomicWriteFileSync(
           sessionIdentityPath(sessionDataDir, sessionId, companion.tool),
-          renderIdentityEnv(companion),
+          renderIdentityEnv(companion) + epochStamp,
           { mode: 0o600 },
         );
       }
@@ -1911,6 +1960,16 @@ export function renderIdentityWrapper(
       `    printf '%s\\n' 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。' >&2; return ${IDENTITY_DENIED_EXIT_CODE} ;;`,
       'esac',
     ] : []),
+    // Every identified personal file must carry a readable live revocation
+    // stamp. Pre-upgrade snapshots are refreshed by the next personal turn.
+    `case "$${MODE_VAR}" in user|user-home)`,
+    `  if [ -n "$${OPEN_ID_VAR}" ]; then`,
+    '    __botmux_epoch_current "$BOTMUX_IDENTITY_AUTH_EPOCH_PATH" "$BOTMUX_IDENTITY_AUTH_EPOCH" || return 77',
+    '    if [ -n "$BOTMUX_IDENTITY_PERSON_EPOCH_PATH" ]; then',
+    '      __botmux_epoch_current "$BOTMUX_IDENTITY_PERSON_EPOCH_PATH" "$BOTMUX_IDENTITY_PERSON_EPOCH" || return 77',
+    '    fi',
+    '  fi ;;',
+    'esac',
     // Ordinary legacy snapshots retain the historical both-sides-present check.
     // If either side names runAs, however, a missing turn/marker is itself a
     // refusal: there is no safe legacy identity to fall back to for that turn.
@@ -1956,6 +2015,15 @@ export function renderIdentityWrapper(
     ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
+    ...(model !== 'proven' ? [
+      '__botmux_epoch_current() {',
+      `  case "$2" in ''|*[!0-9]*) return 1 ;; esac`,
+      '  [ -f "$1" ] && [ -r "$1" ] || return 1',
+      '  __botmux_epoch_value=',
+      '  IFS= read -r __botmux_epoch_value < "$1" || [ -n "$__botmux_epoch_value" ] || return 1',
+      '  [ "$__botmux_epoch_value" = "$2" ]',
+      '}',
+    ] : []),
     '__botmux_resolve() {',
     `  ${MODE_VAR}=`,
     `  ${DENY_MSG_VAR}=`,
@@ -1965,10 +2033,15 @@ export function renderIdentityWrapper(
     // daemon-provided identity when it carries them.
     `  ${TURN_VAR}=`,
     `  ${OPEN_ID_VAR}=`,
+    ...SNAPSHOT_EPOCH_KEYS.map(key => `  ${key}=`),
     `  ${UNATTENDED_VAR}=`,
     ...(tool === 'bytedcli'
       ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), ...Object.values(BYTEDCLI_REGIONAL_STATE_VARS),
-        BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR].map(key => `  ${key}=`)
+        BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR,
+        // An inherited credentials-page URL must not be trusted when the
+        // daemon-provided identity omits it (legacy snapshot); the body below
+        // re-sets it only when the identity carries a validated value.
+        BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR].map(key => `  ${key}=`)
       : []),
     // Same for the per-exec HOME: an inherited value must not redirect an
     // identity that does not carry one.
@@ -2164,7 +2237,7 @@ export function renderIdentityWrapper(
     `      printf '%s\\n' 'botmux: ${tool} 的按人身份目录缺失，命令未执行。请重新发送 /login 完成授权后重试。' >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    `    unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
+    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
     `    HOME="$${HOME_VAR}" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '    ;;',
     '  turn-mismatch)',
@@ -2215,13 +2288,13 @@ export function renderIdentityWrapper(
       `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
-    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
+    `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
       : `  HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     'fi',
     ...(tool === BITSCLI_COMPANION_TOOL ? [`printf '%s\\n' 'botmux: bitscli 的按人目录缺失，命令未执行。' >&2`, `exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
-    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
+    `unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
   ].join('\n');
@@ -2388,30 +2461,232 @@ export function sessionIdentityBinDir(sessionDataDir: string, sessionId: string)
 }
 
 /**
- * Keep the wrapper dir first even after a LOGIN shell rebuilds PATH.
+ * True when `shellPath` names a `bash` executable (e.g. `/bin/bash`,
+ * `/usr/bin/bash`, `/opt/homebrew/bin/bash`). Used to decide whether to wrap
+ * `$SHELL` with the interactive-bash identity shim without hijacking `zsh`,
+ * `fish`, or `sh`.
+ */
+export function isBashShellPath(shellPath: string | undefined): boolean {
+  const trimmed = shellPath?.trim().replace(/\/+$/, '');
+  return !!trimmed && basename(trimmed) === 'bash';
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the real `bash` binary to wrap when the session's active `$SHELL` is
+ * bash. Returns `undefined` on Windows or when the user's shell is non-bash
+ * (e.g. `zsh`, where `$ZDOTDIR` already covers interactive login shells).
+ */
+export function resolveInteractiveBashShellTarget(
+  env: NodeJS.ProcessEnv,
+  pathValue: string | undefined,
+  excludeDirs: readonly string[] = [],
+  effectiveShell?: string,
+): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  const orig = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+  const validOrig = orig && !isCliIdentityPath(orig) && isBashShellPath(orig) && isExecutableFile(orig)
+    ? orig : undefined;
+
+  const explicit = effectiveShell?.trim();
+  let candidate: string | undefined;
+  if (explicit) {
+    if (isCliIdentityPath(explicit)) {
+      candidate = validOrig;
+    } else if (isBashShellPath(explicit)) {
+      candidate = explicit;
+    } else {
+      return undefined;
+    }
+  } else {
+    const envShell = env.SHELL?.trim();
+    if (envShell) {
+      if (isCliIdentityPath(envShell)) {
+        candidate = validOrig;
+      } else if (isBashShellPath(envShell)) {
+        candidate = envShell;
+      } else {
+        return undefined;
+      }
+    } else {
+      let passwdShell = '';
+      try { passwdShell = userInfo().shell?.trim() ?? ''; } catch { passwdShell = ''; }
+      if (isBashShellPath(passwdShell)) candidate = passwdShell;
+      else return undefined;
+    }
+  }
+
+  if (candidate && isExecutableFile(candidate)) return candidate;
+  const fromPath = findRealToolBinary('bash', pathValue, excludeDirs);
+  if (fromPath) return fromPath;
+  return isExecutableFile('/bin/bash') ? '/bin/bash' : undefined;
+}
+
+function renderInteractiveBashShim(realBash: string, interactiveRc: string): string {
+  return [
+    '#!/bin/sh',
+    '# botmux trigger-user identity — generated, do not edit.',
+    '# GNU Bash ignores $BASH_ENV for interactive shells (-i / -ic / -ilc). CLIs',
+    '# such as Cursor capture their persistent shell snapshot via `bash -O extglob -ilc`,',
+    '# where /etc/profile and ~/.bashrc rebuild PATH without running BASH_ENV and',
+    '# silently drop BOTMUX_IDENTITY_BIN. Re-source the session PATH shim after bash',
+    '# startup finishes while preserving every flag, rcfile, and argument.',
+    `real_bash=${shellSingleQuote(realBash)}`,
+    `interactive_rc=${shellSingleQuote(interactiveRc)}`,
+    '',
+    'if [ -z "${BOTMUX_IDENTITY_BIN:-}" ]; then',
+    '  exec "$real_bash" "$@"',
+    'fi',
+    'if [ ! -r "${BOTMUX_IDENTITY_BIN}/shell/bash_env.sh" ] && { [ -z "${BASH_ENV:-}" ] || [ ! -r "$BASH_ENV" ]; }; then',
+    '  exec "$real_bash" "$@"',
+    'fi',
+    '',
+    'interactive=0',
+    'login=0',
+    'has_c=0',
+    'norc=0',
+    'has_rcfile=0',
+    'skip_next=0',
+    'cmd_idx=0',
+    'idx=0',
+    '',
+    'for arg in "$@"; do',
+    '  idx=$((idx + 1))',
+    '  if [ "$skip_next" -gt 0 ]; then',
+    '    skip_next=$((skip_next - 1))',
+    '    continue',
+    '  fi',
+    '  case "$arg" in',
+    '    --)',
+    '      if [ "$has_c" -eq 1 ] && [ "$idx" -lt "$#" ]; then',
+    '        cmd_idx=$((idx + 1))',
+    '      fi',
+    '      break',
+    '      ;;',
+    '    --rcfile|--init-file)',
+    '      has_rcfile=1',
+    '      skip_next=$((skip_next + 1))',
+    '      ;;',
+    '    --login)',
+    '      login=1',
+    '      ;;',
+    '    --norc)',
+    '      norc=1',
+    '      ;;',
+    '    --*)',
+    '      ;;',
+    '    -*)',
+    '      flags=${arg#-}',
+    '      if [ -z "$flags" ]; then',
+    '        if [ "$has_c" -eq 1 ] && [ "$idx" -lt "$#" ]; then',
+    '          cmd_idx=$((idx + 1))',
+    '        fi',
+    '        break',
+    '      fi',
+    '      while [ -n "$flags" ]; do',
+    '        rest=${flags#?}',
+    '        ch=${flags%"$rest"}',
+    '        case "$ch" in',
+    '          i) interactive=1 ;;',
+    '          l) login=1 ;;',
+    '          c) has_c=1 ;;',
+    '          o|O) skip_next=$((skip_next + 1)) ;;',
+    '        esac',
+    '        flags=$rest',
+    '      done',
+    '      ;;',
+    '    +*)',
+    '      flags=${arg#+}',
+    '      if [ -z "$flags" ]; then',
+    '        if [ "$has_c" -eq 1 ] && [ "$idx" -lt "$#" ]; then',
+    '          cmd_idx=$((idx + 1))',
+    '        fi',
+    '        break',
+    '      fi',
+    '      while [ -n "$flags" ]; do',
+    '        rest=${flags#?}',
+    '        ch=${flags%"$rest"}',
+    '        case "$ch" in',
+    '          i) interactive=0 ;;',
+    '          o|O) skip_next=$((skip_next + 1)) ;;',
+    '        esac',
+    '        flags=$rest',
+    '      done',
+    '      ;;',
+    '    *)',
+    '      if [ "$has_c" -eq 1 ]; then',
+    '        cmd_idx=$idx',
+    '      fi',
+    '      break',
+    '      ;;',
+    '  esac',
+    'done',
+    '',
+    'if [ "$interactive" -eq 1 ] && [ "$has_c" -eq 1 ] && [ "$cmd_idx" -gt 0 ]; then',
+    '  prefix=\'if builtin test -n "${BOTMUX_IDENTITY_BIN:-}" && builtin test -r "${BOTMUX_IDENTITY_BIN}/shell/bash_env.sh"; then builtin . "${BOTMUX_IDENTITY_BIN}/shell/bash_env.sh"; elif builtin test -r "${BASH_ENV:-}"; then builtin . "$BASH_ENV"; fi',
+    '\'',
+    '  total=$#',
+    '  i=1',
+    '  while [ "$i" -le "$total" ]; do',
+    '    a=$1',
+    '    shift',
+    '    if [ "$i" -eq "$cmd_idx" ]; then',
+    '      set -- "$@" "$prefix$a"',
+    '    else',
+    '      set -- "$@" "$a"',
+    '    fi',
+    '    i=$((i + 1))',
+    '  done',
+    '  exec "$real_bash" "$@"',
+    'fi',
+    '',
+    'if [ "$interactive" -eq 1 ] && [ "$has_c" -eq 0 ] && [ "$login" -eq 0 ] && [ "$norc" -eq 0 ] && [ "$has_rcfile" -eq 0 ] && [ -r "$interactive_rc" ]; then',
+    '  exec "$real_bash" --rcfile "$interactive_rc" "$@"',
+    'fi',
+    '',
+    'exec "$real_bash" "$@"',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Keep the wrapper dir first even after a LOGIN or INTERACTIVE shell rebuilds PATH.
  *
  * Prepending to the child's PATH is not enough. The agent's tool calls run
- * through a login shell (`bash -lc` / `zsh -lc`), which sources /etc/zprofile,
- * which runs `/usr/libexec/path_helper`. That helper REBUILDS PATH from
- * /etc/paths + /etc/paths.d and appends whatever was already there — measured
- * on macOS 15: the wrapper dir goes from position 1 to position 12, while
- * /opt/homebrew/bin (owned by /etc/paths.d/homebrew) lands at 10. So the real
- * lark-cli wins and every governed call silently runs unwrapped.
+ * through a login shell (`bash -lc` / `zsh -lc`) or an interactive login shell
+ * (`bash -O extglob -ilc` — used by Cursor Agent to capture its persistent
+ * shell state snapshot), which sources `/etc/zprofile` (`path_helper` on macOS)
+ * or `/etc/profile` + `~/.profile` + `~/.bashrc` (which reset or prepend to
+ * PATH on Linux). Measured on both macOS 15 and Debian/Ubuntu Linux: the
+ * wrapper dir is pushed down or dropped completely, so the real CLI wins and
+ * every governed call silently runs unwrapped as the host machine account.
  *
- * The fix is a startup file of our own that re-prepends AFTER path_helper has
- * had its say:
- *   - zsh reads $ZDOTDIR/.zprofile then $ZDOTDIR/.zshrc for a login shell;
- *   - bash reads $BASH_ENV for a non-interactive shell.
- * Both are per-process env vars, so nothing is written to the user's dotfiles
- * and no other shell on the machine is affected. Each shim sources the user's
- * real startup file afterwards, so their own PATH edits still apply — ours just
- * goes back in front once they are done.
+ * The fix is per-session startup shims that re-prepend AFTER shell startup has
+ * had its say, without touching the user's dotfiles:
+ *   - zsh reads `$ZDOTDIR/.zshenv`, `.zprofile`, `.zshrc` for login and
+ *     interactive shells alike;
+ *   - non-interactive bash (`bash -c` / `bash -lc`) reads `$BASH_ENV`;
+ *   - interactive bash (`bash -ilc` / `bash -ic` / `bash -i`) ignores
+ *     `$BASH_ENV` by GNU Bash design, so `<binDir>/shell/bash` wraps `$SHELL`
+ *     when the user's shell is bash and re-sources `bash_env.sh` right after
+ *     bash startup finishes (before `-c` runs, or via `--rcfile` for `bash -i`).
  *
- * Verified against the real binaries: with the shim, `zsh -lc 'command -v
- * lark-cli'` and the bash equivalent both resolve to the wrapper; without it,
- * both resolve to /opt/homebrew/bin/lark-cli.
+ * Verified against the real binaries: with the shims, `zsh -lc`, `bash -lc`,
+ * `bash -O extglob -ilc`, `bash -ic`, and `bash -i` all resolve governed tools
+ * to the wrapper while still running the user's own startup files.
  */
-export function installLoginShellPathShim(binDir: string): { zdotdir: string; bashEnv: string } {
+export function installLoginShellPathShim(
+  binDir: string,
+  options?: { realBash?: string | null },
+): { zdotdir: string; bashEnv: string; bashShim?: string } {
   const zdotdir = join(binDir, 'shell');
   mkdirSync(zdotdir, { recursive: true, mode: 0o700 });
   // `BOTMUX_IDENTITY_BIN` rather than the literal path: one shim text for every
@@ -2431,13 +2706,18 @@ export function installLoginShellPathShim(binDir: string): { zdotdir: string; ba
       '  __botmux_tool_path="/run/sbxbin${__botmux_tool_path:+:$__botmux_tool_path}"',
       'fi',
     ] : []),
-    'if [ -n "$BOTMUX_IDENTITY_BIN" ]; then',
+    'if [ -n "${BOTMUX_IDENTITY_BIN:-}" ]; then',
     '  __botmux_tool_path="$BOTMUX_IDENTITY_BIN${__botmux_tool_path:+:$__botmux_tool_path}"',
+    'fi',
+    // Diagnostic capture must remain outside the identity wrapper: that wrapper
+    // execs its real binary directly and would otherwise bypass the trace shim.
+    `if [ -n "\${${ONCALL_BYTEDCLI_TRACE_BIN_ENV}:-}" ] && [ -d "$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}" ]; then`,
+    `  __botmux_tool_path="$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}\${__botmux_tool_path:+:$__botmux_tool_path}"`,
     'fi',
     // Restore one ordered prefix so repeated startup hooks do not prepend
     // the identity and command directories in front of each other forever.
     'if [ -n "$__botmux_tool_path" ]; then',
-    '  case "$PATH:" in',
+    '  case "${PATH:-}:" in',
     '    "$__botmux_tool_path":*) ;;',
     '    *) PATH="$__botmux_tool_path${PATH:+:$PATH}"; export PATH ;;',
     '  esac',
@@ -2456,7 +2736,63 @@ export function installLoginShellPathShim(binDir: string): { zdotdir: string; ba
   atomicWriteFileSync(join(zdotdir, '.zshenv'), zshShim('.zshenv'), { mode: 0o600 });
   const bashEnv = join(zdotdir, 'bash_env.sh');
   atomicWriteFileSync(bashEnv, reprepend, { mode: 0o600 });
-  return { zdotdir, bashEnv };
+
+  let bashShim: string | undefined;
+  if (process.platform !== 'win32' && options?.realBash !== null) {
+    const resolvedRealBash = options?.realBash?.trim()
+      || findRealToolBinary('bash', process.env.PATH, [binDir])
+      || (isExecutableFile('/bin/bash') ? '/bin/bash' : null);
+    if (resolvedRealBash) {
+      const interactiveRc = join(zdotdir, 'bash_interactive_rc.sh');
+      atomicWriteFileSync(interactiveRc, [
+        '# botmux trigger-user identity — generated, do not edit.',
+        '# Restore session tools AFTER interactive ~/.bashrc has rebuilt PATH.',
+        '[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"',
+        'if [ -n "${BOTMUX_IDENTITY_BIN:-}" ] && [ -r "${BOTMUX_IDENTITY_BIN}/shell/bash_env.sh" ]; then',
+        '  . "${BOTMUX_IDENTITY_BIN}/shell/bash_env.sh"',
+        'elif [ -r "${BASH_ENV:-}" ]; then',
+        '  . "$BASH_ENV"',
+        'fi',
+        '',
+      ].join('\n'), { mode: 0o600 });
+      bashShim = join(zdotdir, 'bash');
+      atomicWriteFileSync(bashShim, renderInteractiveBashShim(resolvedRealBash, interactiveRc), { mode: 0o755 });
+    }
+  }
+  return { zdotdir, bashEnv, ...(bashShim ? { bashShim } : {}) };
+}
+
+/**
+ * Install the login/interactive shell PATH shims under `binDir` and populate
+ * the corresponding environment variables on `env`. When the session's active
+ * shell is bash, also wraps `env.SHELL` with `<binDir>/shell/bash` (preserving
+ * the original path in `BOTMUX_IDENTITY_ORIG_SHELL`) so interactive bash
+ * snapshots (`bash -ilc` / `bash -ic`) cannot drop `BOTMUX_IDENTITY_BIN`.
+ */
+export function applyLoginShellPathShim(
+  env: NodeJS.ProcessEnv,
+  binDir: string,
+  options?: { pathValue?: string; effectiveShell?: string; canonicalPaths?: boolean },
+): { zdotdir: string; bashEnv: string; bashShim?: string } {
+  const realBashTarget = resolveInteractiveBashShellTarget(
+    env,
+    options?.pathValue ?? env.PATH,
+    [binDir],
+    options?.effectiveShell,
+  );
+  const realBashForShim = realBashTarget
+    ? sessionVisiblePath(realBashTarget, options?.canonicalPaths)
+    : undefined;
+  const shim = installLoginShellPathShim(binDir, { realBash: realBashForShim });
+  env.BOTMUX_IDENTITY_BIN = binDir;
+  env.BOTMUX_WRAPPER_BIN = resolveBotmuxWrapperBinDir(env);
+  env.ZDOTDIR = shim.zdotdir;
+  env.BASH_ENV = shim.bashEnv;
+  if (realBashTarget && shim.bashShim) {
+    env.BOTMUX_IDENTITY_ORIG_SHELL = realBashTarget;
+    env.SHELL = shim.bashShim;
+  }
+  return shim;
 }
 
 /** Reason tag emitted on stderr by a fail-closed missing-tool placeholder wrapper. */
@@ -2552,6 +2888,7 @@ export function installIdentityWrapper(
 ): string | null {
   if (!realBinaryPath) return null;
   mkdirSync(binDir, { recursive: true });
+  if (model !== 'proven') mkdirSync(CLI_AUTH_EPOCH_ROOT, { recursive: true, mode: 0o700 });
   const path = join(binDir, commandName);
   atomicWriteFileSync(path, renderIdentityWrapper(tool, realBinaryPath, model, identityResolver, nativeCapabilities), { mode: 0o755 });
   return path;
@@ -2929,6 +3266,8 @@ export interface TriggerUserCliEnvOptions {
   loopbackShared?: boolean;
   /** Effective PATH to search for real governed binaries (defaults to `childEnv.PATH`). */
   effectivePath?: string;
+  /** Effective `$SHELL` for the session (e.g. per-bot env override, defaults to `childEnv.SHELL`). */
+  effectiveShell?: string;
 }
 
 /**
@@ -3198,16 +3537,16 @@ export function prepareTriggerUserCliEnv(
   }
   if (installedAny || gitResolver || webhookGitHost) {
     childEnv.PATH = [wrapperDir, ...(childEnv.PATH ?? '').split(delimiter).filter(p => p !== wrapperDir)].join(delimiter);
-    // A prepend alone loses to path_helper in the login shell the agent's
-    // tool calls run through — see installLoginShellPathShim. These three
-    // vars put the wrapper dir back in front after the system startup files
-    // have run, without touching the user's dotfiles.
+    // A prepend alone loses to path_helper or /etc/profile + ~/.bashrc in the
+    // login / interactive shell the agent's tool calls run through — see
+    // installLoginShellPathShim. These vars put the wrapper dir back in front
+    // after startup files have run, without touching the user's dotfiles.
     try {
-      const { zdotdir, bashEnv } = installLoginShellPathShim(wrapperDir);
-      childEnv.BOTMUX_IDENTITY_BIN = wrapperDir;
-      childEnv.BOTMUX_WRAPPER_BIN = resolveBotmuxWrapperBinDir(childEnv);
-      childEnv.ZDOTDIR = zdotdir;
-      childEnv.BASH_ENV = bashEnv;
+      applyLoginShellPathShim(childEnv, wrapperDir, {
+        pathValue: toolSearchPath,
+        effectiveShell: options?.effectiveShell,
+        canonicalPaths,
+      });
     } catch (e) {
       // Without the shim a login shell resolves the REAL tool, which is the
       // silent-bypass this feature exists to prevent. Say so loudly rather

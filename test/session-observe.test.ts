@@ -39,6 +39,20 @@ function makeRow(overrides: Partial<RawSessionRow>): RawSessionRow {
 }
 
 describe('session-observe normalizer', () => {
+  it('keeps the live background task count independently of an idle main turn', () => {
+    const row = makeRow({ status: 'idle', backgroundTaskCount: 2 });
+    expect(normalizeSessionRow(row, { observedAt: OBSERVED_AT })).toMatchObject({ turn: 'idle', backgroundTaskCount: 2 });
+    expect(normalizeSessionRow({ ...row, backgroundTaskCount: 0 }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBe(0);
+    for (const count of [undefined, -1, 1.5, NaN, '2']) {
+      expect(normalizeSessionRow({ ...row, backgroundTaskCount: count }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBeUndefined();
+    }
+    for (const status of ['dormant', 'closed']) {
+      expect(normalizeSessionRow({ ...row, status }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBeUndefined();
+    }
+    expect(normalizeSessionRow(row, { observedAt: OBSERVED_AT,
+      probe: { status: 'unreachable', source: 'daemon-ipc' } }).backgroundTaskCount).toBeUndefined();
+  });
+
   it('maps a working active row to alive/working, queued=false', () => {
     const observe = normalizeSessionRow(
       makeRow({ status: 'working', queued: false, backendType: 'tmux', workerPid: 42 }),
@@ -460,6 +474,13 @@ describe('session-observe task block', () => {
       lastMessageAt: OBSERVED_AT - 60_000,
       lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' },
     })).toEqual({ kind: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' });
+    expect(task({
+      status: 'working',
+      backgroundOnly: true,
+      backgroundTaskCount: 2,
+      lastMessageAt: OBSERVED_AT - 60_000,
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' },
+    })).toEqual({ kind: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿', background: 2 });
   });
 
   it('does not keep a delivered result once a newer message arrived', () => {

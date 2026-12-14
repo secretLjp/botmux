@@ -157,44 +157,6 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...hostAdmin, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'ADMIN' })).status).toBe(200);
   }, 60_000);
 });
-
-it('sends a signed-out session link through the existing platform login and returns to the original conversation', async () => {
-  const { base, cookie, configDir } = await startDashboard();
-  const path = '/session-history/test-guidance';
-  const landing = '/#/sessions?history=test-guidance';
-  const follow = (headers: Record<string, string> = {}, pathname = path) =>
-    fetch(base + pathname, { headers, redirect: 'manual' });
-  expect((await follow()).headers.get('location')).toBe(landing);
-  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ remoteAccess: true }));
-
-  await vi.waitFor(async () => {
-    const response = await follow();
-    expect(response.status).toBe(302);
-    const login = new URL(response.headers.get('location')!);
-    expect(login.origin).toBe('http://127.0.0.1:1');
-    expect(login.pathname).toBe('/open/isolated-machine');
-    expect([...login.searchParams]).toEqual([['next', path]]);
-    expect(response.headers.get('set-cookie')).toBeNull();
-  }, { timeout: 6000 });
-
-  const platformLogin = (await follow()).headers.get('location');
-  const platformVisitor = { cookie, 'x-botmux-role': 'guest' };
-  expect((await follow(platformVisitor)).headers.get('location')).toBe(platformLogin);
-  const knownGuest = { ...platformVisitor, 'x-botmux-actor': 'on_reader' };
-  const platformOwner = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_manager' };
-  for (const headers of [{ cookie }, knownGuest, platformOwner]) {
-    expect((await follow(headers)).headers.get('location')).toBe(landing);
-  }
-  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', knownGuest)).status).toBe(401);
-  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', {})).status).toBe(401);
-
-  const token = cookie.slice('botmux_dashboard_token='.length);
-  const localLogin = await follow({}, `${path}?t=${encodeURIComponent(token)}`);
-  expect(localLogin.headers.get('location')).toBe(path);
-  expect(localLogin.headers.get('set-cookie')).toContain(cookie);
-  expect((await follow({ cookie }, path)).headers.get('location')).toBe(landing);
-}, 30_000);
-
 it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
   const path = '/api/sessions/test-guidance/private-guidance';
   const media = '/api/sessions/test-guidance/media/duty-image-fixture/0';
@@ -250,11 +212,6 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     for (const op of ['guide', 'publish-answer', 'ask', 'publish', 'inspect']) {
       expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
     }
-    const settingsManager = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
-    const settingsHeaders = { ...settingsManager, origin: base, 'x-botmux-csrf': await csrfFor(base, settingsManager) };
-    for (const op of ['guide', 'publish-answer', 'publish']) {
-      expect((await send(base, 'POST', path, settingsHeaders, { op })).status).toBe(403);
-    }
     expect((await send(base, 'POST', path, { ...manager, origin: base }, { op: 'append' })).status).toBe(403);
     const viewer = { cookie, 'x-botmux-role': 'guest', 'x-botmux-actor': 'on_reader' };
     expect((await send(base, 'GET', caps, viewer)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
@@ -265,10 +222,13 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     const admin = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
     const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
     expect((await send(base, 'POST', path, adminHeaders, { op: 'open' })).status).toBe(200);
+    for (const op of ['guide', 'publish-answer', 'publish']) {
+      expect((await send(base, 'POST', path, adminHeaders, { op })).status).toBe(403);
+    }
     expect(received).toEqual([
       { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
       { route: guidanceV2, body: { ...input, coManager: { unionId: 'on_manager' } } },
-      { route: path, body: { op: 'open' } },
+      { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
     ]);
     expect(mediaRequests).toEqual([media]);
   } finally {
@@ -276,3 +236,40 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     await new Promise<void>(done => daemon.close(() => done()));
   }
 }, 25_000);
+
+it('sends a signed-out session link through the existing platform login and returns to the original conversation', async () => {
+  const { base, cookie, configDir } = await startDashboard();
+  const path = '/session-history/test-guidance';
+  const landing = '/#/sessions?history=test-guidance';
+  const follow = (headers: Record<string, string> = {}, pathname = path) =>
+    fetch(base + pathname, { headers, redirect: 'manual' });
+  expect((await follow()).headers.get('location')).toBe(landing);
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ remoteAccess: true }));
+
+  await vi.waitFor(async () => {
+    const response = await follow();
+    expect(response.status).toBe(302);
+    const login = new URL(response.headers.get('location')!);
+    expect(login.origin).toBe('http://127.0.0.1:1');
+    expect(login.pathname).toBe('/open/isolated-machine');
+    expect([...login.searchParams]).toEqual([['next', path]]);
+    expect(response.headers.get('set-cookie')).toBeNull();
+  }, { timeout: 6000 });
+
+  const platformLogin = (await follow()).headers.get('location');
+  const platformVisitor = { cookie, 'x-botmux-role': 'guest' };
+  expect((await follow(platformVisitor)).headers.get('location')).toBe(platformLogin);
+  const knownGuest = { ...platformVisitor, 'x-botmux-actor': 'on_reader' };
+  const platformOwner = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_manager' };
+  for (const headers of [{ cookie }, knownGuest, platformOwner]) {
+    expect((await follow(headers)).headers.get('location')).toBe(landing);
+  }
+  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', knownGuest)).status).toBe(401);
+  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', {})).status).toBe(401);
+
+  const token = cookie.slice('botmux_dashboard_token='.length);
+  const localLogin = await follow({}, `${path}?t=${encodeURIComponent(token)}`);
+  expect(localLogin.headers.get('location')).toBe(path);
+  expect(localLogin.headers.get('set-cookie')).toContain(cookie);
+  expect((await follow({ cookie }, path)).headers.get('location')).toBe(landing);
+}, 30_000);

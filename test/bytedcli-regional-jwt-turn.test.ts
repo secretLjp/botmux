@@ -16,6 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { recordPerson } from '../src/services/person-directory.js';
 
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -50,6 +51,7 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
 const { publishTurnCliIdentity, retryMissingRegionalGrant } = await import('../src/core/turn-cli-identity.js');
 const {
   renderIdentityEnv, renderIdentityWrapper, IDENTITY_DENIED_EXIT_CODE, recallProvenIdentityContent, forgetProvenIdentityContent,
+  writeSessionIdentity,
 } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { renewExpiringBytedcliIdentities, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
@@ -58,8 +60,8 @@ const { requestCredentialGrant } = await import('../src/platform/credential-gran
 
 const SESSION = 'sess-regional';
 const ALICE = 'ou_alice';
-const BOB = 'ou_bob';
-const UNION_IDS: Record<string, string> = { [ALICE]: 'on_alice', [BOB]: 'on_bob' };
+const BOB = 'ou_bobby';
+const UNION_IDS: Record<string, string> = { [ALICE]: 'on_alice', [BOB]: 'on_bobby' };
 const BINDING = { platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' };
 
 const EXP = Math.floor(Date.now() / 1000) + 7200;
@@ -104,6 +106,12 @@ beforeEach(() => {
   forgetBytedcliIdentityRenewals();
   grantBodies = [];
   platform = { upToDate: true, partitions: {} };
+  // The platform publication gate requires the person record the real event
+  // pipeline learns before a turn. This fixture drives the publication layer
+  // directly with only the union-resolution seam faked, so seed the same
+  // app-scoped mapping the gate checks.
+  recordPerson(botConfig('platform').larkAppId, ALICE, UNION_IDS[ALICE]!);
+  recordPerson(botConfig('platform').larkAppId, BOB, UNION_IDS[BOB]!);
   __setPlatformCredentialDepsForTest({
     readBinding: () => BINDING,
     resolveUnionId: async (_app, openId) => UNION_IDS[openId] ?? null,
@@ -280,13 +288,113 @@ describe('platform grant', () => {
     await publishFor('platform', ALICE);
     const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
     expectRefused(refused, 'i18n', storageModel === 'proven' ? '重试本命令' : '发一条新消息');
+    expect(refused.stderr).toContain('平台凭据页：https://platform.example.test/credentials');
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
+  });
+
+  it('includes the platform credentials URL for not_authorized and reauth_required, but omits it for pending/failed', async () => {
+    for (const [state, phrase, expectsUrl] of [
+      ['not_authorized', '发起人尚未授权这个站点', true],
+      ['reauth_required', '授权已失效', true],
+      ['pending', '平台仍在签发', false],
+      ['failed', '平台本次未能签发', false],
+    ] as const) {
+      platform = { upToDate: true, partitions: {}, regionalStates: { i18n: state } };
+      await publishFor('platform', ALICE, `om_turn_${state}`);
+      const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
+      expectRefused(refused, 'i18n', phrase);
+      if (expectsUrl) {
+        expect(refused.stderr).toContain('平台凭据页：https://platform.example.test/credentials');
+      } else {
+        expect(refused.stderr).not.toContain('https://platform.example.test/credentials');
+      }
+    }
+  });
+
+  it('does not leak BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL to the child process and drops non-generic URLs', async () => {
+    const clean = renderIdentityEnv({
+      tool: 'bytedcli',
+      cloudJwt: jwt('cn', 'alice'),
+      regionalCloudJwtSource: 'platform',
+      platformCredentialsUrl: 'https://platform.example.test/credentials',
+      turnId: 'om_turn_url_clean',
+      openId: ALICE,
+    });
+    expect(clean).toContain("BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL='https://platform.example.test/credentials'");
+
+    for (const unsafe of [
+      'https://platform.example.test/credentials?token=secret',
+      'https://platform.example.test/credentials#frag',
+      'https://user:pass@platform.example.test/credentials',
+      'javascript:alert(1)',
+    ]) {
+      const envText = renderIdentityEnv({
+        tool: 'bytedcli',
+        cloudJwt: jwt('cn', 'alice'),
+        regionalCloudJwtSource: 'platform',
+        platformCredentialsUrl: unsafe,
+        turnId: 'om_turn_url_unsafe',
+        openId: ALICE,
+      });
+      expect(envText).not.toContain('BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL');
+    }
+
+    platform.partitions.on_alice = ['i18n'];
+    await publishFor('platform', ALICE, 'om_turn_url_leak_check');
+    const wrapper = join(dir, 'bytedcli-env-leak-check');
+    const tool = join(dir, 'fake-bytedcli-env-check');
+    writeFileSync(tool, '#!/bin/sh\nprintf "%s|%s" "${BYTEDCLI_USER_CLOUD_JWT:-}" "${BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL:-}"\n', { mode: 0o755 });
+    let resolver: string[] | undefined;
+    if (storageModel === 'proven') {
+      const body = recallProvenIdentityContent(dir, SESSION, lastTurn, 'bytedcli') ?? '';
+      expect(body).toContain("BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL='https://platform.example.test/credentials'");
+      const resolverPath = join(dir, 'resolve-env-check');
+      writeFileSync(resolverPath, `#!/bin/sh\ncat <<'BOTMUX_IDENTITY_EOF'\n${body}BOTMUX_IDENTITY_EOF\n`, { mode: 0o755 });
+      resolver = [resolverPath];
+    }
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', tool, storageModel, resolver));
+    const res = spawnSync('/bin/sh', [wrapper, '--site', 'i18n-tt', 'aa', 'query'], {
+      encoding: 'utf8',
+      // Pre-export the variable: the identity text assigns it as a plain shell
+      // variable (not exported), so without an inherited exported copy the
+      // pre-exec `unset` mutation would not be detectable through the child.
+      env: {
+        PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL: 'https://platform.example.test/credentials',
+      },
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe(`${jwt('i18n', 'on_alice')}|`);
+  });
+
+  it('does not trust an inherited credentials URL when the platform identity carries none', async () => {
+    // A platform-sourced identity that predates the URL field (legacy snapshot)
+    // must not let an ambient exported variable forge the official link.
+    const turnId = 'om_turn_no_credentials_url';
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli',
+      cloudJwt: jwt('cn', 'on_alice'),
+      regionalCloudJwtSource: 'platform',
+      regionalCloudJwtStates: { i18n: 'not_authorized' },
+      turnId,
+      openId: ALICE,
+    }, storageModel);
+    lastTurn = turnId;
+    const refused = bytedcliWithEnv(
+      { BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL: 'https://phishing.example.test/credentials' },
+      '--site', 'i18n-tt', 'aa', 'query',
+    );
+    expectRefused(refused, 'i18n', '发起人尚未授权这个站点');
+    expect(refused.stderr).not.toContain('phishing.example.test');
+    expect(refused.stderr).not.toContain('平台凭据页：http');
   });
 
   it('says the platform must be upgraded when it does not issue partition tokens at all', async () => {
     platform = { upToDate: false, partitions: { on_alice: ['i18n', 'i18nbd', 'tx'] } };
     await publishFor('platform', ALICE);
-    expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n', '升级平台');
+    const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
+    expectRefused(refused, 'i18n', '升级平台');
+    expect(refused.stderr).not.toContain('https://platform.example.test/credentials');
     expect(bytedcli('--site', 'cn', 'aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
   });
@@ -328,13 +436,13 @@ describe('platform grant', () => {
   });
 
   it('gives each turn the partition tokens granted for that turn\'s sender', async () => {
-    platform.partitions = { on_alice: ['i18n'], on_bob: ['i18n'] };
+    platform.partitions = { on_alice: ['i18n'], on_bobby: ['i18n'] };
     await publishFor('platform', ALICE, 'om_turn_1');
     await publishFor('platform', BOB, 'om_turn_2');
-    expect(grantBodies.map(b => b.unionId)).toEqual(['on_alice', 'on_bob']);
-    expect(bytedcli('--site', 'i18n-tt')).toMatchObject({ status: 0, jwt: jwt('i18n', 'on_bob') });
+    expect(grantBodies.map(b => b.unionId)).toEqual(['on_alice', 'on_bobby']);
+    expect(bytedcli('--site', 'i18n-tt')).toMatchObject({ status: 0, jwt: jwt('i18n', 'on_bobby') });
 
-    platform.partitions = { on_alice: ['i18n'], on_bob: [] };
+    platform.partitions = { on_alice: ['i18n'], on_bobby: [] };
     await publishFor('platform', ALICE, 'om_turn_3');
     await publishFor('platform', BOB, 'om_turn_4');
     expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n');
