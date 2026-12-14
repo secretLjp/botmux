@@ -95,12 +95,11 @@ export function readGuidanceTurns(dir: string, session: GuidanceSessionKey): rea
   return record.turns;
 }
 
-export function readGuidanceImage(dir: string, session: Session, turnId: string, index: string, historyOnly = false) {
+export function readGuidanceImage(dir: string, session: Session, turnId: string, index: string) {
   const base = guidanceRecordPath(dir, session);
   if (!/^[0-9a-f-]{36}$/.test(turnId) || !/^\d$/.test(index) || !existsSync(base + '.json')) return;
   const record: RecordData = JSON.parse(readFileSync(base + '.json', 'utf8'));
   const turn = record.turns.find(t => t.id === turnId);
-  if (historyOnly && !turn?.history) return;
   const image = (turn?.attachments ?? turn?.images)?.[Number(index)];
   if (image) return { name: image.name, mimeType: image.mimeType, bytes: readFileSync(join(base, turnId, index)) };
 }
