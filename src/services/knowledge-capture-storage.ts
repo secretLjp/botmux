@@ -28,14 +28,13 @@ export function appendMarkdown(job: CaptureJob, source: string) {
   const path = job.target;
   const stamp = '<!-- ' + marker(job) + ' -->';
   const saved = () => existsSync(path) && readFileSync(path, 'utf8').includes(stamp);
-  if (!saved()) {
-    mkdirSync(dirname(path), { recursive: true });
-    const { title, body } = job.draft!;
-    const fd = openSync(path, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { appendFileSync(fd, `\n\n## ${title}\n\n${body}\n\n> ${captureTime(job.at)} · [原会话](${source})\n\n${stamp}\n`); } finally { closeSync(fd); }
-    if (!saved()) throw new CaptureError('未能确认 Markdown 写入结果');
-  }
-  return path;
+  if (saved()) return { receipt: path, existing: true };
+  mkdirSync(dirname(path), { recursive: true });
+  const { title, body } = job.draft!;
+  const fd = openSync(path, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  try { appendFileSync(fd, `\n\n## ${title}\n\n${body}\n\n> ${captureTime(job.at)} · [原会话](${source})\n\n${stamp}\n`); } finally { closeSync(fd); }
+  if (!saved()) throw new CaptureError('未能确认 Markdown 写入结果');
+  return { receipt: path, existing: false };
 }
 
 type Request = (method: 'GET' | 'POST', url: string, params?: Record<string, unknown>, data?: Record<string, unknown>) => Promise<any>;
@@ -74,7 +73,7 @@ export async function appendDocument(job: CaptureJob, source: string, request: R
     if (typeof content !== 'string') throw new CaptureError('无法核对云文档，请检查机器人读取权限');
     return content.includes(stamp);
   };
-  if (await saved()) return job.target;
+  if (await saved()) return { receipt: job.target, existing: true };
   const { title, body } = job.draft!;
   const lines = body.split('\n').map(line => line.trim()).filter(Boolean);
   const children = [
@@ -94,5 +93,5 @@ export async function appendDocument(job: CaptureJob, source: string, request: R
     { document_revision_id: -1, client_token: token }, { index: -1, children });
   if (!await saved()) throw new CaptureError('写入后暂未读到收录编号，请稍后重试');
   const anchor = result.children?.[0]?.block_id;
-  return anchor ? job.target + '#' + anchor : job.target;
+  return { receipt: anchor ? job.target + '#' + anchor : job.target, existing: false };
 }

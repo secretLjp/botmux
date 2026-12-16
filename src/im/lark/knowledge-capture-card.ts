@@ -50,11 +50,12 @@ export function captureResultCard(job: CaptureJob, source: string) {
     schema: '2.0',
     header: {
       template: job.error ? 'orange' : 'green',
-      title: { tag: 'plain_text', content: job.error ? '收录未完成' : '已收录 · ' + job.draft!.title },
+      title: { tag: 'plain_text', content: job.error ? '收录未完成' : job.draft ? '已收录 · ' + job.draft.title : '已收录过' },
       subtitle: { tag: 'plain_text', content: subtitle },
     },
     body: { elements: [
-      { tag: 'div', text: { tag: 'plain_text', content: job.error ?? capturePreview(job.draft!.body) } },
+      { tag: 'div', text: { tag: 'plain_text', content: job.error ?? (job.draft
+        ? capturePreview(job.draft.body) : '目标中已有这条记录，已保留原文，本次没有重复写入。') } },
       { tag: 'column_set', flex_mode: 'flow', columns: controls.map(button => ({
         tag: 'column', width: 'auto', elements: [button],
       })) },

@@ -160,6 +160,52 @@ describe('durable capture', () => {
     expect(readFileSync(input.target, 'utf8').split(draft.title)).toHaveLength(2);
   });
 
+  it.each(['markdown', 'docx'] as const)('never previews an unwritten draft after a lost %s acknowledgement and a scope change', async destination => {
+    const steps = workers();
+    input.settings.destination = destination;
+    if (destination === 'docx') input.target = input.settings.target = 'https://test.feishu.cn/docx/Doc';
+    let content = '';
+    let posts = 0;
+    const api = async (method: string, _url: string, _params: unknown, data: any) => {
+      if (method === 'GET') return { content };
+      posts++;
+      content += data.children.at(-1).text.elements.at(-1).text_run.content;
+      return {};
+    };
+    const replacement = { title: 'unsaved title', body: 'unsaved body' };
+    steps.summarize = async j => j.settings.scope === 'turn' ? replacement : draft;
+    let loseAck = true;
+    steps.append = async j => {
+      const result = destination === 'markdown' ? appendMarkdown(j, 'source') : await appendDocument(j, 'source', api, () => true);
+      if (loseAck) { loseAck = false; throw new Error('lost'); }
+      return result;
+    };
+    const cards: string[] = [];
+    steps.notify = async j => { cards.push(captureResultCard(j, 'source')); };
+    const first = new CaptureQueue(dir, input.app, steps);
+    first.enqueue(input);
+    await first.close();
+    expect(cards[0]).toContain('knowledge_retry');
+    const changed = { ...input, settings: { ...input.settings, scope: 'turn' as const } };
+    const retry = new CaptureQueue(dir, input.app, steps);
+    retry.enqueue(changed);
+    await retry.close();
+    const reopened = new CaptureQueue(dir, input.app, steps);
+    expect(reopened.enqueue(changed)).toBe('done');
+    await reopened.close();
+    expect(cards).toHaveLength(3);
+    for (const card of cards.slice(1)) {
+      expect(card).not.toContain('unsaved');
+      expect(card).not.toContain('knowledge_retry');
+      expect(card).toContain(input.settings.target);
+    }
+    if (destination === 'markdown') {
+      const saved = readFileSync(input.target, 'utf8');
+      expect(saved.split(draft.title)).toHaveLength(2);
+      expect(saved).not.toContain(replacement.body);
+    } else expect(posts).toBe(1);
+  });
+
   it('drains a request submitted immediately after an empty boot recovery', async () => {
     const steps = workers();
     const q = new CaptureQueue(dir, input.app, steps);
@@ -225,7 +271,7 @@ describe('durable capture', () => {
     await expect(appendDocument(j, 'source', api, () => false)).rejects.toThrow();
     expect(posts).toBe(0);
     await expect(appendDocument(j, 'source', api, () => true)).rejects.toThrow('lost response');
-    await expect(appendDocument(j, 'source', api, () => true)).resolves.toBe(j.target);
+    await expect(appendDocument(j, 'source', api, () => true)).resolves.toEqual({ receipt: j.target, existing: true });
     expect(posts).toBe(1);
   });
 });

@@ -30,7 +30,7 @@ export interface CaptureJob extends CaptureRequest {
 export interface CaptureSteps {
   allowed(job: CaptureRequest): boolean;
   summarize(job: CaptureJob): Promise<NonNullable<CaptureJob['draft']>>;
-  append(job: CaptureJob): Promise<string>;
+  append(job: CaptureJob): Promise<{ receipt: string; existing: boolean }>;
   notify(job: CaptureJob): Promise<void>;
 }
 
@@ -136,7 +136,10 @@ export class CaptureQueue {
           this.save(job, 'running');
         }
         if (!this.steps.allowed(job)) throw new CaptureError('权限或目标已变更，未继续写入');
-        job.receipt = await this.steps.append(job);
+        const result = await this.steps.append(job);
+        job.receipt = result.receipt;
+        // A matching marker proves the entry exists, not that this draft was saved.
+        if (result.existing) delete job.draft;
         this.save(job, 'notice');
       } catch (error) {
         job.error = error instanceof CaptureError ? error.message
