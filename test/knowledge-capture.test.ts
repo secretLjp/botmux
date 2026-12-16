@@ -170,7 +170,7 @@ describe('durable capture', () => {
       if (method === 'GET') return { content };
       posts++;
       content += data.children.at(-1).text.elements.at(-1).text_run.content;
-      return {};
+      return { children: [{ block_id: 'saved-heading' }] };
     };
     const replacement = { title: 'unsaved title', body: 'unsaved body' };
     steps.summarize = async j => j.settings.scope === 'turn' ? replacement : draft;
@@ -195,6 +195,7 @@ describe('durable capture', () => {
     await reopened.close();
     expect(cards).toHaveLength(3);
     for (const card of cards.slice(1)) {
+      expect(card).toContain('已收录过');
       expect(card).not.toContain('unsaved');
       expect(card).not.toContain('knowledge_retry');
       expect(card).toContain(input.settings.target);
@@ -204,6 +205,14 @@ describe('durable capture', () => {
       expect(saved.split(draft.title)).toHaveLength(2);
       expect(saved).not.toContain(replacement.body);
     } else expect(posts).toBe(1);
+
+    const fresh = new CaptureQueue(dir, input.app, steps);
+    fresh.enqueue({ ...input, turn: 'fresh' });
+    await fresh.close();
+    const savedCard = JSON.parse(cards.at(-1)!);
+    expect(savedCard.header.title.content).toContain(draft.title);
+    expect(savedCard.body.elements[0].text.content).toContain('对比编译时间');
+    if (destination === 'docx') expect(cards.at(-1)).toContain(input.target + '#saved-heading');
   });
 
   it('drains a request submitted immediately after an empty boot recovery', async () => {
