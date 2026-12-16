@@ -84,6 +84,25 @@ it.each(['chat', 'shared'] as const)('merges and orders shared history for %s ev
   });
 });
 
+it('keeps an unchanged question converted to a topic after delivery, excluding later edits and replies', async () => {
+  const { job, detail, chat, thread, generate, message } = topicCapture('chat', 'chat');
+  const at = Date.now();
+  stageSessionTurnInbound(dir, job.session, job.turn, { via: 'lark', messageId: job.input, text: '原提问',
+    placement: { kind: 'chat' } });
+  recordSessionTurnInput({ dataDir: dir, sessionId: job.session, turnId: job.turn, input: '原提问', cliId: 'codex', at });
+  const request = { ...job, start: at - 1, end: at + 5 };
+  detail.mockResolvedValue({ items: [message(job.message, '', at + 5)] });
+  const root = { ...message(job.input, 'omt_new', at), update_time: String(at + 10), updated: true,
+    body: { content: JSON.stringify({ text: '原提问' }) } };
+  chat.mockResolvedValue({ messages: [root], hasMore: false });
+  thread.mockResolvedValue([root, message('om_later', 'omt_new', at + 10)]);
+  await summarizeCapture(request);
+  expect(JSON.parse(generate.mock.calls[0][1])).toMatchObject({ question: [{ text: '原提问' }], history: [] });
+  root.body.content = JSON.stringify({ text: '事后编辑' });
+  await expect(summarizeCapture(request)).rejects.toThrow('未能读取');
+  expect(generate).toHaveBeenCalledTimes(1);
+});
+
 it('keeps ordinary quotes but not independent topics in a chat-topic main session', async () => {
   const { job, bot, detail, chat, thread, generate, message } = topicCapture('chat');
   bot.config.chatReplyModes = { [job.chat]: 'shared' };

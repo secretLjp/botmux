@@ -4,7 +4,7 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import { getMessageDetail, getMessageThreadId, listMessagesByThreadId, listSessionMessagesPage } from '../im/lark/client.js';
 import { parseApiMessage, isPureCardUpgradeFallback } from '../im/lark/message-parser.js';
 import { projectGroupContextCard } from '../im/lark/group-context-card.js';
-import { readSessionTurns } from './session-turns.js';
+import { readSessionTurns, type SessionTurnInbound } from './session-turns.js';
 import { readSessionRowFromDisk, readSessionsByRoots } from './session-store.js';
 import { scrubSecrets } from './insight/scrub.js';
 import { buildOneShotEnv, oneShotTitleAllowed, resolveOneShotCommand } from './session-group-title.js';
@@ -30,14 +30,16 @@ function textOf(raw: any) {
   return isPureCardUpgradeFallback(text) ? '' : scrubSecrets(text);
 }
 
-export function captureMaterial(job: CaptureJob, messages: any[], selected: any, inputs: string[]) {
+export function captureMaterial(job: CaptureJob, messages: any[], selected: any, inputs: string[], recorded: SessionTurnInbound[] = []) {
   const answer = textOf(selected);
   if (!answer || selected.chat_id !== job.chat || selected.message_id !== job.message) throw new CaptureError('原回复不可用，无法收录');
   const refs = new Set(inputs);
   if (!refs.size && selected.parent_id) refs.add(selected.parent_id);
   const prior = messages.filter(m => !m.deleted && (!m.chat_id || m.chat_id === job.chat)
     && m.message_id !== job.message && Number(m.create_time) <= job.end
-    && (!m.update_time || Number(m.update_time) <= job.end || m.msg_type === 'interactive')
+    // Lark bumps update_time when a question becomes a topic root, even without a text edit.
+    && (!m.update_time || Number(m.update_time) <= job.end || m.msg_type === 'interactive'
+      || recorded.some(input => input.messageId === m.message_id && input.text === textOf(m)))
     && (refs.has(m.message_id) || (job.settings.scope !== 'turn' && Number(m.create_time) >= job.start))
     && (m.msg_type === 'text' || m.msg_type === 'post' || m.msg_type === 'interactive'));
   const history = prior.map(m => ({ id: m.message_id, replyTo: m.parent_id, threadId: m.thread_id, from: m.sender?.sender_type, text: textOf(m) }))
@@ -57,7 +59,8 @@ async function material(request: CaptureJob) {
   const job = { ...request, end: Math.min(request.end, sent || request.end) };
   const turns = readSessionTurns(config.session.dataDir, job.session, 0, 10000).turns;
   const turn = turns.find(t => t.turnId === job.turn);
-  const inputs = turn?.inbound.filter(m => m.via === 'lark').map(m => m.messageId) ?? [];
+  const recorded = turn?.inbound.filter(m => m.via === 'lark') ?? [];
+  const inputs = recorded.map(m => m.messageId);
   if (turn && !inputs.length) throw new CaptureError('该回复没有可公开收录的飞书提问');
   if (!inputs.length && /^om_[\w-]+$/.test(job.input)) inputs.push(job.input);
   if (!inputs.length && selected.parent_id) inputs.push(selected.parent_id);
@@ -84,7 +87,7 @@ async function material(request: CaptureJob) {
     }
   }
   const ordered = [...messages.values()].sort((a, b) => Number(a.create_time) - Number(b.create_time));
-  return captureMaterial(job, ordered, selected, inputs);
+  return captureMaterial(job, ordered, selected, inputs, recorded);
 }
 
 async function addTopic(job: CaptureJob, threadId: string, messages: Map<string, any>, before = Infinity) {
