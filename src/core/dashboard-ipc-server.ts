@@ -3771,7 +3771,12 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
   try {
     const { getSkillFeedbackStore } = await import('../services/skill-feedback-store.js');
     let webhookDestinations: import('../services/feedback-outbox.js').FeedbackWebhookDestination[] | undefined;
-    try { webhookDestinations = ds ? getBot(ds.larkAppId).config.feedbackWebhooks?.destinations : undefined; } catch { /* bot gone */ }
+    let capture = false;
+    try {
+      const bot = ds && getBot(ds.larkAppId).config;
+      webhookDestinations = bot?.feedbackWebhooks?.destinations;
+      capture = !!bot?.knowledgeCapture?.enabled;
+    } catch { /* bot gone */ }
     const origin = ds?.managedTurnOrigin;
     const turnId = origin?.turnId;
     const { feedbackPolicyForRelayedDelivery } = await import('../services/feedback-relay-policy.js');
@@ -3783,7 +3788,7 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
     }
     const result = await recordRelayedTurnDelivery({
       ds,
-      capture: ds && getBot(ds.larkAppId).config.knowledgeCapture?.enabled,
+      capture,
       body,
       store: await getSkillFeedbackStore(config.session.dataDir),
       webhookDestinations,

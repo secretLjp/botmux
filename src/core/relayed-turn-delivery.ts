@@ -3,6 +3,7 @@ import type { FeedbackWebhookDestination } from '../services/feedback-outbox.js'
 import type { CompatibleFeedbackStore } from '../services/feedback-storage-types.js';
 import type { FeedbackPolicy } from '../services/feedback-policy.js';
 import { buildFeedbackElement } from '../im/lark/skill-feedback-card.js';
+import { captureAnchor } from '../services/knowledge-capture-anchor.js';
 
 /**
  * Daemon-side half of `botmux send --response-kind final` for a CLI that
@@ -96,8 +97,7 @@ export async function recordRelayedTurnDelivery(input: {
     } : {}),
     context: {
       ...(input.teamId ? { teamId: input.teamId } : {}),
-      ...(input.capture ? { capture: { start: Date.parse(ds.session.createdAt), dm: ds.session.chatType === 'p2p',
-        thread: ds.session.scope === 'thread', input: turnId } } : {}),
+      ...(input.capture ? { capture: captureAnchor(ds.larkAppId, ds.session, turnId) } : {}),
     },
   });
   return { ok: true, deliveryId: delivery.deliveryId, duplicate: false };

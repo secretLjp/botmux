@@ -29,6 +29,7 @@ import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js
 import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserverWorkerLoss, assertExecutionCapacityObservation, confirmExecutionCapacityObservation, commitExecutionCapacityObservationAliases,
   type ExecutionCapacityObservationReceipt } from '../services/execution-capacity-observer.js';
 import { captureEnabled } from '../services/knowledge-capture-config.js';
+import { captureAnchor } from '../services/knowledge-capture-anchor.js';
 import { attachCaptureButton } from '../im/lark/knowledge-capture-card.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
@@ -43980,7 +43981,7 @@ async function persistFinalOutputDelivery(
       webhookDestinations,
       context: {
         ...(captureEnabled(getBot(ds.larkAppId).config.knowledgeCapture, ds.chatType === 'p2p') ? {
-          capture: { dm: ds.chatType === 'p2p', start: Date.parse(ds.session.createdAt), thread: ds.scope === 'thread', input: msg.replyTurnId ?? msg.turnId },
+          capture: captureAnchor(ds.larkAppId, ds.session, msg.replyTurnId ?? msg.turnId),
         } : {}),
         ...(resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) } : {}) },
     });

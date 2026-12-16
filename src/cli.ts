@@ -12272,6 +12272,7 @@ import {
 import { buildFeedbackElement } from './im/lark/skill-feedback-card.js';
 import { attachCaptureButton } from './im/lark/knowledge-capture-card.js';
 import { captureEnabled } from './services/knowledge-capture-config.js';
+import { captureAnchor } from './services/knowledge-capture-anchor.js';
 import { buildReplyCardActionOverflow } from './im/lark/reply-card-actions.js';
 import { buildCompletionProposalElement } from './im/lark/completion-proposal-card.js';
 import { composeFinalCardSections, customFinalCardError } from './im/lark/final-card-sections.js';
@@ -18352,8 +18353,7 @@ async function cmdSend(
           // one: they must keep firing with the card turned off.
           webhookDestinations: feedbackWebhookDestinations,
           context: {
-            ...(captureReply ? { capture: { start: Date.parse(s.createdAt), dm: s.chatType === 'p2p',
-              thread: s.scope === 'thread', input: deliveryTurnId } } : {}),
+            ...(captureReply ? { capture: captureAnchor(appId, s, deliveryTurnId) } : {}),
             ...(resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: resolveDataDir(), chatId: targetChatId }) } : {}) },
         });
       } catch (error) {

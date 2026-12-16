@@ -81,7 +81,7 @@ export async function handleCapture(app: string, actor: string, message: string 
       if (!message) throw new CaptureError('找不到原回复');
       const store = await getSkillFeedbackStore(config.session.dataDir);
       const d = await store.findDeliveryByPlatformMessage('lark', app, message);
-      const anchor = d?.context?.capture as { start: number; dm: boolean; thread: boolean; input: string } | undefined;
+      const anchor = d?.context?.capture as ReturnType<typeof import('./knowledge-capture-anchor.js').captureAnchor> | undefined;
       if (!d?.sessionId || !d.turnId || !d.chatId || d.botAppId !== app || (chat && chat !== d.chatId)
         || !anchor || !anchor.start) throw new CaptureError('原回复记录不可用，请稍后重试');
       const settings = getBot(app).config.knowledgeCapture;

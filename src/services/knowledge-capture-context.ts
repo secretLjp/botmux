@@ -1,10 +1,11 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
-import { getChatModeStrict, getMessageDetail, listMessagesByThreadId, listSessionMessagesPage } from '../im/lark/client.js';
+import { getMessageDetail, getMessageThreadId, listMessagesByThreadId, listSessionMessagesPage } from '../im/lark/client.js';
 import { parseApiMessage, isPureCardUpgradeFallback } from '../im/lark/message-parser.js';
 import { projectGroupContextCard } from '../im/lark/group-context-card.js';
 import { readSessionTurns } from './session-turns.js';
+import { readSessionRowFromDisk, readSessionsByRoots } from './session-store.js';
 import { scrubSecrets } from './insight/scrub.js';
 import { buildOneShotEnv, oneShotTitleAllowed, resolveOneShotCommand } from './session-group-title.js';
 import { generateIsolatedCodexText } from './codex-app-threads.js';
@@ -39,54 +40,115 @@ export function captureMaterial(job: CaptureJob, messages: any[], selected: any,
     && (!m.update_time || Number(m.update_time) <= job.end || m.msg_type === 'interactive')
     && (refs.has(m.message_id) || (job.settings.scope !== 'turn' && Number(m.create_time) >= job.start))
     && (m.msg_type === 'text' || m.msg_type === 'post' || m.msg_type === 'interactive'));
-  const history = prior.map(m => ({ id: m.message_id, replyTo: m.parent_id, from: m.sender?.sender_type, text: textOf(m) }))
+  const history = prior.map(m => ({ id: m.message_id, replyTo: m.parent_id, threadId: m.thread_id, from: m.sender?.sender_type, text: textOf(m) }))
     .filter(m => m.text);
   const question = history.filter(m => refs.has(m.id));
   if (!question.length) throw new CaptureError('未能读取这次回答对应的提问，请检查消息读取权限');
   return { question, answer, history: history.filter(m => !refs.has(m.id)) };
 }
 
-async function material(job: CaptureJob) {
-  const detail = async (id: string) => (await getMessageDetail(job.app, id))?.items?.[0];
-  const selected = await detail(job.message);
-  if (!selected || selected.deleted || selected.chat_id !== job.chat || selected.message_id !== job.message) throw new CaptureError('原回复已撤回或不可读取');
-  const mode = job.dm ? 'p2p' : await getChatModeStrict(job.app, job.chat);
-  if (mode === 'unknown') throw new CaptureError('无法确认群类型，请稍后重试');
-  // Regular groups may route native topics through one shared BotMux session.
-  // A plain quote can have root_id but no thread_id.
-  const scoped = mode === 'topic' || job.thread || !!job.root || (mode === 'group' && !!selected.thread_id);
-  const threadId = scoped ? selected.thread_id : undefined;
-  if (scoped && !isNativeTopicId(threadId)) throw new CaptureError('无法确认原回复所属话题，请稍后重试');
-  const turn = readSessionTurns(config.session.dataDir, job.session, 0, 10000).turns.find(t => t.turnId === job.turn);
+async function material(request: CaptureJob) {
+  const detail = async (id: string) => (await getMessageDetail(request.app, id))?.items?.[0];
+  const selected = await detail(request.message);
+  if (!selected || selected.deleted || selected.chat_id !== request.chat || selected.message_id !== request.message) throw new CaptureError('原回复已撤回或不可读取');
+  // The delivery index may lag the final card update. A streaming card can
+  // also be created long before the answer is complete.
+  const sent = Number(selected.update_time || selected.create_time);
+  const job = { ...request, end: Math.min(request.end, sent || request.end) };
+  const turns = readSessionTurns(config.session.dataDir, job.session, 0, 10000).turns;
+  const turn = turns.find(t => t.turnId === job.turn);
   const inputs = turn?.inbound.filter(m => m.via === 'lark').map(m => m.messageId) ?? [];
   if (turn && !inputs.length) throw new CaptureError('该回复没有可公开收录的飞书提问');
   if (!inputs.length && /^om_[\w-]+$/.test(job.input)) inputs.push(job.input);
   if (!inputs.length && selected.parent_id) inputs.push(selected.parent_id);
   if (!inputs.length) throw new CaptureError('原提问不可用，无法定位这轮问答');
-  let messages: any[] = [];
-  // The general history reader can scan the entire chat when a topic root is unavailable.
-  if (threadId && job.settings.scope !== 'turn') {
-    messages = await listMessagesByThreadId(job.app, threadId, 0);
-  } else if (job.settings.scope !== 'turn') {
-    let pageToken: string | undefined;
-    do {
-      const page = await listSessionMessagesPage(job.app, {
-        scope: 'chat', chatId: job.chat, limit: 100, pageToken,
-      });
-      messages.unshift(...page.messages);
-      pageToken = page.pageToken;
-      if (page.messages.some(m => Number(m.create_time) < job.start)) break;
-    } while (pageToken);
+
+  const independent = job.thread !== false || !!job.root;
+  const threadId = independent ? selected.thread_id : undefined;
+  if (independent && (!isNativeTopicId(threadId) || (job.root && selected.root_id && selected.root_id !== job.root))) {
+    throw new CaptureError('无法确认原回复所属话题，请稍后重试');
   }
-  for (const id of inputs) {
-    if (!messages.some(m => m.message_id === id)) {
-      if (threadId && job.settings.scope !== 'turn' && id !== selected.root_id) continue;
-      const item = await detail(id);
-      if (item?.chat_id === job.chat) messages.unshift(item);
+  const messages = new Map<string, any>();
+  if (job.settings.scope !== 'turn') {
+    if (independent) {
+      await addTopic(job, threadId, messages);
+    } else {
+      await addChatHistory(job, selected, turns, messages);
     }
   }
-  const sameConversation = messages.filter(m => threadId ? m.thread_id === threadId : mode !== 'group' || !m.thread_id);
-  return captureMaterial(job, sameConversation, selected, inputs);
+  for (const id of inputs) {
+    if (messages.has(id)) continue;
+    const item = await detail(id);
+    if (item?.chat_id === job.chat && item.message_id === id && (!independent || item.thread_id === threadId)) {
+      messages.set(id, item);
+    }
+  }
+  const ordered = [...messages.values()].sort((a, b) => Number(a.create_time) - Number(b.create_time));
+  return captureMaterial(job, ordered, selected, inputs);
+}
+
+async function addTopic(job: CaptureJob, threadId: string, messages: Map<string, any>, before = Infinity) {
+  for (const m of await listMessagesByThreadId(job.app, threadId, 0)) {
+    if (m.thread_id === threadId && (!m.chat_id || m.chat_id === job.chat) && Number(m.create_time) < before) {
+      messages.set(m.message_id, m);
+    }
+  }
+}
+
+async function addChatHistory(job: CaptureJob, selected: any, turns: ReturnType<typeof readSessionTurns>['turns'], messages: Map<string, any>) {
+  const roots = new Map<string, string>();
+  const starters = [];
+  let pageToken: string | undefined;
+  do {
+    const page = await listSessionMessagesPage(job.app, { scope: 'chat', chatId: job.chat, limit: 100, pageToken });
+    for (const m of page.messages) {
+      if ((m.chat_id && m.chat_id !== job.chat) || Number(m.create_time) > job.end) continue;
+      if (!m.thread_id) messages.set(m.message_id, m);
+      else if (isNativeTopicId(m.thread_id) && Number(m.create_time) >= job.start) {
+        roots.set(m.root_id || m.message_id, m.thread_id);
+        starters.push(m);
+      }
+    }
+    pageToken = page.pageToken;
+    if (page.messages.some(m => Number(m.create_time) < job.start)) break;
+  } while (pageToken);
+
+  // A chat page carries topic starters, not their replies. Session aliases and
+  // recorded turns also cover topics opened before the current history window.
+  const linked = new Set<string>();
+  const session = readSessionRowFromDisk(job.session, job.app);
+  for (const [root, alias] of Object.entries(session?.replyThreadAliases ?? {})) {
+    if (Date.parse(alias.createdAt) <= job.end) linked.add(root);
+  }
+  for (const t of turns) {
+    if (t.at > job.end) continue;
+    for (const m of t.inbound) {
+      if (m.via === 'lark' && m.placement.kind === 'thread') linked.add(m.placement.rootMessageId);
+    }
+  }
+  const topics = new Map<string, number>();
+  if (isNativeTopicId(selected.thread_id)) {
+    const root = selected.root_id || selected.message_id;
+    linked.add(root);
+    roots.set(root, selected.thread_id);
+  }
+  // A separately routed thread takes precedence over an older chat alias.
+  const candidates = job.sharedTopics ? new Set([...linked, ...roots.keys()]) : linked;
+  const separated = new Map<string, number>();
+  for (const s of readSessionsByRoots(candidates)) {
+    if (s.larkAppId !== job.app || s.chatId !== job.chat || s.scope === 'chat') continue;
+    const at = Date.parse(s.createdAt);
+    if (at <= job.end) separated.set(s.rootMessageId, Math.min(at, separated.get(s.rootMessageId) ?? Infinity));
+  }
+  for (const root of candidates) {
+    if (separated.has(root) && !linked.has(root)) continue;
+    const id = roots.get(root) ?? await getMessageThreadId(job.app, root);
+    if (isNativeTopicId(id)) topics.set(id, separated.get(root) ?? Infinity);
+  }
+  for (const m of starters) {
+    if (Number(m.create_time) < (topics.get(m.thread_id) ?? 0)) messages.set(m.message_id, m);
+  }
+  for (const [id, before] of topics) await addTopic(job, id, messages, before);
 }
 
 const schema = { type: 'object', additionalProperties: false, required: ['title', 'body'],

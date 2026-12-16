@@ -12,6 +12,7 @@ export interface CaptureRequest {
   message: string;
   input: string;
   thread?: boolean;
+  sharedTopics?: boolean;
   root?: string;
   start: number;
   end: number;
