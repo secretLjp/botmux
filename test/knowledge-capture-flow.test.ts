@@ -60,6 +60,41 @@ it.each(['related', 'session'] as const)('reads only the selected topic without 
   });
 });
 
+it('uses the native topic even when a regular group shares one BotMux session', async () => {
+  const { job, mode, thread, chat, generate, message } = topicCapture();
+  mode.mockResolvedValue('group');
+  thread.mockResolvedValue([message(job.input), message('om_followup'), message('om_other', 'omt_other')]);
+  await summarizeCapture({ ...job, thread: false });
+  expect(thread).toHaveBeenCalledWith(job.app, 'omt_current', 0);
+  expect(chat).not.toHaveBeenCalled();
+  expect(JSON.parse(generate.mock.calls[0][1])).toMatchObject({
+    question: [{ id: job.input }], history: [{ id: 'om_followup' }],
+  });
+});
+
+it('keeps quoted messages in the regular group chat and excludes native topic roots', async () => {
+  const { job, mode, detail, chat, thread, generate, message } = topicCapture();
+  mode.mockResolvedValue('group');
+  const quote = (id: string) => ({ ...message(id), thread_id: undefined, root_id: 'om_original' });
+  detail.mockResolvedValue({ items: [quote(job.message)] });
+  chat.mockResolvedValue({ messages: [quote(job.input), quote('om_previous'), message('om_topic')], hasMore: false });
+  await summarizeCapture({ ...job, thread: false });
+  expect(thread).not.toHaveBeenCalled();
+  expect(JSON.parse(generate.mock.calls[0][1])).toMatchObject({
+    question: [{ id: job.input }], history: [{ id: 'om_previous' }],
+  });
+});
+
+it('does not restore a topic question into a flat group answer by direct lookup', async () => {
+  const { job, mode, detail, message, generate } = topicCapture();
+  mode.mockResolvedValue('group');
+  job.settings.scope = 'turn';
+  detail.mockResolvedValueOnce({ items: [{ ...message(job.message), thread_id: undefined }] })
+    .mockResolvedValue({ items: [message(job.input)] });
+  await expect(summarizeCapture(job)).rejects.toThrow('对应的提问');
+  expect(generate).not.toHaveBeenCalled();
+});
+
 it('preserves the original thread scope after the chat switches to group mode', async () => {
   const { job, thread, chat, mode, generate } = topicCapture();
   mode.mockResolvedValue('group');

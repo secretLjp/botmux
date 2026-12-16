@@ -1,5 +1,6 @@
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
+import { isNativeTopicId } from '../core/native-topic-id.js';
 import { getChatModeStrict, getMessageDetail, listMessagesByThreadId, listSessionMessagesPage } from '../im/lark/client.js';
 import { parseApiMessage, isPureCardUpgradeFallback } from '../im/lark/message-parser.js';
 import { projectGroupContextCard } from '../im/lark/group-context-card.js';
@@ -51,9 +52,11 @@ async function material(job: CaptureJob) {
   if (!selected || selected.deleted || selected.chat_id !== job.chat || selected.message_id !== job.message) throw new CaptureError('原回复已撤回或不可读取');
   const mode = job.dm ? 'p2p' : await getChatModeStrict(job.app, job.chat);
   if (mode === 'unknown') throw new CaptureError('无法确认群类型，请稍后重试');
-  const scoped = mode === 'topic' || job.thread || !!job.root;
+  // Regular groups may route native topics through one shared BotMux session.
+  // A plain quote can have root_id but no thread_id.
+  const scoped = mode === 'topic' || job.thread || !!job.root || (mode === 'group' && !!selected.thread_id);
   const threadId = scoped ? selected.thread_id : undefined;
-  if (scoped && !/^omt_[\w-]+$/.test(threadId)) throw new CaptureError('无法确认原回复所属话题，请稍后重试');
+  if (scoped && !isNativeTopicId(threadId)) throw new CaptureError('无法确认原回复所属话题，请稍后重试');
   const turn = readSessionTurns(config.session.dataDir, job.session, 0, 10000).turns.find(t => t.turnId === job.turn);
   const inputs = turn?.inbound.filter(m => m.via === 'lark').map(m => m.messageId) ?? [];
   if (turn && !inputs.length) throw new CaptureError('该回复没有可公开收录的飞书提问');
@@ -63,7 +66,7 @@ async function material(job: CaptureJob) {
   let messages: any[] = [];
   // The general history reader can scan the entire chat when a topic root is unavailable.
   if (threadId && job.settings.scope !== 'turn') {
-    messages = (await listMessagesByThreadId(job.app, threadId, 0)).filter(m => m.thread_id === threadId);
+    messages = await listMessagesByThreadId(job.app, threadId, 0);
   } else if (job.settings.scope !== 'turn') {
     let pageToken: string | undefined;
     do {
@@ -79,11 +82,11 @@ async function material(job: CaptureJob) {
     if (!messages.some(m => m.message_id === id)) {
       if (threadId && job.settings.scope !== 'turn' && id !== selected.root_id) continue;
       const item = await detail(id);
-      if (threadId && item?.thread_id !== threadId) continue;
       if (item?.chat_id === job.chat) messages.unshift(item);
     }
   }
-  return captureMaterial(job, messages, selected, inputs);
+  const sameConversation = messages.filter(m => threadId ? m.thread_id === threadId : mode !== 'group' || !m.thread_id);
+  return captureMaterial(job, sameConversation, selected, inputs);
 }
 
 const schema = { type: 'object', additionalProperties: false, required: ['title', 'body'],
