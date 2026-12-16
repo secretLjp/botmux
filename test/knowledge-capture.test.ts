@@ -36,7 +36,8 @@ describe('capture control', () => {
 
   it('limits the control to configured chats and targets', () => {
     expect(captureEnabled(defaultCapture, true)).toBe(false);
-    const config = { ...input.settings, chats: 'group' as const };
+    expect(captureEnabled(defaultCapture, false)).toBe(false);
+    const config = input.settings;
     expect(captureEnabled(config, true)).toBe(false);
     expect(captureEnabled(config, false)).toBe(true);
     for (const target of ['../other.md', '/tmp/private.md', 'knowledge/docs-cache/file.md', 'x.json']) {

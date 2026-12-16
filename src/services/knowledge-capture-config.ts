@@ -9,7 +9,7 @@ export interface KnowledgeCapture {
 }
 
 export const defaultCapture: KnowledgeCapture = {
-  enabled: false, chats: 'all', scope: 'related', name: '经验总结',
+  enabled: false, chats: 'group', scope: 'related', name: '经验总结',
   prompt: '提炼背景、关键步骤、结果和可复用的经验，保留适用条件，省略无关讨论和空章节。',
   destination: 'markdown', target: 'knowledge/collections/experiences.md',
 };
