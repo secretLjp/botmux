@@ -10,6 +10,7 @@ import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import * as transport from '../src/im/lark/client.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { recoverCaptures } from '../src/services/knowledge-capture.js';
+import { summarizeCapture } from '../src/services/knowledge-capture-context.js';
 import { CaptureQueue } from '../src/services/knowledge-capture-queue.js';
 import { defaultCapture } from '../src/services/knowledge-capture-config.js';
 import * as model from '../src/services/codex-app-threads.js';
@@ -23,6 +24,70 @@ afterEach(async () => {
   await __testOnly_closeSkillFeedbackStores();
   config.session.dataDir = original;
   rmSync(dir, { force: true, recursive: true });
+});
+
+function topicCapture() {
+  config.session.dataDir = dir = mkdtempSync(join(tmpdir(), 'capture-topic-'));
+  const app = 'cli_capture_topic';
+  const settings = { ...defaultCapture, enabled: true };
+  registerBot({ larkAppId: app, larkAppSecret: 'test', cliId: 'codex-app', workingDir: dir,
+    allowedUsers: ['ou_manager'], knowledgeCapture: settings } as BotConfig);
+  const job = { app, settings, chat: 'oc_chat', actor: 'ou_manager', dm: false, session: 'session', turn: 'turn',
+    message: 'om_reply', input: 'om_question', start: 10, end: 30, id: 'capture', at: 31, target: 'notes.md' };
+  const message = (id: string, thread = 'omt_current') => ({
+    message_id: id, chat_id: job.chat, thread_id: thread, create_time: '20', msg_type: 'text',
+    body: { content: JSON.stringify({ text: id }) },
+  });
+  const detail = vi.spyOn(transport, 'getMessageDetail').mockResolvedValue({ items: [message(job.message)] });
+  const mode = vi.spyOn(transport, 'getChatModeStrict').mockResolvedValue('topic');
+  const thread = vi.spyOn(transport, 'listMessagesByThreadId').mockResolvedValue([]);
+  const chat = vi.spyOn(transport, 'listSessionMessagesPage').mockResolvedValue({ messages: [], hasMore: false });
+  const generate = vi.spyOn(model, 'generateIsolatedCodexText').mockResolvedValue('{"title":"标题","body":"正文"}');
+  return { job, message, detail, mode, thread, chat, generate };
+}
+
+it.each(['related', 'session'] as const)('reads only the selected topic without a root in %s scope', async scope => {
+  const { job, thread, chat, detail, generate, message } = topicCapture();
+  job.settings.scope = scope;
+  thread.mockResolvedValue([message('om_history'), message('om_other', 'omt_other'), message(job.input),
+    { ...message('om_later'), create_time: '31' }]);
+  await summarizeCapture(job);
+  expect(thread).toHaveBeenCalledWith(job.app, 'omt_current', 0);
+  expect(chat).not.toHaveBeenCalled();
+  expect(detail).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(generate.mock.calls[0][1])).toMatchObject({
+    question: [{ id: job.input }], answer: job.message, history: [{ id: 'om_history' }],
+  });
+});
+
+it('preserves the original thread scope after the chat switches to group mode', async () => {
+  const { job, thread, chat, mode, generate } = topicCapture();
+  mode.mockResolvedValue('group');
+  thread.mockRejectedValue(new Error('thread unavailable'));
+  await expect(summarizeCapture({ ...job, thread: true })).rejects.toThrow('thread unavailable');
+  expect(chat).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it.each(['unknown', 'topic'] as const)('stops before reading history with unresolved %s scope', async type => {
+  const { job, detail, message, mode, chat, thread, generate } = topicCapture();
+  mode.mockResolvedValue(type);
+  detail.mockResolvedValue({ items: [message(job.message, '')] });
+  await expect(summarizeCapture(job)).rejects.toThrow(type === 'unknown' ? '群类型' : '所属话题');
+  expect(chat).not.toHaveBeenCalled();
+  expect(thread).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it.each(['turn', 'related'] as const)('rejects a question from another topic in %s scope', async scope => {
+  const { job, detail, message, chat, generate } = topicCapture();
+  job.settings.scope = scope;
+  detail.mockResolvedValueOnce({ items: [message(job.message)] })
+    .mockResolvedValue({ items: [message(job.input, 'omt_other')] });
+  await expect(summarizeCapture(job)).rejects.toThrow('对应的提问');
+  expect(detail).toHaveBeenCalledTimes(scope === 'turn' ? 2 : 1);
+  expect(chat).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
 });
 
 it('does not replay a full-session draft after a bot switched to current exchange only', async () => {
@@ -68,6 +133,7 @@ it('saves a real final card from a co-owner click, including after the session h
   const answer = { message_id: 'om_reply', chat_id: chat, create_time: '21', msg_type: 'interactive', body: { content: raw } };
   const question = { message_id: 'om_question', chat_id: chat, create_time: '13', msg_type: 'text', body: { content: '{"text":"为什么构建变慢？"}' } };
   const detail = vi.spyOn(transport, 'getMessageDetail').mockResolvedValue({ items: [answer] });
+  vi.spyOn(transport, 'getChatModeStrict').mockResolvedValue('group');
   vi.spyOn(transport, 'listSessionMessagesPage').mockResolvedValue({ messages: [question, answer], hasMore: false });
   const notice = vi.spyOn(transport, 'sendEphemeralCard').mockResolvedValue('om_notice');
   const generate = vi.spyOn(model, 'generateIsolatedCodexText').mockResolvedValue(JSON.stringify({ title: '构建排队', body: '检查任务时间线' }));

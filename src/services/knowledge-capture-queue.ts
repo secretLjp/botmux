@@ -11,6 +11,7 @@ export interface CaptureRequest {
   turn: string;
   message: string;
   input: string;
+  thread?: boolean;
   root?: string;
   start: number;
   end: number;
