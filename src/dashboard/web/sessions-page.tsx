@@ -1403,6 +1403,7 @@ function isHistoryPage(body: unknown, previousToken?: string): boolean {
 
 export function HistoryModal(props: {
   state: HistoryState | null;
+  privateMessageId?: string;
   onClose: () => void;
   onLoadMore?: () => void;
   footer?: React.ReactNode;
@@ -1414,6 +1415,8 @@ export function HistoryModal(props: {
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const following = useRef(true);
+  const [unread, setUnread] = useState(false);
   const pinnedSessionRef = useRef<string | null>(null);
   const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
   const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
@@ -1428,6 +1431,24 @@ export function HistoryModal(props: {
     prependAnchorRef.current = null;
   }, [currentSessionId]);
 
+  function jumpToLatest() {
+    const el = bodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    following.current = true;
+    setUnread(false);
+  }
+
+  useLayoutEffect(() => {
+    following.current = true;
+    setUnread(false);
+  }, [currentSessionId]);
+
+  useLayoutEffect(() => {
+    if (!props.privateMessageId) return;
+    if (following.current) jumpToLatest();
+    else setUnread(true);
+  }, [props.privateMessageId]);
+
   // Initial open pins to the newest message; prepending older messages keeps the
   // current reading position stable and clears stale anchors on empty/failed pages.
   useLayoutEffect(() => {
@@ -1441,7 +1462,7 @@ export function HistoryModal(props: {
       return;
     }
     if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
-      el.scrollTop = el.scrollHeight;
+      jumpToLatest();
       pinnedSessionRef.current = props.state.sessionId;
     }
   }, [loaded, props.state?.sessionId, count, loadingMore]);
@@ -1472,7 +1493,10 @@ export function HistoryModal(props: {
             </span>
           </div>
           {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
-          <div className="history-body" ref={bodyRef}>
+          <div className="history-body" ref={bodyRef} onScroll={({ currentTarget: el }) => {
+            following.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 32;
+            if (following.current) setUnread(false);
+          }}>
             {props.state.loading ? <LoadingState label={t('sessions.history.loading')} className="term-modal-loading" compact /> : null}
             {!props.state.loading && props.state.error ? (
               <div className="history-error">
@@ -1529,6 +1553,11 @@ export function HistoryModal(props: {
               />
             ) : null}
           </div>
+          {unread && !props.state.accessError && (
+            <button type="button" className="btn btn-sm" style={{ alignSelf: 'center' }} onClick={jumpToLatest}>
+              {t('sessions.history.newPrivateMessage')} ↓
+            </button>
+          )}
           {props.footer && !props.state.accessError ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
@@ -2907,6 +2936,8 @@ export function SessionsPage(): React.JSX.Element {
     ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
+  const latestPrivate = privateHistory.notes.reduce<HistoryMessageItem | undefined>((latest, note) =>
+    !latest || (note.createTime ?? 0) >= (latest.createTime ?? 0) ? note : latest, undefined);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
   const historyWithNotes = historyState && historyNotes.length ? {
     ...historyState,
@@ -3772,6 +3803,7 @@ export function SessionsPage(): React.JSX.Element {
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
         state={historyWithNotes}
+        privateMessageId={latestPrivate?.messageId}
         userBridge={historyState && historyBridge?.sessionId === historyState.sessionId ? historyBridge.bridge : null}
         onReply={setHistoryReplyTarget}
         onReactionsChange={(messageId, reactions) => {

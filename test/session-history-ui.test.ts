@@ -10,6 +10,7 @@ import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuRe
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { usePrivateHistory } from '../src/dashboard/web/session-history/AssistantComposer.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
 import { buildGrantCard } from '../src/im/lark/card-builder.js';
 import { buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
@@ -1306,6 +1307,63 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(rendered).not.toMatch(/hidden sample|orphaned secret|private number|invalid object/);
     expect(rendered).toMatch(/class="fh-card-input-box has-value">0<\/span>/);
     expect(rendered).not.toMatch(/<(input|textarea)\b/);
+  });
+
+  it('retries failed private reads, including initial load, without replaying writes', async () => {
+    stubBrowserWindow();
+    vi.useFakeTimers();
+    const read = vi.fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(Response.json({ turns: [], busy: true }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(Response.json({ turns: [], busy: false }));
+    vi.stubGlobal('fetch', read);
+    function Probe() {
+      const { view, error } = usePrivateHistory('private-session');
+      return error || (view?.busy ? 'busy' : 'ready');
+    }
+    try {
+      await act(async () => { renderer = TestRenderer.create(React.createElement(Probe)); });
+      for (const [ms, expected] of [[4000, 'offline'], [4000, 'busy'], [1000, 'offline'], [4000, 'ready']] as const) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        expect(renderer!.toJSON()).toBe(expected);
+      }
+      expect(read.mock.calls.map(([, init]) => JSON.parse(init.body).op)).toEqual(Array(5).fill('open'));
+    } finally {
+      await act(async () => renderer?.unmount());
+      renderer = undefined;
+      vi.useRealTimers();
+    }
+  });
+
+  it('follows private replies at the bottom and offers a jump when reading older messages', async () => {
+    stubBrowserWindow();
+    store.replaceSnapshot([{ sessionId: "private-session", status: "idle", larkAppId: "cli_a", cliId: "claude", title: "Private" }], null);
+    const body = { scrollHeight: 800, scrollTop: 0, clientHeight: 300 };
+    const modal = (id: string) => React.createElement(HistoryModal, {
+      state: { sessionId: 'private-session', loading: false, messages: [
+        { messageId: id, senderType: 'app', msgType: 'text', content: 'answer' },
+      ] },
+      privateMessageId: id,
+      onClose: () => {},
+    });
+    await act(async () => {
+      renderer = TestRenderer.create(modal('first'), {
+        createNodeMock: el => (el.props as any).className === 'history-body' ? body : null,
+      });
+    });
+    body.scrollHeight = 900;
+    await act(async () => renderer!.update(modal('second')));
+    expect(body.scrollTop).toBe(900);
+    body.scrollTop = 100;
+    await act(async () => renderer!.root.findByProps({ className: 'history-body' }).props.onScroll({ currentTarget: body }));
+    await act(async () => renderer!.update(modal('third')));
+    expect(body.scrollTop).toBe(100);
+    const jumps = () => renderer!.root.findAllByType('button').filter(b => b.children.includes(t('sessions.history.newPrivateMessage')));
+    await act(async () => jumps()[0].props.onClick());
+    expect(body.scrollTop).toBe(900);
+    expect(jumps()).toHaveLength(0);
   });
 
   it('mounts optional footer slot on HistoryModal without breaking callers that omit it', async () => {
