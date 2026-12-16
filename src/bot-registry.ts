@@ -92,6 +92,7 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
+import { parseCapture } from './services/knowledge-capture-config.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import {
   createDirectLarkClient,
@@ -3013,6 +3014,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   summaryMemory?: boolean;
   /** Optional target path for summary memory. Relative paths are resolved by the agent against the current project root; absolute paths are used as configured. */
   summaryMemoryPath?: string;
+  knowledgeCapture?: import('./services/knowledge-capture-config.js').KnowledgeCapture;
   /**
    * Legacy content/keyword trigger config. Kept parseable for config
    * compatibility, but message routing no longer fires non-@ content triggers.
@@ -5901,6 +5903,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       summaryRange,
       summaryMemory,
       summaryMemoryPath,
+      knowledgeCapture: parseCapture(entry.knowledgeCapture),
       contentTriggers,
       voice,
       pricing,

@@ -323,6 +323,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
+  { id: 'knowledge-capture', tab: 'cards', titleKey: 'botDefaults.knowledgeCapture', fieldKeys: ['botDefaults.capturePrompt', 'botDefaults.capturePath', 'botDefaults.captureDocUrl'] },
   { id: 'feedback', tab: 'cards', titleKey: 'botDefaults.sectionFeedback',
     fieldKeys: [...FEEDBACK_FIELD_KEYS, ...FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS] },
   {
@@ -848,6 +849,7 @@ export type BotDefaultsRow = {
   summaryRange?: { limit?: number; sinceHours?: number };
   summaryMemory?: boolean;
   summaryMemoryPath?: string;
+  knowledgeCapture?: import('../../services/knowledge-capture-config.js').KnowledgeCapture;
   p2pMode?: string;
   /** 最终回复投递方式的**生效值**（显式配置，否则按 CLI 缺省）。'transcript' = daemon
    *  从 CLI 转写自动取最终回复，模型不再被要求 botmux send；'send' = 模型自己 botmux send。 */
@@ -1062,6 +1064,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.sessionTag?.optionsCommand)
       || text(bot.sessionTag?.submitCommand)
       || (bot.sessionTag?.timeoutMs != null && bot.sessionTag.timeoutMs !== SESSION_TAG_DEFAULT_TIMEOUT_MS)],
+    ['knowledge-capture', bot.knowledgeCapture?.enabled === true],
     ['feedback', fields(bot.feedback)],
     ['oncall', fields(bot.oncallGroup)],
     ['reply-style', fields(bot.replyStyle)],

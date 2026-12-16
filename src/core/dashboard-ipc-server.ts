@@ -3771,7 +3771,12 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
   try {
     const { getSkillFeedbackStore } = await import('../services/skill-feedback-store.js');
     let webhookDestinations: import('../services/feedback-outbox.js').FeedbackWebhookDestination[] | undefined;
-    try { webhookDestinations = ds ? getBot(ds.larkAppId).config.feedbackWebhooks?.destinations : undefined; } catch { /* bot gone */ }
+    let capture = false;
+    try {
+      const bot = ds && getBot(ds.larkAppId).config;
+      webhookDestinations = bot?.feedbackWebhooks?.destinations;
+      capture = !!bot?.knowledgeCapture?.enabled;
+    } catch { /* bot gone */ }
     const origin = ds?.managedTurnOrigin;
     const turnId = origin?.turnId;
     const { feedbackPolicyForRelayedDelivery } = await import('../services/feedback-relay-policy.js');
@@ -3783,6 +3788,7 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
     }
     const result = await recordRelayedTurnDelivery({
       ds,
+      capture,
       body,
       store: await getSkillFeedbackStore(config.session.dataDir),
       webhookDestinations,
@@ -15585,6 +15591,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
     providerRecovery: (() => { try { return getBot(cachedLarkAppId).config.providerRecovery ?? null; } catch { return null; } })(),
     docSubscribeDefaultMode: cardPrefs.docSubscribeDefaultMode,
+    knowledgeCapture: cardPrefs.knowledgeCapture,
     summaryMemory: cardPrefs.summaryMemory,
     summaryMemoryPath: cardPrefs.summaryMemoryPath,
     restrictGrantCommands: grantPrefs.restrictGrantCommands,
@@ -15793,7 +15800,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
-    overloadAlert?: unknown; summaryMemory?: unknown; summaryMemoryPath?: unknown;
+    overloadAlert?: unknown; summaryMemory?: unknown; summaryMemoryPath?: unknown; knowledgeCapture?: unknown; checkCapture?: unknown;
     senderTag?: unknown;
     senderTagHideEmail?: unknown;
     hideLocalAddresses?: unknown;
@@ -15822,6 +15829,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     chatManagerEnabled?: boolean;
     chatManagerSharedTopic?: boolean;
     overloadAlert?: boolean; summaryMemory?: boolean; summaryMemoryPath?: string;
+    knowledgeCapture?: import('../services/knowledge-capture-config.js').KnowledgeCapture;
     senderTag?: boolean;
     senderTagHideEmail?: boolean;
     hideLocalAddresses?: boolean;
@@ -15960,6 +15968,18 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.senderTagHideEmail === 'boolean') patch.senderTagHideEmail = body.senderTagHideEmail;
   if (typeof body.hideLocalAddresses === 'boolean') patch.hideLocalAddresses = body.hideLocalAddresses;
   if (typeof body.overloadAlert === 'boolean') patch.overloadAlert = body.overloadAlert;
+  if (body.knowledgeCapture !== undefined) {
+    const { parseCapture } = await import('../services/knowledge-capture-config.js');
+    const settings = parseCapture(body.knowledgeCapture);
+    if (!settings) return jsonRes(res, 400, { ok: false, error: 'invalid_capture_settings' });
+    if (body.checkCapture === true || settings.enabled) {
+      const { checkCaptureTarget } = await import('../services/knowledge-capture.js');
+      try { await checkCaptureTarget(cachedLarkAppId, settings); }
+      catch (error) { return jsonRes(res, 400, { ok: false, error: (error as Error).message }); }
+    }
+    if (body.checkCapture === true) return jsonRes(res, 200, { ok: true });
+    patch.knowledgeCapture = settings;
+  }
   if (typeof body.summaryMemory === 'boolean') patch.summaryMemory = body.summaryMemory;
   if (typeof body.summaryMemoryPath === 'string') patch.summaryMemoryPath = body.summaryMemoryPath;
   if (typeof body.autoInviteOwnerOnGroupAdd === 'boolean') patch.autoInviteOwnerOnGroupAdd = body.autoInviteOwnerOnGroupAdd;

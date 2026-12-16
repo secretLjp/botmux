@@ -3,6 +3,7 @@ import type { FeedbackWebhookDestination } from '../services/feedback-outbox.js'
 import type { CompatibleFeedbackStore } from '../services/feedback-storage-types.js';
 import type { FeedbackPolicy } from '../services/feedback-policy.js';
 import { buildFeedbackElement } from '../im/lark/skill-feedback-card.js';
+import { captureAnchor } from '../services/knowledge-capture-anchor.js';
 
 /**
  * Daemon-side half of `botmux send --response-kind final` for a CLI that
@@ -44,6 +45,7 @@ export async function recordRelayedTurnDelivery(input: {
   store: Pick<CompatibleFeedbackStore, 'findDeliveryByPlatformMessage' | 'recordTurnDelivery'>;
   webhookDestinations?: FeedbackWebhookDestination[];
   teamId?: string;
+  capture?: boolean;
   feedback?: { policy: FeedbackPolicy; requesterSubjectId?: string };
 }): Promise<RelayedTurnDeliveryResult> {
   const { ds, body, store } = input;
@@ -93,7 +95,10 @@ export async function recordRelayedTurnDelivery(input: {
       requesterSubjectId: input.feedback.requesterSubjectId,
       baseCard: { schema: '2.0', body: { elements: [buildFeedbackElement(input.feedback.policy)] } },
     } : {}),
-    context: input.teamId ? { teamId: input.teamId } : {},
+    context: {
+      ...(input.teamId ? { teamId: input.teamId } : {}),
+      ...(input.capture ? { capture: captureAnchor(ds.larkAppId, ds.session, turnId) } : {}),
+    },
   });
   return { ok: true, deliveryId: delivery.deliveryId, duplicate: false };
 }

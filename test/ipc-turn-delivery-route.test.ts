@@ -95,6 +95,20 @@ async function rowFor(messageId: string) {
 }
 
 describe('POST /api/sessions/:sessionId/turn-delivery', () => {
+  it('records the shared session mode from the bot and the live turn, not the caller', async () => {
+    const ds = liveSession('sess-a', CAP_A, 'turn-a', { scope: 'chat', chatType: 'group', createdAt: new Date(12).toISOString() });
+    await setup({ 'sess-a': ds });
+    vi.spyOn(registry, 'getBot').mockReturnValue({ config: {
+      knowledgeCapture: { enabled: true }, chatReplyModes: { 'oc_sess-a': 'shared' },
+    } } as any);
+    const res = await post('sess-a', { originCapability: CAP_A, messageId: 'om_shared', content: 'answer',
+      capture: { thread: true, sharedTopics: false } });
+    expect(res.status).toBe(200);
+    expect((await rowFor('om_shared'))?.context?.capture).toMatchObject({
+      start: 12, input: 'turn-a', dm: false, thread: false, sharedTopics: true,
+    });
+  });
+
   it('freezes the host policy for a relayed surface without accepting caller-supplied policy or owner', async () => {
     const session = liveSession('sess-a', CAP_A, 'turn-a');
     session.managedTurnOrigin.callerOpenId = 'ou_verified';

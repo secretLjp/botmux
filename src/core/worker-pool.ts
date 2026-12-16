@@ -28,6 +28,9 @@ import {
 import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js';
 import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserverWorkerLoss, assertExecutionCapacityObservation, confirmExecutionCapacityObservation, commitExecutionCapacityObservationAliases,
   type ExecutionCapacityObservationReceipt } from '../services/execution-capacity-observer.js';
+import { captureEnabled } from '../services/knowledge-capture-config.js';
+import { captureAnchor } from '../services/knowledge-capture-anchor.js';
+import { attachCaptureButton } from '../im/lark/knowledge-capture-card.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
@@ -43976,7 +43979,11 @@ async function persistFinalOutputDelivery(
       // turn.completed webhooks are a completion concern, not a feedback one:
       // they must keep firing with the feedback card turned off.
       webhookDestinations,
-      context: { ...(resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) } : {}) },
+      context: {
+        ...(captureEnabled(getBot(ds.larkAppId).config.knowledgeCapture, ds.chatType === 'p2p') ? {
+          capture: captureAnchor(ds.larkAppId, ds.session, msg.replyTurnId ?? msg.turnId),
+        } : {}),
+        ...(resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) ? { teamId: resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) } : {}) },
     });
   } catch (error) {
     logger.warn(
@@ -44986,6 +44993,11 @@ function deliverFinalOutput(
         cardJson = attachOncallGroupButton(cardJson, getBot(ds.larkAppId).config.oncallGroup, ds.chatId, ds.chatType, {
           appId: ds.larkAppId, sessionId: ds.session.sessionId, questionId: msg.replyTurnId ?? msg.turnId, phase: 'final', nativeLink, privateIntake,
         });
+      }
+      if (!managedReceiver && !msg.turnFailed && !sendReplyFile && (!msg.kind || msg.kind === 'bridge')
+        && !ds.session.workflowNode && !ds.session.headless && !replyCardSandboxBlocked(ds)
+        && captureEnabled(getBot(ds.larkAppId).config.knowledgeCapture, ds.chatType === 'p2p')) {
+        cardJson = attachCaptureButton(cardJson, localeForBot(ds.larkAppId) === 'en');
       }
       // §11 / §5.5: a node session's replies carry the run's「工作流 ›」entry
       // at the signature row's right end (after the on-call button).
