@@ -63,6 +63,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
   const view = current && current.sessionId === sessionId ? current.view : undefined;
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [readError, setReadError] = useState<Error>();
   const generation = useRef(0);
   const request = useCallback(async (op: 'open' | 'append' | 'guide' | 'publish-answer', data?: {
     text?: string; attachments?: DashboardUpload[]; allowPublish?: true; turnId?: string; target?: string; revision?: string;
@@ -79,24 +80,31 @@ export function usePrivateHistory(sessionId: string | undefined) {
       if (seq !== generation.current) return false;
       if (!response.ok) throw new Error(result.error || '请求失败');
       setCurrent({ sessionId, view: result });
-      setError('');
+      setReadError(undefined);
+      if (op !== 'open') setError('');
       return true;
     } catch (e) {
-      if (seq === generation.current) setError(e instanceof Error ? e.message : '请求失败');
+      if (seq === generation.current) {
+        const message = e instanceof Error ? e.message : '请求失败';
+        if (op === 'open') setReadError(new Error(message));
+        else setError(message);
+      }
       return false;
     } finally { if (seq === generation.current) setSending(false); }
   }, [sessionId]);
   useEffect(() => {
     setCurrent(undefined);
+    setReadError(undefined);
     setError('');
+    setSending(false);
     void request('open');
     return () => { generation.current++; };
   }, [request]);
   useEffect(() => {
-    if (!view || sending || error) return;
-    const timer = setTimeout(() => void request('open'), view.busy || view.active ? 1000 : 4000);
+    if (!sessionId || sending || (!view && !readError)) return;
+    const timer = setTimeout(() => void request('open'), !readError && (view?.busy || view?.active) ? 1000 : 4000);
     return () => clearTimeout(timer);
-  }, [view, sending, error, request]);
+  }, [sessionId, view, sending, readError, request]);
   const notes: HistoryMessageItem[] = [];
   function add(id: string, text: string, at: number, assistant = false, attachments?: Array<{ name: string; mimeType: string }>) {
     notes.push({ messageId: id, createTime: at, senderType: assistant ? 'app' : 'user',
@@ -115,7 +123,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
     else if (t.state === 'guided') add(t.id + '-status', '已合并处理', t.answeredAt ?? t.askedAt, true);
     else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
   }
-  return { view, notes, sending, error, request };
+  return { view, notes, sending, error: error || readError?.message || '', request };
 }
 
 function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
