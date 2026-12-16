@@ -18,6 +18,12 @@ function marker(job: CaptureJob) {
   return '收录编号 ' + job.id.slice(0, 20);
 }
 
+function captureTime(at: number) {
+  return new Date(at).toLocaleString('sv-SE', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  });
+}
+
 export function appendMarkdown(job: CaptureJob, source: string) {
   const path = job.target;
   const stamp = '<!-- ' + marker(job) + ' -->';
@@ -26,7 +32,7 @@ export function appendMarkdown(job: CaptureJob, source: string) {
     mkdirSync(dirname(path), { recursive: true });
     const { title, body } = job.draft!;
     const fd = openSync(path, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { appendFileSync(fd, `\n\n## ${title}\n\n> ${new Date(job.at).toISOString()} · [原会话](${source}) · ${job.message}\n\n${body}\n\n${stamp}\n`); } finally { closeSync(fd); }
+    try { appendFileSync(fd, `\n\n## ${title}\n\n${body}\n\n> ${captureTime(job.at)} · [原会话](${source})\n\n${stamp}\n`); } finally { closeSync(fd); }
     if (!saved()) throw new CaptureError('未能确认 Markdown 写入结果');
   }
   return path;
@@ -50,14 +56,13 @@ export async function documentPath(target: string, request: Request) {
   return 'docx/v1/documents/' + node.obj_token;
 }
 
-function block(type: 'heading2' | 'heading3' | 'text' | 'bullet', line: string, link?: string) {
-  const elements = link ? [{ text_run: { content: line, text_element_style: { link: { url: link } } } }]
-    : line.split(/(\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/).filter(Boolean).map(part => {
-      const ref = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-      if (ref) return { text_run: { content: ref[1], text_element_style: { link: { url: ref[2] } } } };
-      if (part.startsWith('**') && part.endsWith('**')) return { text_run: { content: part.slice(2, -2), text_element_style: { bold: true } } };
-      return { text_run: { content: part } };
-    });
+function block(type: 'heading2' | 'heading3' | 'text' | 'bullet', line: string) {
+  const elements = line.split(/(\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/).filter(Boolean).map(part => {
+    const ref = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+    if (ref) return { text_run: { content: ref[1], text_element_style: { link: { url: ref[2] } } } };
+    if (part.startsWith('**') && part.endsWith('**')) return { text_run: { content: part.slice(2, -2), text_element_style: { bold: true } } };
+    return { text_run: { content: part } };
+  });
   return { block_type: { heading2: 4, heading3: 5, text: 2, bullet: 12 }[type], [type]: { elements } };
 }
 
@@ -74,10 +79,13 @@ export async function appendDocument(job: CaptureJob, source: string, request: R
   const lines = body.split('\n').map(line => line.trim()).filter(Boolean);
   const children = [
     block('heading2', title),
-    block('text', `${new Date(job.at).toISOString()} · 原会话 · ${job.message}`, source),
     ...lines.map(line => /^#+\s/.test(line) ? block('heading3', line.replace(/^#+\s+/, ''))
       : /^[-*]\s/.test(line) ? block('bullet', line.slice(2)) : block('text', line)),
-    block('text', stamp),
+    { block_type: 2, text: { elements: [
+      { text_run: { content: captureTime(job.at) + '  ·  ', text_element_style: { text_color: 7 } } },
+      { text_run: { content: '原会话', text_element_style: { link: { url: source } } } },
+      { text_run: { content: '  ·  ' + stamp, text_element_style: { text_color: 7 } } },
+    ] } },
   ];
   const id = job.id;
   const token = [id.slice(0,8), id.slice(8,12), '4'+id.slice(13,16), '8'+id.slice(17,20), id.slice(20,32)].join('-');

@@ -323,7 +323,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
-  { id: 'knowledge-capture', tab: 'cards', titleKey: 'botDefaults.knowledgeCapture', fieldKeys: ['botDefaults.capturePrompt', 'botDefaults.captureTarget'] },
+  { id: 'knowledge-capture', tab: 'cards', titleKey: 'botDefaults.knowledgeCapture', fieldKeys: ['botDefaults.capturePrompt', 'botDefaults.capturePath', 'botDefaults.captureDocUrl'] },
   { id: 'feedback', tab: 'cards', titleKey: 'botDefaults.sectionFeedback',
     fieldKeys: [...FEEDBACK_FIELD_KEYS, ...FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS] },
   {

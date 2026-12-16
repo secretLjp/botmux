@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { attachCaptureButton } from '../src/im/lark/knowledge-capture-card.js';
+import { attachCaptureButton, captureResultCard } from '../src/im/lark/knowledge-capture-card.js';
 import { buildReplyCardActionOverflow, buildReplyCardChromeRow } from '../src/im/lark/reply-card-actions.js';
 import { defaultCapture, captureEnabled, parseCapture } from '../src/services/knowledge-capture-config.js';
 import { captureMaterial } from '../src/services/knowledge-capture-context.js';
@@ -61,6 +61,28 @@ describe('capture control', () => {
     await notifyCapture({ ...job(), dm: true }, ephemeral, direct);
     expect(ephemeral).toHaveBeenCalledTimes(2);
     expect(direct).toHaveBeenCalledTimes(2);
+  });
+
+  it('previews saved text without rendering markup and keeps both destinations actionable', () => {
+    const j = { ...job(), settings: { ...input.settings, destination: 'docx' as const },
+      receipt: 'https://test.feishu.cn/docx/Doc#heading',
+      draft: { title: '延迟', body: '### 结论\n- **排队**增加 [20 分钟](https://example.com)\n' + '长'.repeat(250) } };
+    const card = JSON.parse(captureResultCard(j, 'source'));
+    expect(card.header.title.content).toContain(j.draft.title);
+    const [preview, actions] = card.body.elements;
+    expect(preview.text.tag).toBe('plain_text');
+    expect(preview.text.content).toMatch(/^排队增加 20 分钟\n长+…$/);
+    expect(actions.columns.map((column: any) => column.elements[0].behaviors[0].default_url)).toEqual([j.receipt, 'source']);
+    const local = JSON.parse(captureResultCard({ ...job(), receipt: input.target }, 'source'));
+    expect(local.header.subtitle.content).toContain(input.settings.target);
+    expect(local.body.elements[1].columns).toHaveLength(1);
+  });
+
+  it('renders retry without a draft when summarization failed', () => {
+    const j = { ...job(), draft: undefined, error: 'unavailable' };
+    const [reason, actions] = JSON.parse(captureResultCard(j, 'source')).body.elements;
+    expect(reason.text.content).toBe(j.error);
+    expect(actions.columns[0].elements[0].behaviors[0].value).toMatchObject({ job_id: j.id, actor: j.actor });
   });
 
   it('anchors an old reply, excludes later turns, deleted and foreign messages', () => {
@@ -173,6 +195,14 @@ describe('durable capture', () => {
     expect(readFileSync(input.target, 'utf8')).toContain(draft.body);
   });
 
+  it('keeps Markdown provenance after the body and omits the platform message id', () => {
+    appendMarkdown(job(), 'https://example.com/source');
+    const text = readFileSync(input.target, 'utf8');
+    expect(text).toContain(draft.body);
+    expect(text.indexOf('https://example.com/source')).toBeGreaterThan(text.indexOf(draft.body));
+    expect(text).not.toContain(input.message);
+  });
+
   it('appends to a resolved wiki document only once when POST fails after write', async () => {
     const j = { ...job(), target: 'https://test.feishu.cn/wiki/Wiki' };
     let content = '';
@@ -185,7 +215,10 @@ describe('durable capture', () => {
       expect(data.index).toBe(-1);
       expect(data.children[0].heading2.elements[0].text_run.content).toBe(draft.title);
       posts++;
-      content = data.children.at(-1).text.elements[0].text_run.content;
+      const footer = data.children.at(-1).text.elements;
+      expect(footer.find((el: any) => el.text_run.text_element_style?.link)?.text_run.text_element_style.link.url).toBe('source');
+      expect(JSON.stringify(data.children)).not.toContain(j.message);
+      content = footer.map((el: any) => el.text_run.content).join('');
       throw new Error('lost response');
     };
     await expect(appendDocument(j, 'source', api, () => false)).rejects.toThrow();

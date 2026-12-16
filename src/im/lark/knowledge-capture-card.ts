@@ -22,6 +22,17 @@ export function attachCaptureButton(raw: string, english = false): string {
   return JSON.stringify(card);
 }
 
+// Show the saved text as plain text so model output cannot add interactive card markup.
+function capturePreview(body: string) {
+  const text = body.split('\n')
+    .map(line => line.trim())
+    .filter(line => line && !/^#+\s|^```/.test(line))
+    .map(line => line.replace(/^[-*]\s+|^>\s+/, '').replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1').replace(/\*\*|`/g, ''))
+    .join('\n');
+  const chars = Array.from(text || body);
+  return chars.length > 180 ? chars.slice(0, 180).join('').trimEnd() + '…' : chars.join('');
+}
+
 export function captureResultCard(job: CaptureJob, source: string) {
   const controls: unknown[] = [];
   if (job.error) {
@@ -33,11 +44,20 @@ export function captureResultCard(job: CaptureJob, source: string) {
   }
   controls.push({ tag: 'button', text: { tag: 'plain_text', content: '原会话' },
     behaviors: [{ type: 'open_url', default_url: source }] });
-  return JSON.stringify({ schema: '2.0',
-    header: { template: job.error ? 'orange' : 'green', title: { tag: 'plain_text', content: job.error ? '收录未完成' : '已收录 · ' + job.settings.name } },
+  const subtitle = job.settings.destination === 'markdown'
+    ? job.settings.name + ' · ' + job.settings.target : job.settings.name;
+  return JSON.stringify({
+    schema: '2.0',
+    header: {
+      template: job.error ? 'orange' : 'green',
+      title: { tag: 'plain_text', content: job.error ? '收录未完成' : '已收录 · ' + job.draft!.title },
+      subtitle: { tag: 'plain_text', content: subtitle },
+    },
     body: { elements: [
-      { tag: 'div', text: { tag: 'plain_text', content: job.error ?? [job.draft?.title, job.settings.destination === 'markdown' ? job.receipt : ''].filter(Boolean).join('\n') } },
-      ...controls,
+      { tag: 'div', text: { tag: 'plain_text', content: job.error ?? capturePreview(job.draft!.body) } },
+      { tag: 'column_set', flex_mode: 'flow', columns: controls.map(button => ({
+        tag: 'column', width: 'auto', elements: [button],
+      })) },
     ] },
   });
 }
