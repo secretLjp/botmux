@@ -37,16 +37,16 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function boot(options: { canReadProviderSessions?: () => boolean; onSessionSnapshot?: (body: Record<string, unknown>) => void } = {}) {
+async function boot(options: { canReadProviderSessions?: () => boolean; onSessionSnapshot?: (body: Record<string, unknown>, source: 'board' | 'wecom') => void } = {}) {
   const mod = await import('../src/dashboard/web/store.js');
-  await mod.bootstrap({ canReadProviderSessions: () => true, ...options });
-  return mod;
+  const store = new mod.Store();
+  await mod.bootstrap({ canReadProviderSessions: () => true, ...options }, store);
+  return { ...mod, store };
 }
 
 const hint = () => FakeEventSource.instance!.emit(WECOM_SESSIONS_HINT_EVENT, {});
 
 beforeEach(() => {
-  vi.resetModules();
   vi.useFakeTimers();
   boardCalls = 0;
   wecomCalls = 0;
@@ -98,7 +98,11 @@ describe('provider session refresh', () => {
   it('reads the WeCom rows once per hint and keeps the Feishu rows as the stream left them', async () => {
     board = () => ({ sessions: [larkRow, wecomRow], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 });
     const snapshots: Array<Record<string, unknown>> = [];
-    const { store } = await boot({ onSessionSnapshot: body => snapshots.push(body) });
+    const snapshotSources: string[] = [];
+    const { store } = await boot({ onSessionSnapshot: (body, source) => {
+      snapshots.push(body);
+      snapshotSources.push(source);
+    } });
     store.applySse('session.update', { sessionId: larkRow.sessionId, patch: { title: 'fresh from SSE' } });
     const second = { ...wecomRow, sessionId: 'wecom:cfg:core:2', title: 'second' };
     wecom = () => json({ sessions: [{ ...wecomRow, title: 'renamed' }, second], wecomSessionIds: [wecomRow.sessionId, second.sessionId], wecomConnectionCount: 1 });
@@ -110,8 +114,10 @@ describe('provider session refresh', () => {
     expect(store.sessions.get(wecomRow.sessionId)?.title).toBe('renamed');
     expect(store.sessions.get(second.sessionId)?.title).toBe('second');
     expect(store.sessions.get(larkRow.sessionId)?.title).toBe('fresh from SSE');
-    // The roster hears the read too (it carries the connection count).
+    // The roster hears the read too (it carries the connection count), with an
+    // explicit source so it cannot overwrite board-only migration evidence.
     expect(snapshots.at(-1)).toMatchObject({ wecomConnectionCount: 1 });
+    expect(snapshotSources).toEqual(['board', 'wecom']);
 
     // A complete read without the row deletes it; an incomplete one deletes nothing.
     wecom = () => json({ sessions: [], wecomConnectionCount: 1 });
@@ -141,9 +147,7 @@ describe('provider session refresh', () => {
 
     wecom = () => json({ sessions: [{ ...wecomRow, title: 'latest' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 });
     first.resolve(json({ sessions: [{ ...wecomRow, title: 'older' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 }));
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(wecomCalls).toBe(2);
+    await vi.waitFor(() => expect(wecomCalls).toBe(2));
     expect(store.sessions.get(wecomRow.sessionId)?.title).toBe('latest');
     await vi.advanceTimersByTimeAsync(60_000);
     expect(wecomCalls).toBe(2);
@@ -173,9 +177,7 @@ describe('provider session refresh', () => {
 
     // The board was asked before the hint; its WeCom row is older than the hint's.
     snapshot.resolve(json({ sessions: [larkRow, { ...wecomRow, title: 'from the board' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 }));
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(wecomCalls).toBe(1);
+    await vi.waitFor(() => expect(wecomCalls).toBe(1));
     expect(store.sessions.get(wecomRow.sessionId)?.title).toBe('from the hint');
   });
 

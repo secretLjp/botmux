@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -8,6 +9,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { taskContinuationSourceOpenId } from '../src/core/task-continuation-caller.js';
 import type { SessionContractBootstrap } from '../src/services/session-contract.js';
 
 let dataDir: string;
@@ -30,7 +33,7 @@ import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import * as store from '../src/services/session-store.js';
 import {
-  forkWorker, forkAdoptWorker, initWorkerPool, setActiveSessionsRegistry,
+  forkWorker, forkAdoptWorker, initWorkerPool, setActiveSessionsRegistry, sendWorkerInput,
   drainExecutionCapacityQueue, resumeExecutionCapacityQueue,
   __testOnly_executionCapacityRuntimeMetadata,
 } from '../src/core/worker-pool.js';
@@ -46,8 +49,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const record = (ds: DaemonSession) => store.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
 const microtasks = () => vi.advanceTimersByTimeAsync(0);
 function snapshot(ds: DaemonSession) {
-  const hit = observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer!).records[ds.session.sessionId];
 }
 function save(label: string, value: Record<string, unknown>) {
   if (!OUT) return;
@@ -202,4 +204,60 @@ describe('native caller permission at the real SQL and native init boundary', ()
     for (const mode of ['canonical-allowed', 'canonical-revoked'] as const)
       it(`NATIVE-CALLER-CANONICAL-${kind.toUpperCase()}-${mode}: reopened canonical-only caller survives launch-map loss through native init`, () => scenario(kind, mode));
   }
+});
+
+describe('continuation recovery at the real native init boundary', () => {
+  it.each([false, true])('preserves receive-only policy at cold native init (persisted wait %s)', async queued => {
+    const ds = make('receive-only-cold-input', false);
+    ds.session.cliId = 'codex-app';
+    store.updateSession(ds.session);
+    ds.session.executionCapacity = { phase: 'idle', initiator: ds.session.creatorOpenId!, pendingInputs: 0 };
+    if (queued) {
+      expect(forkWorker(make('capacity-holder', false), 'hold slot', 'om_holder')).toBe(true);
+      await microtasks();
+    }
+
+    expect(sendWorkerInput(ds, 'queued root', 'om_receive_only', { codexAppReceiveSteer: true })).toBe(true);
+    if (queued) {
+      expect(snapshot(ds).pending[0].inputOptions?.codexAppReceiveSteer).toBe(true);
+      store.init(APP);
+      attachPool();
+      expect(__testOnly_executionCapacityRuntimeMetadata().waiterOptionIds).toEqual([]);
+      resumeExecutionCapacityQueue();
+      getBot(APP).config.executionConcurrency = { enabled: true, totalPerBot: 2, defaultPerInitiator: 2, maxWaitMs: 600000 };
+      drainExecutionCapacityQueue();
+    }
+    await microtasks();
+    const worker = ds.worker as ExternalWorker | null;
+    expect(worker).not.toBeNull();
+    worker!.emit('message', { type: 'worker_ipc_ready' });
+    await microtasks();
+    const init = worker!.messages.find(message => message.type === 'init');
+    expect(init).toMatchObject({ type: 'init', turnId: 'om_receive_only', codexAppReceiveSteer: true });
+    expect(init.codexAppSteerable).toBeUndefined();
+  });
+
+  it('passes the current source-turn registry to the successor worker', async () => {
+    const ds = make('continuation-restore', false);
+    beginReplyTargetTurn(ds, undefined, 'om_continuation_source', '2026-12-15T00:00:00.000Z', {
+      senderOpenId: 'ou_continuation_human',
+      participants: [{ openId: 'ou_continuation_human', isBot: false }],
+      sourceMessageId: 'om_continuation_source',
+    });
+    store.updateSession(ds.session);
+
+    expect(forkWorker(ds, 'resume with journaled inputs', { resume: true, turnId: 'om_restore_open' })).toBe(true);
+    await microtasks();
+    const worker = ds.worker as ExternalWorker;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    await microtasks();
+
+    const init = worker.messages.find(message => message.type === 'init');
+    expect(init).toBeDefined();
+    expect(init.taskContinuationSourceRegistry).not.toBe(ds.session);
+    expect(taskContinuationSourceOpenId(
+      init.taskContinuationSourceRegistry,
+      'om_continuation_source',
+    )).toBe('ou_continuation_human');
+  });
 });

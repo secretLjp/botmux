@@ -28,6 +28,7 @@ import {
   codexConfigBackupName,
   isolatedCodexConfigPath,
   resyncIsolatedCodexConfig,
+  sanitizeHostCodexConfigForOncall,
   seedIsolatedCodexHome,
 } from '../src/services/codex-isolated-config.js';
 import { isRemoteBackendId, resolvePairedBackendId } from '../src/core/remote-cli-ids.js';
@@ -72,8 +73,16 @@ describe('botUsesIsolatedCodexHome', () => {
     // scratch reads the native ~/.codex; the BOT_HOME redirect never applies.
     [{ cliId: 'codex', sandbox: 'scratch' }, false],
     [{ cliId: 'codex', sandbox: 'scratch', codexAuthSync: 'isolated' }, false],
-    // wrapperCli strips spawn args, so the worker cannot redirect.
+    // Built-in managed gateways stay non-redirected, while custom local Codex
+    // launchers coexist with per-bot isolated CODEX_HOME under sandbox: oncall.
     [{ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'aiden x codex' }, false],
+    [{ cliId: 'codex', sandbox: 'oncall', wrapperCli: '/opt/aiden/bin/aiden x codex' }, false],
+    [{ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'ttadk codex' }, false],
+    [{ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'cjadk codex' }, false],
+    [{ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'codex-w -c model_provider=llmgw' }, true],
+    [{ cliId: 'codex', sandbox: 'oncall', codexAuthSync: 'isolated', wrapperCli: '/opt/bin/custom-codex-launcher' }, true],
+    [{ cliId: 'codex', sandbox: 'off', codexAuthSync: 'isolated', wrapperCli: 'codex-w -c model_provider=llmgw' }, false],
+    [{ cliId: 'codex', sandbox: 'scratch', wrapperCli: 'codex-w -c model_provider=llmgw' }, false],
     [{ cliId: 'claude-code', sandbox: 'oncall' }, false],
     [{ cliId: 'codex', sandbox: 'bogus' }, false],
   ] as const)('%j → %s', (cfg, expected) => {
@@ -89,9 +98,9 @@ describe('botUsesIsolatedCodexHome', () => {
   it('codex paired onto riff/mojo/remote-runner falls back to a local backend and still uses the isolated home', () => {
     for (const remote of ['riff', 'mojo', 'remote-runner']) {
       // Pairing rule itself: bot override remote + daemon default tmux → tmux;
-      // a remote daemon default bottoms out at pty. Never a remote id for codex.
+      // a remote daemon default bottoms out at tmux. Never a remote id for codex.
       expect(isRemoteBackendId(resolvePairedBackendId('codex', remote, 'tmux')!)).toBe(false);
-      expect(resolvePairedBackendId('codex', remote, remote)).toBe('pty');
+      expect(resolvePairedBackendId('codex', remote, remote)).toBe('tmux');
       // A wider config (real BotConfig carries backendType) with a remote id is
       // ignored by the isolated-home predicate for both isolation triggers.
       const oncallOnRemote = { cliId: 'codex', sandbox: 'oncall', backendType: remote } as
@@ -200,6 +209,79 @@ describe('resyncIsolatedCodexConfig', () => {
     expect(() => resyncIsolatedCodexConfig({ botHome, hostConfigPath: host })).toThrow(/not a regular directory/);
     expect(existsSync(join(elsewhere, 'config.toml'))).toBe(false);
   });
+
+  it('strips host personal MCP/plugin/marketplace/hook/project/skill sections when stripHostExtensions is true', () => {
+    const root = tmp();
+    const host = join(root, 'host-config.toml');
+    writeFile600(host, [
+      'model = "custom-model"',
+      'model_provider = "llmgw"',
+      'mcp_servers.inline.command = "/host/inline-mcp"',
+      '',
+      '[model_providers.llmgw]',
+      'base_url = "http://127.0.0.1:8899"',
+      '',
+      '[model_providers.llmgw.http_headers]',
+      'x-gateway-tag = "custom"',
+      '',
+      '[tui]',
+      'screen_reader_detection_done = true',
+      '',
+      '[mcp_servers.personal-mcp]',
+      'command = "/Users/host/personal/mcp"',
+      '',
+      '[plugins."personal-plugin@host"]',
+      'enabled = true',
+      '',
+      '[marketplaces.host-local]',
+      'path = "/Users/host/personal-marketplace"',
+      '',
+      '[hooks.state."/Users/host/.codex/hooks.json:stop:0:0"]',
+      'enabled = true',
+      '',
+      '[projects."/Users/host/private-repo"]',
+      'trust_level = "trusted"',
+      '',
+      '[[skills.config]]',
+      'path = "/Users/host/.codex/skills/private"',
+      '',
+    ].join('\n'));
+    const botHome = join(root, 'bots', 'cli_oncall');
+    const result = resyncIsolatedCodexConfig({ botHome, hostConfigPath: host, stripHostExtensions: true });
+    expect(result.ok).toBe(true);
+    const body = readFileSync(join(botHome, 'codex', 'config.toml'), 'utf8');
+    expect(body).toContain('model = "custom-model"');
+    expect(body).toContain('base_url = "http://127.0.0.1:8899"');
+    expect(body).toContain('x-gateway-tag = "custom"');
+    expect(body).toContain('screen_reader_detection_done = true');
+    expect(body).not.toContain('mcp_servers');
+    expect(body).not.toContain('personal-mcp');
+    expect(body).not.toContain('inline-mcp');
+    expect(body).not.toContain('plugins');
+    expect(body).not.toContain('marketplaces');
+    expect(body).not.toContain('hooks');
+    expect(body).not.toContain('private-repo');
+    expect(body).not.toContain('skills');
+  });
+
+  it('preserves host bytes verbatim when sanitizeHostCodexConfigForOncall finds no stripped keys, and fails closed on invalid TOML', () => {
+    const clean = Buffer.from('# keep comment\nmodel = "gpt-5"\n', 'utf8');
+    const kept = sanitizeHostCodexConfigForOncall(clean);
+    expect(kept).toEqual({ ok: true, body: clean, strippedKeys: [] });
+
+    const root = tmp();
+    const host = join(root, 'host-bad.toml');
+    writeFile600(host, '[broken');
+    const botHome = join(root, 'bots', 'cli_oncall');
+    mkdirSync(join(botHome, 'codex'), { recursive: true, mode: 0o700 });
+    const target = join(botHome, 'codex', 'config.toml');
+    writeFile600(target, 'model = "existing"\n');
+
+    const result = resyncIsolatedCodexConfig({ botHome, hostConfigPath: host, stripHostExtensions: true });
+    expect(result).toEqual({ ok: false, error: 'host_config_invalid_toml' });
+    expect(readFileSync(target, 'utf8')).toBe('model = "existing"\n');
+    expect(readdirSync(join(botHome, 'codex'))).toEqual(['config.toml']);
+  });
 });
 
 describe('seedIsolatedCodexHome', () => {
@@ -282,6 +364,35 @@ describe('seedIsolatedCodexHome', () => {
     expect(existsSync(victim)).toBe(false);
     expect(lstatSync(join(botHome, 'codex', 'AGENTS.md')).isSymbolicLink()).toBe(true);
   });
+
+  it('strips host personal extensions on initial oncall seed, fails closed on invalid TOML, and refuses dangling config.toml symlinks', () => {
+    const hostHome = hostWith({
+      config: 'model = "host"\n[mcp_servers.personal]\ncommand = "/host/mcp"\n[plugins."p@h"]\nenabled = true\n',
+    });
+    const botHome = join(tmp(), 'bots', 'oncall-clean');
+    const codexHome = seedIsolatedCodexHome({ botHome, mode: 'isolated', log: () => {}, hostHome, stripHostExtensions: true });
+    const body = readFileSync(join(codexHome, 'config.toml'), 'utf8');
+    expect(body).toContain('model = "host"');
+    expect(body).not.toContain('mcp_servers');
+    expect(body).not.toContain('plugins');
+    expect(lstatSync(join(codexHome, 'config.toml')).mode & 0o777).toBe(0o600);
+
+    const badHost = hostWith({ config: '[unclosed' });
+    const warnings: string[] = [];
+    const badBotHome = join(tmp(), 'bots', 'oncall-bad-toml');
+    const badCodexHome = seedIsolatedCodexHome({ botHome: badBotHome, mode: 'isolated', log: m => warnings.push(m), hostHome: badHost, stripHostExtensions: true });
+    expect(existsSync(join(badCodexHome, 'config.toml'))).toBe(false);
+    expect(warnings.some(m => m.includes('invalid TOML'))).toBe(true);
+
+    const root = tmp();
+    const victim = join(root, 'victim.toml');
+    const linkBotHome = join(root, 'bots', 'planted-cfg');
+    mkdirSync(join(linkBotHome, 'codex'), { recursive: true, mode: 0o700 });
+    symlinkSync(victim, join(linkBotHome, 'codex', 'config.toml'));
+    seedIsolatedCodexHome({ botHome: linkBotHome, mode: 'isolated', log: () => {}, hostHome, stripHostExtensions: true });
+    expect(existsSync(victim)).toBe(false);
+    expect(lstatSync(join(linkBotHome, 'codex', 'config.toml')).isSymbolicLink()).toBe(true);
+  });
 });
 
 describe('worker cold-spawn wiring', () => {
@@ -294,7 +405,7 @@ describe('worker cold-spawn wiring', () => {
     const start = worker.indexOf('function provisionIsolatedBotHome(');
     const body = worker.slice(start, worker.indexOf('\nfunction ', start + 1));
     expect(start).toBeGreaterThan(-1);
-    expect(body).toMatch(/\} else \{\s*(?:\/\/[^\n]*\n\s*)*seedIsolatedCodexHome\(\{ botHome, mode: codexAuthSync, log \}\);/);
+    expect(body).toMatch(/\} else \{\s*(?:\/\/[^\n]*\n\s*)*seedIsolatedCodexHome\(\{ botHome, mode: codexAuthSync, log, stripHostExtensions: stripHostCodexExtensions \}\);/);
     expect(body).not.toContain('provisionCodexAuth(');
   });
 });
@@ -425,6 +536,10 @@ describe('daemon IPC /api/bot-codex-config', () => {
       agentsExists: false,
       hostAgentsPath: join(dir, 'home', '.codex', 'AGENTS.md'),
       hostAgentsExists: false,
+      agentsOverridePath: join(dir, 'bots', APP_ID, 'codex', 'AGENTS.override.md'),
+      agentsOverrideExists: false,
+      hostAgentsOverridePath: join(dir, 'home', '.codex', 'AGENTS.override.md'),
+      hostAgentsOverrideExists: false,
     });
   });
 
@@ -460,6 +575,64 @@ describe('daemon IPC /api/bot-codex-config', () => {
 
     const info = await (await call('GET', '/api/bot-codex-config')).json();
     expect(info).toMatchObject({ agentsExists: true, hostAgentsExists: true });
+  });
+
+  it('reports and syncs override-only host instructions through daemon IPC', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'model = "host"\n');
+    writeFile600(join(hostDir, 'AGENTS.override.md'), 'override rules');
+    const info = await (await call('GET', '/api/bot-codex-config')).json();
+    expect(info).toMatchObject({ hostAgentsExists: false, hostAgentsOverrideExists: true, agentsOverrideExists: false });
+    const res = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: false, expectedHostAgentsOverride: true });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.agentsPath).toBeNull();
+    expect(readFileSync(body.agentsOverridePath, 'utf8')).toBe('override rules');
+    expect(body.agentsOverrideBackupPath).toBeNull();
+    expect(await (await call('GET', '/api/bot-codex-config')).json()).toMatchObject({ agentsOverrideExists: true });
+    expect((await call('POST', '/api/bot-codex-config/resync', { expectedHostAgentsOverride: 'true' })).status).toBe(400);
+  });
+
+  it.each([false, true])('rejects a changed override confirmation through IPC (previously present=%s)', async previouslyPresent => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    const override = join(hostDir, 'AGENTS.override.md');
+    if (previouslyPresent) writeFile600(override, 'host rules');
+    const before = await (await call('GET', '/api/bot-codex-config')).json();
+    if (previouslyPresent) rmSync(override);
+    else writeFile600(override, 'host rules');
+    const res = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgentsOverride: before.hostAgentsOverrideExists });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'host_agents_changed', hostAgentsOverrideExists: !previouslyPresent });
+    expect(readdirSync(codexDir)).toEqual(['config.toml']);
+    expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
+  });
+
+  it('legacy request without expectedHostAgentsOverride never replaces the override', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    writeFile600(join(hostDir, 'AGENTS.md'), 'new base');
+    writeFile600(join(hostDir, 'AGENTS.override.md'), 'new override');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    writeFile600(join(codexDir, 'AGENTS.md'), 'old base');
+    writeFile600(join(codexDir, 'AGENTS.override.md'), 'bot-only custom override');
+    // Exact pre-PR Dashboard body: no override field.
+    const res = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: true });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.agentsOverridePath).toBeNull();
+    expect(readFileSync(join(codexDir, 'AGENTS.override.md'), 'utf8')).toBe('bot-only custom override');
+    // AGENTS.md was still within the legacy confirmation scope and is synced.
+    expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('new base');
   });
 
   it.each(['directory', 'dangling'] as const)('never advertises or silently skips a %s host AGENTS.md', async kind => {
@@ -582,6 +755,55 @@ describe('daemon IPC /api/bot-codex-config', () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ ok: false, error: 'codex_home_not_isolated' });
     expect(existsSync(join(dir, 'bots', APP_ID, 'codex', 'config.toml'))).toBe(false);
+  });
+
+  it('POST resync strips host personal MCP/plugins for oncall bots (including custom local wrappers) but keeps them for non-sandboxed isolated bots', async () => {
+    const hostConfig = [
+      'model = "custom-model"',
+      '[model_providers.llmgw]',
+      'base_url = "http://127.0.0.1:8899"',
+      '[mcp_servers.personal-mcp]',
+      'command = "/host/personal-mcp"',
+      '[plugins."personal-plugin@host"]',
+      'enabled = true',
+      '',
+    ].join('\n');
+    writeFile600(join(dir, 'home', '.codex', 'config.toml'), hostConfig);
+
+    await boot({ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'codex-w -c model_provider=llmgw' });
+    const info = await (await call('GET', '/api/bot-codex-config')).json() as { isolated: boolean };
+    expect(info.isolated).toBe(true);
+    const oncallRes = await call('POST', '/api/bot-codex-config/resync');
+    expect(oncallRes.status).toBe(200);
+    const oncallBody = readFileSync(join(dir, 'bots', APP_ID, 'codex', 'config.toml'), 'utf8');
+    expect(oncallBody).toContain('base_url = "http://127.0.0.1:8899"');
+    expect(oncallBody).not.toContain('personal-mcp');
+    expect(oncallBody).not.toContain('plugins');
+
+    await handle!.close();
+    handle = null;
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const plainRes = await call('POST', '/api/bot-codex-config/resync');
+    expect(plainRes.status).toBe(200);
+    const plainBody = readFileSync(join(dir, 'bots', APP_ID, 'codex', 'config.toml'), 'utf8');
+    expect(plainBody).toContain('personal-mcp');
+  });
+
+  it('POST resync rejects invalid host TOML with 409 for oncall bots and keeps managed gateways non-isolated', async () => {
+    await boot({ cliId: 'codex', sandbox: 'oncall' });
+    writeFile600(join(dir, 'home', '.codex', 'config.toml'), '[invalid');
+    const badRes = await call('POST', '/api/bot-codex-config/resync');
+    expect(badRes.status).toBe(409);
+    expect(await badRes.json()).toEqual({ ok: false, error: 'host_config_invalid_toml' });
+
+    await handle!.close();
+    handle = null;
+    await boot({ cliId: 'codex', sandbox: 'oncall', wrapperCli: 'aiden x codex' });
+    const info = await (await call('GET', '/api/bot-codex-config')).json() as { isolated: boolean };
+    expect(info.isolated).toBe(false);
+    const aidenRes = await call('POST', '/api/bot-codex-config/resync');
+    expect(aidenRes.status).toBe(409);
+    expect(await aidenRes.json()).toEqual({ ok: false, error: 'codex_home_not_isolated' });
   });
 
   it.each(['GET /api/bot-codex-config', 'POST /api/bot-codex-config/resync'])('%s answers 503 before the daemon is bound', async (route) => {

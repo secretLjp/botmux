@@ -9,47 +9,7 @@
  * history-thread-window.test.ts 另外钉了「尾部而非头部」这条历史坑的端到端形态。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-const hoisted = vi.hoisted(() => {
-  const state = {
-    /** 合成会话，oldest -> newest */
-    messages: [] as any[],
-    /** message.get 是否能解析出 thread_id（快路径 / 回落路径） */
-    threadIdResolvable: true,
-    /** 第 N 次（1 起）list 调用返回非零业务码 */
-    failAtListCall: 0,
-    /** 第 N 次 list 调用返回的 data 不带 items（但仍给 page_token） */
-    itemsMissingAtListCall: 0,
-    listCalls: [] as Array<Record<string, unknown>>,
-  };
-  const ROOT = 'om_root';
-
-  class MockClient {
-    async request({ url, params }: { url: string; params?: any }) {
-      if (/\/open-apis\/im\/v1\/messages\/[^/]+$/.test(url)) {
-        return {
-          code: 0,
-          data: { items: [{ message_id: ROOT, thread_id: state.threadIdResolvable ? 'omt_x' : undefined }] },
-        };
-      }
-      if (url === '/open-apis/im/v1/messages') {
-        state.listCalls.push({ ...params });
-        const n = state.listCalls.length;
-        if (state.failAtListCall === n) return { code: 230002, msg: 'bot not in chat' };
-        const pageSize = Number(params?.page_size ?? 50);
-        const ordered = params?.sort_type === 'ByCreateTimeDesc' ? [...state.messages].reverse() : [...state.messages];
-        const offset = params?.page_token ? Number(params.page_token) : 0;
-        const next = offset + pageSize;
-        const page_token = next < ordered.length ? String(next) : undefined;
-        if (state.itemsMissingAtListCall === n) return { code: 0, data: { page_token } };
-        return { code: 0, data: { items: ordered.slice(offset, offset + pageSize), page_token } };
-      }
-      throw new Error(`unexpected url in mock: ${url}`);
-    }
-  }
-  return { state, MockClient, ROOT };
-});
-const { state, MockClient, ROOT } = hoisted;
+import { state, MockClient, ROOT } from './helpers/lark-message-pagination-client.js';
 
 vi.mock('../src/config.js', () => ({
   config: { session: { get dataDir() { return '/tmp/botmux-test'; } } },
@@ -57,10 +17,17 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn() }));
+vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn(), resolveUserTokenWithScopes: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => []),
+  LARK_REQUEST_TIMEOUT_MS: 15_000,
   getBotClient: vi.fn(() => new MockClient()),
+  getBotUploadClient: vi.fn(() => new MockClient()),
+  createDetachedLarkClient: vi.fn(() => new MockClient()),
+  getAllBots: vi.fn(() => []),
+  getBot: vi.fn(),
+  formatLarkError: vi.fn(() => ''),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
 }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ LoggerLevel: { error: 4 }, Client: MockClient }));
 
@@ -203,6 +170,18 @@ describe('listChatMessages', () => {
 });
 
 describe('listChatMessagesUntil', () => {
+  it('strict progress scans use only the native thread, stop at the exact cursor and reject a missing middle page', async () => {
+    const { listChatMessagesUntil } = await import('../src/im/lark/client.js');
+    const options = { threadId: 'omt_x', requireCompletePages: true, stopAfter: (item: any) => item.message_id === 'm066' };
+    expect(ids(await listChatMessagesUntil('cli_x', 'oc_x', options))).toEqual(range(66, 130));
+    expect(state.listCalls).toHaveLength(2);
+    for (const call of state.listCalls) expect(call).toMatchObject({ container_id_type: 'thread', container_id: 'omt_x' });
+    state.listCalls = [];
+    state.itemsMissingAtListCall = 2;
+    await expect(listChatMessagesUntil('cli_x', 'oc_x', options)).rejects.toThrow();
+    expect(state.listCalls).toHaveLength(2);
+  });
+
   it('默认 page_size=50；不给 stopAfter 则翻完全部页，返回全量正序', async () => {
     const { listChatMessagesUntil } = await import('../src/im/lark/client.js');
     const out = await listChatMessagesUntil('cli_x', 'oc_1');

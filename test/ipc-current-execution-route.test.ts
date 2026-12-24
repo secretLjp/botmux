@@ -1,4 +1,6 @@
 import { createProtectedLoopbackProxyAttestation, PROTECTED_LOOPBACK_ATTESTATION_HEADER } from '../src/core/protected-loopback-attestation.js';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
 import { startIpcServer, setIpcAuthSecret, setLarkAppId, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -7,10 +9,10 @@ import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { loopbackFetchImpl } from '../src/core/loopback-fetch.js';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent } from '../src/core/cli-identity.js';
+import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent, sessionIdentityBinDir, sessionIdentityPath } from '../src/core/cli-identity.js';
 import { config } from '../src/config.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { trackTurnIdentityPublication } from '../src/core/turn-cli-identity.js';
@@ -47,7 +49,7 @@ async function startProvenPlatformTurn() {
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
   const attestation = await import('../src/core/current-actor-attestation.js');
   vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-    ok: true, peer: { pid: process.pid, procStart: '1' },
+    ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
   });
   const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
     ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -243,7 +245,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const proven = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -309,7 +311,9 @@ describe('POST /api/current-execution', () => {
       expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
       expect(allow).not.toHaveBeenCalled();
-      expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
+      const named = await fetchIdentity({ as: 'ou_else' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toMatch(/current\.code\.token|signature/);
       allow.mockReturnValue(false);
       expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
       expect(allow).not.toHaveBeenCalled();
@@ -499,9 +503,9 @@ describe('POST /api/current-execution', () => {
     try {
       await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
         senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
-      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
-      expect(switched.status).toBe(403);
-      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const named = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toContain(cloudJwt);
       const response = await requestExecutionIdentity(ds, { region: 'cn' });
       expect(response.status).toBe(200);
       expect(JSON.stringify(await response.json())).toContain(cloudJwt);
@@ -527,6 +531,152 @@ describe('POST /api/current-execution', () => {
     });
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: 'identity_material_unavailable' });
+  });
+
+  it('keeps the bound owner identity when the origin capability rotates while the request waits', async () => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    try {
+      // The owner's publication lands while this request waits for it; in the
+      // meantime the worker republishes the same turn's origin with a new token.
+      void trackTurnIdentityPublication(dataDir, ds.session.sessionId, new Promise<void>(resolve => setTimeout(() => {
+        ds.managedTurnOrigin = { ...ds.managedTurnOrigin, capability: 'cb'.repeat(32) };
+        writeSessionIdentity(dataDir, ds.session.sessionId, {
+          tool: 'bytedcli', cloudJwt: 'owner-jwt', turnId, openId: 'ou_boundowner',
+        }, 'proven');
+        resolve();
+      }, 300)));
+      const response = await requestExecutionIdentity(ds);
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain('owner-jwt');
+      expect(recallProvenIdentityContent(dataDir, ds.session.sessionId, turnId, 'bytedcli')).toContain('owner-jwt');
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform !== 'linux')('refuses the old runtime when origin rotation accompanies a process rebind', async () => {
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await once(replacement, 'spawn');
+    const replacementPid = replacement.pid!;
+    const replacementStart = readAttestedProcessStartIdentity(replacementPid);
+    const { ds, botConfig, dataDir, turnId, attest } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    // Only socket discovery is fixed. The entry and the asynchronous recheck
+    // both use the real /proc lineage implementation.
+    attest.mockRestore();
+    try {
+      void trackTurnIdentityPublication(dataDir, ds.session.sessionId, new Promise<void>(resolve => setTimeout(() => {
+        ds.localProcessAttestation = {
+          ...ds.localProcessAttestation,
+          cliPid: replacementPid,
+          cliProcStart: replacementStart,
+        };
+        ds.managedTurnOrigin = {
+          ...ds.managedTurnOrigin,
+          capability: 'cb'.repeat(32),
+          // worker-pool carries this snapshot forward for the same execution.
+        };
+        writeSessionIdentity(dataDir, ds.session.sessionId, {
+          tool: 'bytedcli', cloudJwt: 'owner-jwt', turnId, openId: 'ou_boundowner',
+        }, 'proven');
+        resolve();
+      }, 300)));
+      const response = await requestExecutionIdentity(ds);
+      const body = await response.json();
+      expect(response.status).toBe(403);
+      expect(JSON.stringify(body)).not.toContain('owner-jwt');
+    } finally {
+      replacement.kill();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('refuses a replaced relay episode during an identity request', async () => {
+    const { ds, botConfig, dataDir, turnId, attest } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    attest.mockRestore();
+    const secret = 'ab'.repeat(32);
+    ds.protectedLoopbackProxyAttestation = { secret, workerGeneration: ds.workerGeneration };
+    const raw = JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli' });
+    const token = createProtectedLoopbackProxyAttestation(secret, {
+      sessionId: ds.session.sessionId,
+      serviceId: 'current-execution-identity',
+      workerGeneration: ds.workerGeneration,
+      turnId: ds.managedTurnOrigin.turnId,
+      dispatchAttempt: ds.managedTurnOrigin.dispatchAttempt,
+      peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! },
+      method: 'POST', path: '/api/current-execution-identity',
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(raw),
+    });
+    try {
+      void trackTurnIdentityPublication(dataDir, ds.session.sessionId, new Promise<void>(resolve => setTimeout(() => {
+        ds.protectedLoopbackProxyAttestation = { secret: 'cd'.repeat(32), workerGeneration: ds.workerGeneration };
+        ds.managedTurnOrigin = { ...ds.managedTurnOrigin, capability: 'cb'.repeat(32) };
+        writeSessionIdentity(dataDir, ds.session.sessionId, {
+          tool: 'bytedcli', cloudJwt: 'owner-jwt', turnId, openId: 'ou_boundowner',
+        }, 'proven');
+        resolve();
+      }, 300)));
+      const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PROTECTED_LOOPBACK_ATTESTATION_HEADER]: token },
+        body: raw,
+      });
+      const body = await response.json();
+      expect(response.status).toBe(403);
+      expect(JSON.stringify(body)).not.toContain('owner-jwt');
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps a relay Webhook exchange alive past the request HMAC age limit', async () => {
+    const { ds, botConfig, dataDir, attest } = await startProvenPlatformTurn();
+    attest.mockRestore();
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const turnId = 'trg_runas_webhook_relay_expiry';
+    ds.managedTurnOrigin.turnId = turnId;
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = 'https://code.example.test/exchange';
+    const secret = 'ab'.repeat(32);
+    ds.protectedLoopbackProxyAttestation = { secret, workerGeneration: ds.workerGeneration };
+    const credentials = await import('../src/core/webhook-tool-credential.js');
+    let started!: () => void;
+    const starting = new Promise<void>(resolve => { started = resolve; });
+    let resume!: () => void;
+    const held = new Promise<void>(resolve => { resume = resolve; });
+    vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockImplementation(async () => {
+      started();
+      await held;
+      return { status: 200, json: { code: 0, data: { code_base_token: 'exchange.token.value' } } };
+    });
+    const raw = JSON.stringify({ sessionId: ds.session.sessionId, tool: 'codebase' });
+    const token = createProtectedLoopbackProxyAttestation(secret, {
+      sessionId: ds.session.sessionId, serviceId: 'current-execution-identity',
+      workerGeneration: ds.workerGeneration, turnId,
+      dispatchAttempt: ds.managedTurnOrigin.dispatchAttempt,
+      peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! },
+      method: 'POST', path: '/api/current-execution-identity',
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(raw),
+    });
+    try {
+      expect(await credentials.bindWebhookToolCredential(
+        'proof', ds.larkAppId, ds.managedTurnOrigin.callerOpenId, 'on_caller', turnId,
+        async () => ({ status: 200, json: { jwt: 'header.payload.signature', username: 'caller', expiresAt: now + 3_600_000 } }),
+        { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
+      )).toBe(true);
+      const requested = fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+        method: 'POST', headers: { 'content-type': 'application/json', [PROTECTED_LOOPBACK_ATTESTATION_HEADER]: token }, body: raw,
+      });
+      await starting;
+      now += 11_000;
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, capability: 'cb'.repeat(32) };
+      resume();
+      const response = await requested;
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain('exchange.token.value');
+    } finally {
+      resume();
+      credentials.clearWebhookToolCredential(turnId);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('waits for a publication still in flight instead of refusing the first call', async () => {
@@ -642,7 +792,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     let twoRegionalCallersReady!: () => void;
     const twoRegionalCallers = new Promise<void>(resolve => { twoRegionalCallersReady = resolve; });
@@ -802,7 +952,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -895,8 +1045,12 @@ describe('POST /api/current-execution', () => {
       if (scenario === 'renewed' || scenario === 'CN uses default') {
         const proofs = attest.mock.calls.length;
         const concurrent = fetchIdentity('default');
-        await vi.waitFor(() => expect(attest).toHaveBeenCalledTimes(proofs + 1));
-        expect(requestGrant).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => {
+          // The concurrent caller must enter the route; extra runtime rechecks
+          // are allowed, but it must not start another grant.
+          expect(attest.mock.calls.length).toBeGreaterThan(proofs);
+          expect(requestGrant).toHaveBeenCalledTimes(2);
+        });
         releaseGrant();
         const [firstResponse, concurrentResponse] = await Promise.all([first, concurrent]);
         expect(firstResponse).toEqual(concurrentResponse);
@@ -1038,7 +1192,9 @@ describe('POST /api/current-execution', () => {
           const concurrent = fetchIdentity();
           const tx = fetchIdentity('tx');
           await vi.waitFor(() => {
-            expect(attest).toHaveBeenCalledTimes(proofs + 2);
+            // Both callers must enter; runtime rechecks may add attestation
+            // calls, while only the independent TX partition adds a grant.
+            expect(attest.mock.calls.length).toBeGreaterThanOrEqual(proofs + 2);
             expect(requestGrant).toHaveBeenCalledTimes(3);
           });
           expect(requestGrant).toHaveBeenLastCalledWith(expect.objectContaining({ cloudJwtRegions: ['tx'] }), expect.anything());
@@ -1592,7 +1748,7 @@ describe('POST /api/current-execution', () => {
     expect(refusals()).toHaveLength(3);
   });
 
-  it.skipIf(process.platform !== 'linux')('the wrapper runner tells a proven caller which step refused, and prints no identity', async () => {
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('the wrapper runner tells a proven caller which step refused, and prints no identity', async () => {
     const ds = session(); delete ds.reportedIdentityModel;
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     vi.spyOn(await import('../src/bot-registry.js'), 'getBot').mockReturnValue({ config: {
@@ -1631,6 +1787,86 @@ describe('POST /api/current-execution', () => {
       expect(served.stdout).toBe(recallProvenIdentityContent(dataDir, 's-execution', 'trigger-current', 'bytedcli'));
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
+
+  it.skipIf(process.platform !== 'darwin')('serves the new Darwin turn through the installed wrapper and refuses an old shell', async () => {
+    const ds = session();
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === ds.session.sessionId ? ds : undefined);
+    vi.spyOn(await import('../src/bot-registry.js'), 'getBot').mockReturnValue({ config: {
+      larkAppId: ds.larkAppId, larkToolBinding: true, backendType: 'pty',
+    } } as any);
+    ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-darwin-credential-'));
+    previousDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    const fakeBin = join(dataDir, 'bin');
+    mkdirSync(fakeBin);
+    writeFileSync(join(fakeBin, 'bytedcli'), '#!/bin/sh\nprintf "%s\\n" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o755 });
+    const publish = (turnId: string, user: string, model: 'single' | 'proven') => writeSessionIdentity(dataDir, ds.session.sessionId, {
+      tool: 'bytedcli', cloudJwt: `test-jwt-${user}`, turnId, openId: user,
+    }, model);
+    const wrapper = join(sessionIdentityBinDir(dataDir, ds.session.sessionId), 'bytedcli');
+    const invoke = (file: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(file, ['userinfo'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', data => { stdout += data; });
+      child.stderr.on('data', data => { stderr += data; });
+      child.once('error', reject);
+      child.once('close', code => resolve({ code, stdout, stderr }));
+    });
+    // Keep this real process alive across the new turn. The tool it starts
+    // after the transition has a new PID, but descends from this old shell.
+    const oldShell = spawn('/bin/sh', ['-c', 'printf "ready\\n"; read -r run; exec "$1" userinfo', 'old-shell', wrapper],
+      { stdio: ['pipe', 'pipe', 'pipe'] });
+    let oldStdout = '', oldStderr = '';
+    oldShell.stderr.on('data', data => { oldStderr += data; });
+    const oldExit = once(oldShell, 'close');
+    try {
+      expect(String((await once(oldShell.stdout, 'data'))[0]).trim()).toBe('ready');
+      oldShell.stdout.on('data', data => { oldStdout += data; });
+      const oldBirth = readAttestedProcessStartIdentity(oldShell.pid!);
+      expect(oldBirth).toBeTruthy();
+      publish('om_turn_a', 'ou_alice', 'single');
+      expect(existsSync(sessionIdentityPath(dataDir, ds.session.sessionId, 'bytedcli'))).toBe(true);
+
+      const installerPath = join(dataDir, 'install-wrapper.mts');
+      writeFileSync(installerPath, `
+        import { prepareTriggerUserCliEnv } from ${JSON.stringify(new URL('../src/core/cli-identity.ts', import.meta.url).href)};
+        import { resolveIdentityStorageModel } from ${JSON.stringify(new URL('../src/core/lark-tool-binding.ts', import.meta.url).href)};
+        const model = resolveIdentityStorageModel({ platform: process.platform, backendType: 'pty',
+          binding: true, sandboxEngaged: false, loopbackShared: true });
+        prepareTriggerUserCliEnv({ PATH: ${JSON.stringify(`${fakeBin}:/usr/bin:/bin`)} },
+          ${JSON.stringify(dataDir)}, ${JSON.stringify(ds.session.sessionId)}, { enabled: true, tools: ['bytedcli'] },
+          console.error, model, { appId: ${JSON.stringify(ds.larkAppId)}, ipcPort: ${ipc.port} });
+      `);
+      const installer = spawnTsScript(installerPath, [], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let installLog = '';
+      installer.stderr!.on('data', data => { installLog += data; });
+      expect((await once(installer, 'close'))[0], installLog).toBe(0);
+      expect(existsSync(wrapper), installLog).toBe(true);
+      expect(existsSync(sessionIdentityPath(dataDir, ds.session.sessionId, 'bytedcli'))).toBe(false);
+
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'om_turn_b', callerOpenId: 'ou_bob',
+        preexistingProcessIdentities: [...ds.managedTurnOrigin.preexistingProcessIdentities, `${oldShell.pid}:${oldBirth}`] };
+      publish('om_turn_b', 'ou_bob', 'proven');
+      const current = await invoke(wrapper);
+      expect(current.code, current.stderr).toBe(0);
+      expect(current.stdout.trim()).toBe('test-jwt-ou_bob');
+
+      oldShell.stdin.end('run\n');
+      expect((await oldExit)[0]).toBe(77);
+      expect(oldStderr).toContain('current_execution_unverified');
+      expect(oldStdout).toBe('');
+
+      ds.workerGeneration++;
+      const stale = await invoke(wrapper);
+      expect(stale.code).toBe(77);
+      expect(stale.stdout).toBe('');
+    } finally {
+      if (oldShell.exitCode === null && oldShell.signalCode === null) oldShell.kill();
+      await oldExit;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it('does not let a valid host HMAC bypass current process attestation', async () => {
     const secret = 'current-execution-test-secret'; setIpcAuthSecret(secret);

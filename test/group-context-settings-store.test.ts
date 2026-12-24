@@ -13,12 +13,15 @@ import { join } from 'node:path';
 import {
   GROUP_CONTEXT_SETTINGS_FILE_ENV,
   getGroupContextSettings,
+  groupContextReadPolicy,
+  installGroupContextSettingsReadSnapshot,
   setGroupContextSettings,
 } from '../src/services/group-context-settings-store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
 import { setDurableConfigCoordinator } from '../src/services/durable-config-mutation.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { logger } from '../src/utils/logger.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 
@@ -35,6 +38,31 @@ function dataDir(): string {
 }
 
 describe('group context settings store', () => {
+  it('applies the upgrade to shared snapshots without mutating the registry', async () => {
+    const dir = dataDir();
+    const legacy = { enabled: true, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 };
+    const configs = {
+      oc_legacy: legacy,
+      oc_history: { ...legacy, mode: 'history' as const },
+      oc_progress: { ...legacy, mode: 'progress' as const },
+      oc_off: { ...legacy, enabled: false },
+    };
+    const before = JSON.stringify(configs);
+    const dispose = installGroupContextSettingsReadSnapshot({
+      path: join(dir, 'group-context-settings.json'), read: () => ({ schemaVersion: 1, configs }),
+    });
+    try {
+      for (const chatId of ['oc_legacy', 'oc_history']) {
+        expect(getGroupContextSettings('app', chatId, dir)).toMatchObject({ mode: 'progress' });
+        expect(groupContextReadPolicy(chatId, dir)).toBe('on-demand');
+      }
+      expect(groupContextReadPolicy('oc_progress', dir)).toBe('strict');
+      expect(getGroupContextSettings('app', 'oc_off', dir).enabled).toBe(false);
+      expect(JSON.stringify(configs)).toBe(before);
+      await expect(setGroupContextSettings('oc_history', { mode: 'history' }, dir)).rejects.toThrow();
+    } finally { dispose(); }
+  });
+
   it('defaults sharing off for every managed bot in an unconfigured group', () => {
     const dir = dataDir();
     const expected = {
@@ -66,6 +94,7 @@ describe('group context settings store', () => {
 
     await expect(setGroupContextSettings('oc_group', { enabled: true }, dir)).resolves.toEqual({
       enabled: true,
+      mode: 'progress',
       maxContextChars: 24_000,
       retentionDays: 30,
       maxMessages: 10_000,
@@ -79,6 +108,7 @@ describe('group context settings store', () => {
       configs: {
         oc_group: {
           enabled: true,
+          mode: 'progress',
           maxContextChars: 24_000,
           retentionDays: 30,
           maxMessages: 10_000,
@@ -87,9 +117,17 @@ describe('group context settings store', () => {
     });
     expect(statSync(path).mode & 0o777).toBe(0o600);
 
-    vi.resetModules();
-    const fresh = await import('../src/services/group-context-settings-store.js');
-    expect(fresh.getGroupContextSettings('app_three', 'oc_group', dir).enabled).toBe(true);
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { getGroupContextSettings } from './src/services/group-context-settings-store.js';
+      const dir = process.env.GROUP_CONTEXT_TEST_DIR;
+      process.stdout.write(JSON.stringify(getGroupContextSettings('app_three', 'oc_group', dir)));
+    `, {
+      cwd: process.cwd(),
+      env: { ...process.env, GROUP_CONTEXT_TEST_DIR: dir },
+      encoding: 'utf8',
+    });
+    expect(child.status, String(child.stderr)).toBe(0);
+    expect(JSON.parse(child.stdout).enabled).toBe(true);
   });
 
   it('uses an explicitly configured shared canonical file across data directories', async () => {
@@ -145,7 +183,7 @@ describe('group context settings store', () => {
           phase: 'committed',
           audit: [expect.objectContaining({
             changedPaths: ['configs.oc_group.enabled', 'configs.oc_group.maxContextChars',
-              'configs.oc_group.maxMessages', 'configs.oc_group.retentionDays'],
+              'configs.oc_group.maxMessages', 'configs.oc_group.mode', 'configs.oc_group.retentionDays'],
           })],
         },
       });
@@ -162,6 +200,7 @@ describe('group context settings store', () => {
       maxMessages: 100,
     }, dir)).resolves.toEqual({
       enabled: true,
+      mode: 'progress',
       maxContextChars: 1_000,
       retentionDays: 1,
       maxMessages: 100,
@@ -172,6 +211,7 @@ describe('group context settings store', () => {
       maxMessages: 100_000,
     }, dir)).resolves.toEqual({
       enabled: true,
+      mode: 'progress',
       maxContextChars: 100_000,
       retentionDays: 365,
       maxMessages: 100_000,
@@ -211,6 +251,7 @@ describe('group context settings store', () => {
 
     expect(getGroupContextSettings('app_a', 'oc_alpha', dir)).toEqual({
       enabled: true,
+      mode: 'progress',
       maxContextChars: 8_000,
       retentionDays: 7,
       maxMessages: 10_000,

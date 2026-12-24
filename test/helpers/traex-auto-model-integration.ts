@@ -36,23 +36,39 @@ export const interruptionNotices = (messages: WorkerToDaemon[]) => messages.filt
       cliName: lookupCliDisplayName('traex') ?? 'CLI', noteDelivered,
     })));
 
-// Structural match for the capacity-switch notices, not a hard-coded copy line:
-// take a placeholder-free literal shared by both the initial and backup switch
-// zh templates (the test worker runs with the default zh locale). A copy edit
-// in zh.ts then moves this fragment, the assertion and the worker-side delay
-// hook together, so the hook can never silently stop matching.
-const capacitySwitchTemplate = zhMessages['worker.traex_auto_model.capacity_switch_with_load'];
-const backupSwitchTemplate = zhMessages['worker.traex_auto_model.queued_backup_with_load'];
-export const modelOrderNoticeFragment = backupSwitchTemplate
-  .split(/\{[^}]*\}/).map(part => part.trim())
-  .filter(part => part.length >= 4 && capacitySwitchTemplate.includes(part))
-  .sort((a, b) => b.length - a.length)[0];
-// Fail at module load with an actionable message if the templates diverge so no
-// shared literal remains: otherwise the value would silently be undefined,
-// the worker delay hook would never match, and the regression would only show
-// up as a confusing notice-count timeout deep inside the test.
+// Structural match for both capacity-switch notices, with OR without load.
+// Production legitimately falls back to the no-load template when a model-load
+// reply loses the startup race. Derive the longest shared literal across all
+// four templates (including substrings of literal runs, since their prefixes
+// differ), rather than matching only the two `_with_load` variants. A copy edit
+// moves the assertion and the worker-side hold hook together.
+const capacityNoticeTemplates = [
+  zhMessages['worker.traex_auto_model.capacity_switch'],
+  zhMessages['worker.traex_auto_model.capacity_switch_with_load'],
+  zhMessages['worker.traex_auto_model.queued_backup'],
+  zhMessages['worker.traex_auto_model.queued_backup_with_load'],
+] as const;
+
+function longestSharedLiteral(templates: readonly string[]): string {
+  const [source, ...others] = templates;
+  let longest = '';
+  for (const run of source!.split(/\{[^}]*\}/)) {
+    for (let start = 0; start < run.length; start++) {
+      for (let end = run.length; end > start + 3; end--) {
+        const candidate = run.slice(start, end).trim();
+        if (candidate.length <= longest.length) continue;
+        if (others.every(template => template.includes(candidate))) longest = candidate;
+      }
+    }
+  }
+  return longest;
+}
+
+export const modelOrderNoticeFragment = longestSharedLiteral(capacityNoticeTemplates);
+// Fail at module load if the four templates diverge so the hold hook cannot
+// silently stop matching and turn the regression into a notice-count timeout.
 if (!modelOrderNoticeFragment) {
-  throw new Error('capacity_switch_with_load and queued_backup_with_load share no >=4-char literal fragment to match');
+  throw new Error('capacity switch templates (with and without load) share no >=4-char literal fragment');
 }
 
 export const children: ChildProcess[] = [];
@@ -185,8 +201,8 @@ export function rows(path: string): any[] {
 
 export async function fixture(enabled: boolean, loadData: false | 'busy' | 'ordered' = false, reselectPerTurn = false,
   rpcPolicy?: { override?: boolean; global: boolean }, restoreWithoutBanner = false, startupExtraArgs?: string,
-  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue', terminalDelayMs = 0,
-  delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
+  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue' | 'gated-first-queue' | 'delayed-first-rollout', terminalDelayMs = 0,
+  holdSecondModelOrderNotice = false, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
     exhaustLast?: boolean; initial?: boolean; blocked?: boolean; effort?: 'high' },
@@ -195,7 +211,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
-  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
+  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string },
+  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' | 'early' = 'normal') {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
@@ -217,6 +234,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   const rpcRequests = join(root, 'catalog-requests.jsonl');
   const poolConfigPath = join(root, 'pool-config.json');
   const release = join(root, 'release');
+  const secondModelOrderNoticeRelease = join(root, 'second-model-order-notice.release');
+  const terminalFenceRelease = join(root, 'terminal-fence-release');
   const capacityPaint = join(root, 'capacity-paint');
   const dequeued = join(root, 'dequeued.jsonl');
   const crash = join(root, 'crash');
@@ -291,6 +310,7 @@ process.stdin.setEncoding('utf8');
 process.stdout.write('\\x1b[?2004h');
 let input = '', pasted = '', submitted = false, completed = false, submissionCount = 0;
 let turnId;
+let delayedFirstInput;
 const startedAt = Date.now();
 function line(payload) { fs.writeSync(rolloutWriter(), JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload }) + '\\n'); }
 function idle() {
@@ -304,6 +324,11 @@ function idle() {
     } else {
       process.stdout.write('\\x1b[2J\\x1b[H■ Conversation interrupted - use /feedback if something went wrong\\n⚠ This session was recorded with model core but is resuming with backup. Consider switching back as it may affect TRAE CLI performance.\\n──────── Configure botmux environment ─\\n❯ Explain this codebase\\n───────────────────────────────────────\\n  ' + model + ' xhigh · ~ · Context 89% left\\n  ☢ Full Access · ? for shortcuts\\n');
     }
+    return;
+  }
+  if (${activityMode === 'delayed-first-rollout'}) {
+    process.stdout.write('\\x1b[2J\\x1b[H❯ Ask TraeCode CLI to do anything\\n  GPT-6-Astra xhigh · Context 99% left\\n');
+    if (!submitted && ${nativeStatus !== 'off'}) process.stdout.write('\\x1b]7501;state=idle:app=traecli\\x07');
     return;
   }
   process.stdout.write('\\x1b[2J\\x1b[H╭──────────────────────────────────────────╮\\n│ model: ' + model + ' /model to change │\\n│ directory: ${dataDir} │\\n╰──────────────────────────────────────────╯\\n❯ Ask TraeCode CLI to do anything\\nContext 99% left\\n');
@@ -373,7 +398,16 @@ process.stdin.on('data', chunk => {
   const end = input.indexOf('\\x1b[201~', start + 6);
   if (start >= 0 && end >= 0) { pasted = input.slice(start + 6, end); input = input.slice(end + 6); }
   if (pasted && /[\\r\\n]/.test(input)) {
-    const text = pasted; pasted = ''; input = ''; submitted = true; completed = false;
+    const text = pasted; pasted = ''; input = '';
+    if (text.startsWith('/rename ')) {
+      const name = text.slice(8).trim();
+      fs.appendFileSync(${JSON.stringify(join(cliDir, 'session_index.jsonl'))}, JSON.stringify({
+        id: nativeId, thread_name: name, updated_at: new Date().toISOString(),
+      }) + '\\n');
+      idle();
+      return;
+    }
+    submitted = true; completed = false;
     turnId = require('node:crypto').randomUUID();
     const submissionRow = JSON.stringify({ model, text }) + '\\n';
     if (${JSON.stringify(activityMode === 'queue-after-second')} && submissionCount > 0 && !fs.existsSync(release)) {
@@ -396,6 +430,30 @@ process.stdin.on('data', chunk => {
     const appendHistory = () => fs.appendFileSync(${JSON.stringify(historyPath)}, JSON.stringify({ session_id: nativeId, ts: Date.now() / 1000, text }) + '\\n');
     if (submissionCount + 1 === ${delayedHistoryReceipt?.submission ?? 0}) setTimeout(appendHistory, ${delayedHistoryReceipt?.ms ?? 0});
     else appendHistory();
+    if (${activityMode === 'delayed-first-rollout'} && submissionCount === 0) {
+      submissionCount++;
+      delayedFirstInput = { text, turnId };
+      // TraeX can still show a composer while it reports working and has yet
+      // to write its first rollout record.
+      if (${nativeStatus === 'normal'}) process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      if (${nativeStatus === 'delayed'}) setTimeout(() => {
+        if (!completed) process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      }, 3_500);
+      if (${nativeStatus === 'early'}) {
+        // Native completion is real but its user row cannot be linked to the
+        // pending Botmux mark. It arrives BEFORE the pre-start lease expires.
+        delayedFirstInput = undefined;
+        completed = true;
+        line({ type: 'user_message', message: 'unlinked native input', images: [], local_images: [], text_elements: [], turn_id: turnId });
+        line({ type: 'task_complete', turn_id: turnId, last_agent_message: 'done', duration_ms: 10 });
+        fs.writeFileSync(release, 'allow the successor to complete');
+        idle();
+        process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
+        return;
+      }
+      idle();
+      return;
+    }
     if (${JSON.stringify(activityMode === 'queue-after-second')}) {
       submissionCount++;
       acceptCapacityTurn(turnId, text, submissionCount === 1);
@@ -435,21 +493,28 @@ process.stdin.on('data', chunk => {
       // A recovered composer in the startup-recovery scenario proceeds to
       // healthy work. A second capacity queue belongs to separate pool tests.
       process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (2s • esc to interrupt)\\nContext 99% left\\n');
-    } else if (${JSON.stringify(activityMode === 'delayed-first-queue')} && model === 'core') {
+    } else if (${JSON.stringify(activityMode === 'delayed-first-queue' || activityMode === 'gated-first-queue')} && model === 'core') {
       // Native submission is acknowledged before its first activity repaint.
-      // Keep the previous composer visible while follow-up IPC is received.
+      // Keep the previous composer visible while follow-up IPC is received. The
+      // gated variant stays here until the test observes that exact queue entry.
       idle();
-      setTimeout(queued, 600);
-    } else if (${JSON.stringify(activityMode !== undefined)} && (${JSON.stringify(activityMode === 'working' || activityMode === 'delayed-first-queue')} || submissionCount === 1)) {
+      if (${JSON.stringify(activityMode === 'delayed-first-queue')}) setTimeout(queued, 600);
+    } else if (${JSON.stringify(activityMode !== undefined && activityMode !== 'gated-first-queue')} && (${JSON.stringify(activityMode === 'working' || activityMode === 'delayed-first-queue')} || submissionCount === 1)) {
       process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (2s • esc to interrupt)\\nContext 99% left\\n');
     } else queued();
   }
 });
 setInterval(() => {
   if (fs.existsSync(${JSON.stringify(crash)})) { fs.unlinkSync(${JSON.stringify(crash)}); process.exit(1); }
+  if (${JSON.stringify(activityMode === 'gated-first-queue')} && model === 'core') paintCapacityQueue();
   if (${JSON.stringify(activityMode === 'queue-after-second')}) { settleCapacityTurns(); return; }
   if (submitted && !completed && fs.existsSync(release)) {
     completed = true;
+    if (delayedFirstInput) {
+      line({ type: 'task_started', turn_id: delayedFirstInput.turnId, root_turn_id: delayedFirstInput.turnId });
+      line({ type: 'user_message', message: delayedFirstInput.text, images: [], local_images: [], text_elements: [], turn_id: delayedFirstInput.turnId });
+      delayedFirstInput = undefined;
+    }
     // Keep the preferred successor open so its later crash exercises the
     // ordinary interruption scan after a resumeCurrentTurn=false reset.
     if (${JSON.stringify(holdPreferredSuccessor)} && model === 'last') fs.unlinkSync(release);
@@ -458,7 +523,11 @@ setInterval(() => {
     // the exact window where a capacity-held follow-up must not be type-ahead
     // written into the still-running degraded pane.
     if (${terminalDelayMs} > 0) { idle(); setTimeout(complete, ${terminalDelayMs}); }
-    else { complete(); idle(); }
+    else {
+      complete();
+      idle();
+      if (${activityMode === 'delayed-first-rollout' && nativeStatus !== 'off'}) process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
+    }
   }
 }, 50);
 }
@@ -497,8 +566,9 @@ setInterval(() => {
   }
   const binary = process.env.BOTMUX_TEST_WORKER_BINARY;
   if (observation && binary) throw new Error('busy-input observation requires the source worker bootstrap; compiled-worker mode cannot install its loader');
-  const modules = workerTestModules({ forceSource: !!binary });
-  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND === 'tmux' ? 'tmux' : 'pty';
+  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND !== 'hc' || !process.env.BOTMUX_HC_TEST_BIN
+    ? 'tmux' : 'hc';
+  const modules = workerTestModules({ forceSource: !!binary, runtime: backendType === 'hc' ? 'bun' : 'node' });
   let baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (backendType === 'tmux' && !observation) {
     const tmuxRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-am-'));
@@ -525,18 +595,18 @@ setInterval(() => {
   const options = {
     cwd: resolve('.'),
     env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
+      ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: nativeStatus === 'early' ? '4000' : '1500' } : {}),
       CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,
   };
   let entry = modules.path('worker.ts');
-  if (!binary && (activityMode || delaySecondModelOrderNoticeMs > 0)) {
+  if (!binary && (activityMode || holdSecondModelOrderNotice)) {
     // Test-only worker bootstrap, generated into the fixture's cleaned root.
     // - activityMode: heartbeats + capture timing for admission measurements;
-    // - delaySecondModelOrderNoticeMs: delay the worker-side send of the 2nd
-    //   capacity-switch notice, reproducing IPC/backpressure delivery lag. The
-    //   notice rides the worker IPC channel while the relaunched CLI's
-    //   submission rides the PTY channel; the notice leads the 3rd submission
-    //   by only a few seconds locally, so 4s reliably inverts their arrival.
+    // - holdSecondModelOrderNotice: hold the worker-side send of the 2nd
+    //   capacity-switch notice until the test releases it after observing the
+    //   third PTY submission. This proves cross-channel ordering with an
+    //   explicit barrier rather than a scheduler-dependent fixed delay.
     const tmuxImport = JSON.stringify(pathToFileURL(modules.path('adapters/backend/tmux-pipe-backend.ts')).href);
     const workerImport = JSON.stringify(pathToFileURL(modules.path('worker.ts')).href);
     const heartbeatProbe = activityMode ? `
@@ -554,8 +624,32 @@ TmuxPipeBackend.prototype.captureViewportAsync = async function () {
   finally { if (process.connected) process.send?.({ type: 'admission_capture', elapsedMs: performance.now() - started }); }
 };
 ` : '';
-    const delayedNoticeSend = delaySecondModelOrderNoticeMs > 0 ? `
+    const terminalFenceBackend = backendType === 'hc' ? 'HcBackend' : 'TmuxPipeBackend';
+    const terminalFenceImport = JSON.stringify(pathToFileURL(modules.path(backendType === 'hc'
+      ? 'adapters/backend/hc-backend.ts' : 'adapters/backend/tmux-pipe-backend.ts')).href);
+    const terminalFenceProbe = activityMode === 'gated-first-queue' ? `
+const { ${terminalFenceBackend}: TerminalFenceBackend } = await import(${terminalFenceImport});
+const { existsSync: terminalFenceReleased } = await import('node:fs');
+let terminalFenceTerminalSeen = false;
+const terminalFenceSend = process.send?.bind(process);
+if (terminalFenceSend) process.send = function (message, ...args) {
+  if (message?.type === 'turn_terminal' && message.turnId === 'om_first') terminalFenceTerminalSeen = true;
+  return terminalFenceSend(message, ...args);
+};
+const terminalFenceCapture = TerminalFenceBackend.prototype.captureViewport;
+TerminalFenceBackend.prototype.captureViewport = function () {
+  // Model a stale terminal read after task_complete without producing another
+  // PTY edge. Only the test's explicit release lets the real composer answer.
+  if (terminalFenceTerminalSeen && !terminalFenceReleased(${JSON.stringify(terminalFenceRelease)})) {
+    return '\\n◆ Queued for capacity (20s • esc to interrupt)\\n  └ Too many requests right now. You\\'re in the queue at position 10.\\nContext 99% left\\n';
+  }
+  return terminalFenceCapture.call(this);
+};
+` : '';
+    const delayedNoticeSend = holdSecondModelOrderNotice ? `
+const { existsSync: __secondNoticeReleaseExists } = await import('node:fs');
 const __modelOrderNoticeFragment = ${JSON.stringify(modelOrderNoticeFragment)};
+const __secondNoticeReleasePath = ${JSON.stringify(secondModelOrderNoticeRelease)};
 let __modelOrderNotices = 0;
 const __realSend = process.send?.bind(process);
 if (__realSend) process.send = function (msg, callback) {
@@ -563,7 +657,11 @@ if (__realSend) process.send = function (msg, callback) {
     && msg.message.includes(__modelOrderNoticeFragment)) {
     __modelOrderNotices++;
     if (__modelOrderNotices === 2) {
-      setTimeout(() => __realSend(msg, callback), ${delaySecondModelOrderNoticeMs});
+      const releaseTimer = setInterval(() => {
+        if (!__secondNoticeReleaseExists(__secondNoticeReleasePath)) return;
+        clearInterval(releaseTimer);
+        __realSend(msg, callback);
+      }, 10);
       return true;
     }
   }
@@ -571,7 +669,7 @@ if (__realSend) process.send = function (msg, callback) {
 };
 ` : '';
     entry = join(root, `${activityMode ? 'observed-worker' : 'delayed-notice-worker'}.${modules.scriptExtension}`);
-    writeFileSync(entry, `${delayedNoticeSend}${heartbeatProbe}await import(${workerImport});
+    writeFileSync(entry, `${delayedNoticeSend}${heartbeatProbe}${terminalFenceProbe}await import(${workerImport});
 `);
   }
   if (observation) {
@@ -644,12 +742,14 @@ if (__realSend) process.send = function (msg, callback) {
       lastScreens: messages.filter((message): message is Extract<WorkerToDaemon, { type: 'screen_update' }> => message.type === 'screen_update')
         .slice(-3).map(message => ({ status: message.status, turnId: message.turnId, content: message.content.slice(0, 160) })),
       hostErrors: hostErrors.map(String),
+      notices: messages.filter(message => message.type === 'user_notify'),
       submissions: rows(submissions),
     };
     throw new Error(`timeout: ${description}\n${JSON.stringify(state)}\n${logs.join('')}`);
   }
   const init = { type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId: 'traex', cliPathOverride: fake, cliSessionId: freshStart ? undefined : nativeId,
+    ...(activityMode === 'delayed-first-rollout' ? { cliVersion: nativeStatus === 'legacy' ? '0.213.1' : '0.221.0' } : {}),
     resume: !freshStart, model: 'core', backendType,
     prompt: preflight?.initialPrompt ?? (quota?.initial ? 'initial quota task' : ''),
     ...((preflight?.initialPrompt || quota?.initial) ? { turnId: preflight?.initialPrompt ? 'om_initial_preflight' : 'om_initial_quota' } : {}),
@@ -701,6 +801,7 @@ if (__realSend) process.send = function (msg, callback) {
         sessionCommand: { version: 2, execution } }) } : {}) };
     child.send(message);
   };
-  return { child, spawnWorker, messages, wait, submissions, launches, release, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
+  return { child, spawnWorker, messages, wait, submissions, launches, release, terminalFenceRelease, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
+    releaseSecondModelOrderNotice: () => writeFileSync(secondModelOrderNoticeRelease, 'go'),
     sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }

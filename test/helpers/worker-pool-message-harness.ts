@@ -21,6 +21,16 @@ import {
 } from '../../src/services/qoder-live-notifications.js';
 import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
 import { sessionAnchorId } from '../../src/core/types.js';
+import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
+import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import {
+  confirmDeliveryAdmission,
+  deliveryAttemptCurrent,
+  noteDeliveryAdmissionAttempt,
+  observeDelivery,
+  rollbackDeliveryAdmissionAttempt,
+} from '../../src/core/message-delivery.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -35,6 +45,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // cases need a no-op default; tests asserting trigger timing inject a spy.
   if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
   if (!('scheduleStreamingCardTitlePatch' in scope)) scope.scheduleStreamingCardTitlePatch = () => false;
+  if (!('latestWorkerRestartEpisodes' in scope)) scope.latestWorkerRestartEpisodes = new WeakMap();
+  if (!('isPreRestartExit' in scope)) scope.isPreRestartExit = loadWorkerPoolFunction('isPreRestartExit', scope);
+  if (!('noteWorkerRestartEpisode' in scope)) scope.noteWorkerRestartEpisode = loadWorkerPoolFunction('noteWorkerRestartEpisode', scope);
   // The local_process_attestation clause shares the card launch-model resolver;
   // extracted clauses cannot see worker-pool's module imports, so wire the real
   // pure helper like the other src bindings below.
@@ -42,6 +55,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // The absorbed_reply background-delivery identity keys on the same anchor the
   // worker received at init; sliced clauses cannot see worker-pool's import.
   if (!('sessionAnchorId' in scope)) scope.sessionAnchorId = sessionAnchorId;
+  if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
+  if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
+  if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
@@ -72,6 +89,15 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
+  if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
+  // The turn_input_rejected sliced branch rolls back the admission identity via
+  // rollbackDeliveryAdmissionAttempt; the admission note is referenced by sliced
+  // send boundaries. Both are module imports invisible to the raw `with(scope)`
+  // clause, so wire the real implementations like deliveryAttemptCurrent.
+  if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
+  if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
   // (#4501). Sliced clauses run outside that closure and these fixtures carry
@@ -103,6 +129,20 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  // PR #5462's screen/terminal/final clauses evaluate activity stamping, the
+  // input-pending probe, policy lookup and exact-ledger verification eagerly,
+  // and call the outcome/final-delivery capacity writers inside the
+  // observeCapacity callback. Sliced clauses run under a raw `with(scope)` and
+  // cannot see those module/import bindings. Reply-card fixtures model no
+  // capacity receipt, so observeCapacity returns before invoking the callback;
+  // inert defaults keep the clauses executable. The real capacity paths are
+  // covered end-to-end by test/execution-capacity.test.ts via initWorkerPool.
+  if (!('noteExecutionActivity' in scope)) scope.noteExecutionActivity = () => {};
+  if (!('executionCapacityInputsPending' in scope)) scope.executionCapacityInputsPending = () => false;
+  if (!('executionPolicyFor' in scope)) scope.executionPolicyFor = () => ({ releaseOnDeliveredFinal: false });
+  if (!('readVerifiedFinalForCapacity' in scope)) scope.readVerifiedFinalForCapacity = () => undefined;
+  if (!('settleExecutionCapacityTurnWithOutcome' in scope)) scope.settleExecutionCapacityTurnWithOutcome = () => ({ settled: false, released: false });
+  if (!('observeExecutionCapacityFinalDelivery' in scope)) scope.observeExecutionCapacityFinalDelivery = () => false;
   if (!('syncBackgroundOnlyProjection' in scope)) {
     scope.syncBackgroundOnlyProjection = loadWorkerPoolFunction('syncBackgroundOnlyProjection', scope);
   }
@@ -178,6 +218,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   }
   if (!('internalTaskWorkerInitFlags' in scope)) {
     scope.internalTaskWorkerInitFlags = () => ({});
+  }
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text has its own standalone delivery. Extracted-clause fixtures focus
+  // on delivery identity/ordering and use minimal ds objects without a
+  // replyExecutionStarts map; the real discard is covered through the full
+  // worker-pool handler in recall-frozen-cards.
+  if (!('discardPublicCommentaryText' in scope)) {
+    scope.discardPublicCommentaryText = () => false;
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

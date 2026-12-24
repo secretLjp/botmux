@@ -654,6 +654,50 @@ export function parseSessionTurnsPage(query: URLSearchParams): { since: number; 
   return { since: cursor, limit: size };
 }
 
+/** Read the latest persisted native session/entry anchor for a turn, falling
+ *  back to `pending_native` when the turn's input anchor has not materialized
+ *  yet. Returns undefined when no anchor exists. */
+export function readSessionTurnNativeAnchor(
+  dataDir: string,
+  sessionId: string,
+  turnId: string,
+): { cliSessionId?: string; cliEntryId?: string } | undefined {
+  if (!existsSync(databasePath(dataDir))) return undefined;
+  return accessTurns(dataDir, false, db => {
+    const anchor = latestAnchor(db, sessionId, turnId);
+    if (anchor?.cliSessionId || anchor?.cliEntryId) {
+      return {
+        ...(anchor.cliSessionId ? { cliSessionId: anchor.cliSessionId } : {}),
+        ...(anchor.cliEntryId ? { cliEntryId: anchor.cliEntryId } : {}),
+      };
+    }
+    const pending = db.prepare('SELECT cli_session_id, cli_entry_id FROM pending_native WHERE session_id = ? AND turn_id = ?')
+      .get(sessionId, turnId) as { cli_session_id?: string | null; cli_entry_id?: string | null } | undefined;
+    if (!pending?.cli_session_id && !pending?.cli_entry_id) return undefined;
+    return {
+      ...(pending.cli_session_id ? { cliSessionId: pending.cli_session_id } : {}),
+      ...(pending.cli_entry_id ? { cliEntryId: pending.cli_entry_id } : {}),
+    };
+  });
+}
+
+/** Exact historical input lookup; callers must enforce their own Bot/session visibility. */
+export function readSessionTurn(dataDir: string, sessionId: string, turnId: string): { inbound: SessionTurnInbound[] } | undefined {
+  if (!existsSync(databasePath(dataDir))) return undefined;
+  return accessTurns(dataDir, false, db => {
+    const rows = db.prepare(`SELECT payload FROM events WHERE session_id=? AND turn_id=? AND event_key LIKE 'input:%' ORDER BY seq`)
+      .all(sessionId, turnId) as { payload: string }[];
+    const inbound = rows.flatMap(row => {
+      // A single corrupt event must not hide the healthy inputs of the same
+      // turn or fail the whole report; mirrors the audit reader's tolerance.
+      let event: TurnEvent;
+      try { event = JSON.parse(row.payload) as TurnEvent; } catch { return []; }
+      return 'inbound' in event ? [event.inbound] : [];
+    });
+    return inbound.length ? { inbound } : undefined;
+  });
+}
+
 export function readSessionTurns(dataDir: string, sessionId: string, since: number, limit: number) {
   const turns: SessionTurn[] = [];
   if (limit > 0 && existsSync(databasePath(dataDir))) accessTurns(dataDir, false, db => {

@@ -104,6 +104,15 @@ export const CARD_PREFIX_ROUTES: readonly CardPrefixRoute[] = [
   dashboardRoute('dash_schedules_', async () => (await import('./schedules-card.js')).handleSchedulesCardAction),
   // `/dashboard groups`
   dashboardRoute('dash_groups_', async () => (await import('./groups-card.js')).handleGroupsCardAction),
+  // Local Feishu user OAuth cards authenticate the verified operator against
+  // the exact state/message binding inside the card service, not canOperate.
+  {
+    prefix: 'user_oauth_',
+    async handle(data, larkAppId) {
+      const { handleUserAuthorizationCardAction } = await import('../../core/user-authorization-card.js');
+      return handleUserAuthorizationCardAction(data, larkAppId);
+    },
+  },
   // `/issue` Issue Board：权限门（allowedUsers + invoker lock）在 handleIssueCardAction 里，
   // 每次回调都重跑；依赖形态与 dashboard 系不同，所以不走 dashboardRoute。
   {
@@ -305,12 +314,14 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['wf_approve', NO_META],
   ['wf_reject', NO_META],
   ['wf_cancel', NO_META],
+  ['open_execution_details', NO_META],
   ['stop_turn', NO_META],
   ['compact_session', NO_META],
   // bots.json 配置的命令按钮：往会话 CLI 里敲一条固定斜杠命令，与压缩同级，过 canOperate。
   ['run_card_command', NO_META],
   // 闲置自动压缩开关（core/idle-auto-compact.ts）：改的是会话持久设置，同样过 canOperate。
   ['toggle_idle_compact', { denyToastKey: 'card.idle_compact.no_permission' }],
+  ['set_codex_app_follow_up_mode', { denyToastKey: 'card.follow_up.no_permission' }],
   // 缓存过期自动压缩开关（core/kimi-cache-expiry.ts）：同样是会话持久设置，过 canOperate。
   ['toggle_kimi_expiry_compact', { denyToastKey: 'card.kimi_expiry_compact.no_permission' }],
   // 本群替身模式开关：写 per-bot + per-chat 运行态设置，同样过 canOperate。

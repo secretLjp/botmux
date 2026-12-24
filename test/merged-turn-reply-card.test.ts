@@ -41,6 +41,7 @@ import {
   bridgePostText,
   isBridgeNothingToSendFinal,
   isFinalBridgeSendMarker,
+  parseTrailingBridgeNeedsInput,
   shouldSuppressBridgeEmit,
   type BridgeSendMarker,
 } from '../src/services/bridge-fallback-gate.js';
@@ -71,7 +72,7 @@ vi.mock('../src/config.js', () => ({
     dashboard: { externalHost: 'localhost', port: 7891 },
   },
 }));
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(),
   registerBot: vi.fn(),
   normalizeUsageDisplay: () => 'off',
@@ -406,6 +407,7 @@ describe('worker emitReadyTurns & acknowledgeNativeInputConsumed absorption prot
       isSuppressedNonTerminalMonitorWake: () => false,
       isClaudeMemoryToolUse: () => false,
       hasTrailingBridgeSentinelLine: () => false,
+      parseTrailingBridgeNeedsInput,
       rememberTurnLinkRefMode: () => {},
       clearSubmittedClaudeTurnIf: () => {},
       journalBridgeTurnClear: () => {},

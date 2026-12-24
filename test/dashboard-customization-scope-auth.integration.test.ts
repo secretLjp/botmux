@@ -123,19 +123,24 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     const coManager = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_isolated_manager', 'x-botmux-scopes': 'dashboard:manage' };
     const wecomStore = join(data, 'customizations-wecom', 'state.json');
     const prompt = (value: string) => ({ locale: 'zh', key: 'wecom.task.channel_group', value });
+    const preview = { stage: 'new', locale: 'zh', scenario: { cliId: 'claude-code' } };
     const denied = { ok: false, error: 'wecom_host_admin_required' };
 
     // A platform co-manager passes the general gate (the Feishu scope reads and writes) …
     expect((await send(base, 'GET', '/api/customization', coManager)).status).toBe(200);
+    expect((await send(base, 'POST', '/api/customization/preview', { ...coManager, origin: base }, preview)).status).toBe(200);
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...coManager, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'CO' })).status).toBe(200);
     // … but is not told the WeCom scope exists, and cannot write it even with its own CSRF token.
     const coCsrf = await csrfFor(base, coManager);
     expect(await send(base, 'GET', '/api/customization?scope=wecom', coManager)).toEqual({ status: 403, body: denied });
     expect(await send(base, 'GET', '/api/customization/export?scope=wecom', coManager)).toEqual({ status: 403, body: denied });
+    expect(await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...coManager, origin: base, 'x-botmux-csrf': coCsrf }, preview))
+      .toEqual({ status: 403, body: denied });
     expect(await send(base, 'PUT', '/api/customization/prompt?scope=wecom', { ...coManager, origin: base, 'x-botmux-csrf': coCsrf }, prompt('FROM_CO_MANAGER')))
       .toEqual({ status: 403, body: denied });
     // An anonymous visitor (public read-only Dashboard) stays at the gate for both scopes.
     expect((await send(base, 'GET', '/api/customization', {})).status).toBe(401);
+    expect((await send(base, 'POST', '/api/customization/preview', {}, preview)).status).toBe(401);
     const anonymous = await send(base, 'GET', '/api/customization?scope=wecom', {});
     expect(anonymous.status).toBe(401);
     expect(JSON.stringify(anonymous.body)).not.toContain('wecom.task');
@@ -147,8 +152,16 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
       .toEqual({ status: 403, body: { ok: false, error: 'control_csrf_invalid' } });
     expect(await send(base, 'PUT', '/api/customization/prompt?scope=wecom', hostAdmin, prompt('NO_ORIGIN')))
       .toEqual({ status: 403, body: { ok: false, error: 'control_origin_forbidden' } });
+    expect(await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...hostAdmin, origin: base }, preview))
+      .toEqual({ status: 403, body: { ok: false, error: 'control_csrf_invalid' } });
     expect(existsSync(wecomStore)).toBe(false);
     const csrf = await csrfFor(base, hostAdmin);
+    const readOnly = await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...hostAdmin, origin: base, 'x-botmux-csrf': csrf }, {
+      ...preview, draftOverrides: { 'wecom.task.channel_group': 'DRAFT_ONLY' },
+    });
+    expect(readOnly.status).toBe(200);
+    expect(JSON.stringify(readOnly.body)).toContain('DRAFT_ONLY');
+    expect(existsSync(wecomStore)).toBe(false);
     const written = await send(base, 'PUT', '/api/customization/prompt?scope=wecom', { ...hostAdmin, origin: base, 'x-botmux-csrf': csrf }, prompt('FROM_HOST_ADMIN'));
     expect(written.status).toBe(200);
     expect(JSON.parse(readFileSync(wecomStore, 'utf8')).promptOverrides).toEqual({ zh: { 'wecom.task.channel_group': 'FROM_HOST_ADMIN' } });
@@ -157,6 +170,42 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...hostAdmin, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'ADMIN' })).status).toBe(200);
   }, 60_000);
 });
+
+it('sends a signed-out session link through the existing platform login and returns to the original conversation', async () => {
+  const { base, cookie } = await startDashboard();
+  const path = '/session-history/test-guidance';
+  const landing = '/#/sessions?history=test-guidance';
+  const follow = (headers: Record<string, string> = {}, pathname = path) =>
+    fetch(base + pathname, { headers, redirect: 'manual' });
+  // The helper already bound a platform, and #5986 makes bound machines enable
+  // central-platform links by default, so the signed-out link starts at login.
+  await vi.waitFor(async () => {
+    const response = await follow();
+    expect(response.status).toBe(302);
+    const login = new URL(response.headers.get('location')!);
+    expect(login.origin).toBe('http://127.0.0.1:1');
+    expect(login.pathname).toBe('/open/isolated-machine');
+    expect([...login.searchParams]).toEqual([['next', path]]);
+    expect(response.headers.get('set-cookie')).toBeNull();
+  }, { timeout: 6000 });
+
+  const platformLogin = (await follow()).headers.get('location');
+  const platformVisitor = { cookie, 'x-botmux-role': 'guest' };
+  expect((await follow(platformVisitor)).headers.get('location')).toBe(platformLogin);
+  const knownGuest = { ...platformVisitor, 'x-botmux-actor': 'on_reader' };
+  const platformOwner = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_manager' };
+  for (const headers of [{ cookie }, knownGuest, platformOwner]) {
+    expect((await follow(headers)).headers.get('location')).toBe(landing);
+  }
+  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', knownGuest)).status).toBe(401);
+  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', {})).status).toBe(401);
+
+  const token = cookie.slice('botmux_dashboard_token='.length);
+  const localLogin = await follow({}, `${path}?t=${encodeURIComponent(token)}`);
+  expect(localLogin.headers.get('location')).toBe(path);
+  expect(localLogin.headers.get('set-cookie')).toContain(cookie);
+  expect((await follow({ cookie }, path)).headers.get('location')).toBe(landing);
+}, 30_000);
 it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
   const path = '/api/sessions/test-guidance/private-guidance';
   const media = '/api/sessions/test-guidance/media/duty-image-fixture/0';
@@ -219,6 +268,12 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     expect((await send(base, 'GET', media, viewer)).status).toBe(401);
     expect((await send(base, 'POST', path, { ...viewer, origin: base, 'x-botmux-csrf': await csrfFor(base, viewer) }, input)).status).toBe(403);
     expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
+    // A platform `owner` role without an actor union id is a machine grant, not
+    // a person: it must not enter the self-identity append surface.
+    const actorlessOwner = { cookie, 'x-botmux-role': 'owner' };
+    expect((await send(base, 'GET', caps, actorlessOwner)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
+    expect((await send(base, 'GET', history, actorlessOwner)).status).not.toBe(200);
+    expect((await send(base, 'POST', path, { ...actorlessOwner, origin: base }, input)).status).toBe(403);
     const admin = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
     const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
     expect((await send(base, 'POST', path, adminHeaders, { op: 'open' })).status).toBe(200);
@@ -231,45 +286,19 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
       { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
     ]);
     expect(mediaRequests).toEqual([media]);
+    // Actorless platform owner WITH dashboard:manage is authed but is not the
+    // legacy machine owner: CSRF/open work, yet proxy-publish must be blocked
+    // by the broad platform-owner prohibition (not the narrow coManager one).
+    const actorlessAdmin = { cookie, 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const actorlessAdminHeaders = { ...actorlessAdmin, origin: base, 'x-botmux-csrf': await csrfFor(base, actorlessAdmin) };
+    expect((await send(base, 'POST', path, actorlessAdminHeaders, { op: 'open' })).status).toBe(200);
+    const actorlessPublish = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'publish' });
+    expect(actorlessPublish.status).toBe(403);
+    expect(actorlessPublish.body.error).toBe('需要后台管理员身份');
+    const actorlessGuide = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'guide' });
+    expect(actorlessGuide.status).toBe(403);
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
   }
 }, 25_000);
-
-it('sends a signed-out session link through the existing platform login and returns to the original conversation', async () => {
-  const { base, cookie, configDir } = await startDashboard();
-  const path = '/session-history/test-guidance';
-  const landing = '/#/sessions?history=test-guidance';
-  const follow = (headers: Record<string, string> = {}, pathname = path) =>
-    fetch(base + pathname, { headers, redirect: 'manual' });
-  expect((await follow()).headers.get('location')).toBe(landing);
-  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ remoteAccess: true }));
-
-  await vi.waitFor(async () => {
-    const response = await follow();
-    expect(response.status).toBe(302);
-    const login = new URL(response.headers.get('location')!);
-    expect(login.origin).toBe('http://127.0.0.1:1');
-    expect(login.pathname).toBe('/open/isolated-machine');
-    expect([...login.searchParams]).toEqual([['next', path]]);
-    expect(response.headers.get('set-cookie')).toBeNull();
-  }, { timeout: 6000 });
-
-  const platformLogin = (await follow()).headers.get('location');
-  const platformVisitor = { cookie, 'x-botmux-role': 'guest' };
-  expect((await follow(platformVisitor)).headers.get('location')).toBe(platformLogin);
-  const knownGuest = { ...platformVisitor, 'x-botmux-actor': 'on_reader' };
-  const platformOwner = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_manager' };
-  for (const headers of [{ cookie }, knownGuest, platformOwner]) {
-    expect((await follow(headers)).headers.get('location')).toBe(landing);
-  }
-  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', knownGuest)).status).toBe(401);
-  expect((await send(base, 'GET', '/api/sessions/test-guidance/history', {})).status).toBe(401);
-
-  const token = cookie.slice('botmux_dashboard_token='.length);
-  const localLogin = await follow({}, `${path}?t=${encodeURIComponent(token)}`);
-  expect(localLogin.headers.get('location')).toBe(path);
-  expect(localLogin.headers.get('set-cookie')).toContain(cookie);
-  expect((await follow({ cookie }, path)).headers.get('location')).toBe(landing);
-}, 30_000);

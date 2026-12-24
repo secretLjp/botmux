@@ -35,6 +35,7 @@
  *     its sessions in the wrong directory)
  */
 import { getBot } from '../bot-registry.js';
+import { config } from '../config.js';
 import { createGroupWithBots } from '../services/group-creator.js';
 import { deleteChat } from '../services/groups-store.js';
 import { unbindOncall } from '../services/oncall-store.js';
@@ -59,6 +60,58 @@ export function buildPlaceholderName(text: string | null, prefix: string, locale
     ? Array.from(flat).slice(0, PLACEHOLDER_MAX_CHARS).join('')
     : t('sg.placeholder_untitled', undefined, locale);
   return `${prefix}${base}`;
+}
+
+/** Inline excerpt cap for the non-forwarded intro (legacy shape). */
+const INTRO_EXCERPT_MAX_CHARS = 500;
+
+export interface SessionGroupIntroTextArgs {
+  locale: Locale;
+  /** Initiating DM sender; embedded in the @ tag when `mentionOwner` is on. */
+  senderOpenId?: string;
+  /** Current machine-wide `config.groupOwnerNotice !== false` verdict. */
+  mentionOwner: boolean;
+  /** True when the origin message was forwarded into the group. */
+  forwarded: boolean;
+  /** Raw inline excerpt for the non-forwarded branch; capped inside. */
+  excerpt?: string;
+}
+
+/**
+ * Compose the in-group birth intro message. Pure so the mention/text branches
+ * are testable without a Lark client or config file.
+ *
+ * The intro is ALWAYS sent (its message id becomes the first turn's in-group
+ * reply anchor — see `replyAnchorMessageId`), so `mentionOwner: false` only
+ * strips the leading `<at>` tag; it must never suppress the message. Without
+ * the @ subject the sentence switches to the `*_no_mention` wording, an
+ * impersonal passive form that is grammatical in both zh and en. The
+ * default-on branch keeps the historical keys and prefix byte-for-byte.
+ *
+ * The inline excerpt is capped here by CODE POINTS (Array.from), never UTF-16
+ * units, so a long emoji/astral seed is truncated without splitting a surrogate
+ * pair.
+ */
+export function buildSessionGroupIntroText(args: SessionGroupIntroTextArgs): string {
+  const { locale, senderOpenId, mentionOwner, forwarded, excerpt } = args;
+  const cappedExcerpt = excerpt
+    ? Array.from(excerpt).slice(0, INTRO_EXCERPT_MAX_CHARS).join('')
+    : undefined;
+  const body = forwarded
+    ? t(
+        mentionOwner ? 'sg.intro_forwarded' : 'sg.intro_forwarded_no_mention',
+        undefined,
+        locale,
+      )
+    : `${t(mentionOwner ? 'sg.intro' : 'sg.intro_no_mention', undefined, locale)}\n${
+      cappedExcerpt ?? t('sg.intro_no_text', undefined, locale)
+    }`;
+  // A missing open id can never produce a valid @ tag; degrade to the plain
+  // form rather than emitting `<at user_id="undefined">`.
+  if (mentionOwner && senderOpenId) {
+    return `📥 <at user_id="${senderOpenId}"></at> ${body}`;
+  }
+  return `📥 ${body}`;
 }
 
 /**
@@ -127,11 +180,11 @@ export async function maybeBirthSessionGroup(
   const workingDir = sg.workingDir?.trim() || undefined;
 
   // Provenance snapshot, taken in the DM context BEFORE the new chat exists:
-  // WHICH authorization is paying for this group. The dispatcher replays it for
-  // every later message in the group (same quota counter, same reason, same
-  // expiry/revocation) instead of re-judging against a brand-new chat id that
-  // no grant has ever seen — see evaluateSessionGroupTalk. This is the same
-  // verdict the caller's pre-birth quota charge was made on (chatType is 'p2p'
+  // WHICH authorization source paid for this group and WHERE its chat grant lives.
+  // Later messages recheck current chat/global grants on that source DM and apply
+  // the shared precedence instead of minting a fresh per-group allowance or freezing
+  // this birth-time key forever. Other reasons retain their birth verdict. This is
+  // the same verdict the caller's pre-birth quota charge used (chatType is 'p2p'
   // by construction here, which the p2pOpen leg needs).
   const originEv = evaluateTalk(larkAppId, dmChatId, senderOpenId, undefined, undefined, ctx.chatType);
   const sourceOptions = botCfg.topicUnavailablePolicy === 'stop' ? { beforeWrite: async () => {
@@ -186,7 +239,8 @@ export async function maybeBirthSessionGroup(
       autoTitleBaseName: placeholder,
       ownerOpenId: senderOpenId,
       lastSessionId: '',
-      // Persisted provenance — the group's talk/quota identity for its whole life.
+      // Persisted source binding — later chat/global decisions revalidate current
+      // grants against this DM instead of looking them up on the new group id.
       originReason: originEv.reason,
       originQuotaKey: originEv.quotaKey,
       originChatId: dmChatId,
@@ -237,14 +291,24 @@ export async function maybeBirthSessionGroup(
     // With the origin forward above it is a one-liner pointing at that message;
     // without it (disabled, or the forward failed) it keeps the legacy shape
     // and quotes the DM text inline so text seeds never lose their context.
-    const introBody = forwardedMessageId
-      ? t('sg.intro_forwarded', undefined, locale)
-      : `${t('sg.intro', undefined, locale)}\n${trimmed
-        ? Array.from(trimmed).slice(0, 500).join('')
-        : t('sg.intro_no_text', undefined, locale)}`;
+    //
+    // The machine-wide groupOwnerNotice switch is read LIVE per birth (the
+    // config getter has a short cache and same-process writes invalidate it),
+    // so a Dashboard/CLI flip takes effect on the next group without restart.
+    // Off strips only the @-initiator tag; the anchor message itself is still
+    // sent — skipping it would push replyAnchorMessageId onto the forward or
+    // nothing and risk anchoring the first turn back in the DM.
+    const ownerNoticeWanted = config.groupOwnerNotice !== false;
+    const introText = buildSessionGroupIntroText({
+      locale,
+      senderOpenId,
+      mentionOwner: ownerNoticeWanted,
+      forwarded: !!forwardedMessageId,
+      excerpt: trimmed || undefined,
+    });
     let introMessageId: string | undefined;
     try {
-      const args = [larkAppId, newChatId, `📥 <at user_id="${senderOpenId}"></at> ${introBody}`, 'text'] as const;
+      const args = [larkAppId, newChatId, introText, 'text'] as const;
       introMessageId = sourceOptions
         ? await sendMessage(...args, undefined, undefined, sourceOptions)
         : await sendMessage(...args);

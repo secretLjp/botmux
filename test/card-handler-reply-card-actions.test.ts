@@ -80,8 +80,10 @@ const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alrea
 const deliverWriteLinkCardMock = vi.fn();
 const deliverEphemeralOrReplyMock = vi.fn<typeof import('../src/core/worker-pool.js').deliverEphemeralOrReply>(async () => {});
 
+const onlyLoopsConfig = vi.fn(async (_ds: DaemonSession) => ({ status: 'applied' }));
 const writeSessionModelPinMock = vi.fn((ds: any, pin: any) => { ds.session.modelPin = pin; return true; });
 vi.mock('../src/core/worker-pool.js', () => ({
+  updateOnlyLoopsRuntimeConfig: (ds: any) => onlyLoopsConfig(ds),
   writeSessionModelPin: (ds: any, pin: any) => writeSessionModelPinMock(ds, pin),
   topicReasoningControl: (...a: any[]) => topicReasoningControlMock(...a),
   setTopicReasoningEffort: (...a: any[]) => setTopicReasoningEffortMock(...a),
@@ -115,6 +117,13 @@ vi.mock('../src/core/worker-pool.js', () => ({
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
   sessionAcceptsDirectCommand: (...args: any[]) => sessionAcceptsDirectCommandMock(...args),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
+  // sessionCloseBusyNow reads the same live-evidence helpers when the menu /
+  // write-link card attaches its native busy confirm. The explicit mock must
+  // provide them (Bun and Vitest both reject a missing named mock export).
+  hasPendingOrdinaryImInput: vi.fn(() => false),
+  hasUnsettledAcceptedInput: vi.fn(() => false),
+  rawInputSettled: vi.fn(() => true),
+  sessionHasLiveWorkAfterTerminal: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_m: any, _k: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
   substituteCardControlFor: vi.fn(() => undefined),
@@ -397,6 +406,9 @@ describe('reply_card_menu terminal option', () => {
     expect(gotDs).toBe(ds);
     expect(who).toBe(OWNER);
     expect(cardJson).toContain('http://localhost:9000?token=tok');
+    const close = JSON.parse(cardJson).elements.find((e: any) => e.tag === 'action').actions
+      .find((b: any) => b.value?.action === 'close');
+    expect(close.value.visibility).toBe('private');
     expect(result.toast.type).toBe('success');
   });
 
@@ -450,6 +462,32 @@ describe('reply_card_menu close option', () => {
 // ─── model picker ─────────────────────────────────────────────────────────
 
 describe('reply_card_menu model option', () => {
+  it('hot-switches from the inline OnlyLoops model dropdown and rejects stale status cards', async () => {
+    const models = ['group/astra', 'group/neon'];
+    getBot(LARK_APP_ID).config.cliId = 'onlyloops';
+    detectModelsMock.mockResolvedValue(models);
+    sessionReasoningControlMock.mockReturnValue({ onlyloops: { modelPicker: true, currentModel: models[0] } });
+    const ds = makeDs({ activeModel: models[0], streamCardNonce: 'nonce', streamCardId: 'om_reply_card', sessionOverrides: { cliId: 'onlyloops', backendType: 'pty' } });
+    const deps = depsWith(ds);
+    const pick = menuData(models[1], { action: 'session_model_pick', stream_card_version: '1', card_nonce: 'nonce', expected_model: models[0] });
+    sessionAcceptsDirectCommandMock.mockReturnValue(false);
+    expect(await handleCardAction(pick, deps, LARK_APP_ID)).toMatchObject({ toast: { type: 'warning' }, card: { type: 'raw' } });
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    sessionAcceptsDirectCommandMock.mockReturnValue(true);
+    const switched = await handleCardAction(pick, deps, LARK_APP_ID);
+    expect(switched.toast.type).toBe('success');
+    expect(onlyLoopsConfig).toHaveBeenCalledWith(ds);
+    expect(ds.session.modelPin?.model).toBe('group/neon');
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+    ds.streamCardNonce = 'new';
+    expect((await handleCardAction(pick, deps, LARK_APP_ID)).toast.type).toBe('warning');
+    ds.streamCardNonce = 'nonce';
+    pick.action.value.expected_model = 'old';
+    expect((await handleCardAction(pick, deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(onlyLoopsConfig).toHaveBeenCalledOnce();
+  });
+
   it('posts a model picker card after ACK with the current model initialised', async () => {
     enableMenu();
     const ds = makeDs({ activeModel: 'sonnet' } as any);
@@ -1946,6 +1984,39 @@ describe('reply_card_menu terminal option under a bound platform', () => {
     expect(buttons.some((b: any) => b.value?.action === 'restart')).toBe(false);
     // No "write link sent" toast on the read-only path.
     expect(result.toast).toBeUndefined();
+  });
+
+  it('keeps close feedback on the visible reply channel when a read-only menu card falls back publicly', async () => {
+    enableMenu();
+    remoteAccessEnabledMock.mockReturnValue(true);
+    platformTerminalBaseUrlMock.mockReturnValue('https://t-m1.example.com');
+    setTerminalProxyPort(9100);
+    const ds = makeDs({ workerPort: 9000, workerToken: 'write-tok', workerViewToken: 'view-tok' } as any);
+    readableTerminalUrlMock.mockReturnValue('https://t-m1.example.com/s/sess-menu-1?viewToken=view-tok');
+    const deps = depsWith(ds);
+    const visibleReply = async (_ds: any, _who: any, _card: any, _type: any, reply: () => Promise<unknown>) => { await reply(); };
+    deliverEphemeralOrReplyMock
+      .mockImplementationOnce(visibleReply)
+      .mockImplementationOnce(visibleReply);
+
+    await handleCardAction(menuData('terminal'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledOnce();
+    const publicCard = JSON.parse(deps.sessionReply.mock.calls[0][1]);
+    const close = publicCard.elements.find((e: any) => e.tag === 'action').actions
+      .find((b: any) => b.value?.action === 'close');
+    expect(close.value.visibility).toBeUndefined();
+    expect(close.value.auxiliary_card).toBe('1');
+
+    await handleCardAction({
+      operator: { open_id: OWNER },
+      action: { value: close.value },
+      context: { open_message_id: 'om_public_menu_fallback' },
+    }, deps, LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledOnce();
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(2);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(2);
+    expect(deps.sessionReply.mock.calls[1][1]).not.toBe(deps.sessionReply.mock.calls[0][1]);
   });
 
   it('keeps the private write-link path on riff sessions even when platform-bound', async () => {

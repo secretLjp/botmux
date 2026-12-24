@@ -206,7 +206,7 @@ export function cliIdOf(rec: InsightRecord): string {
   return String(rec.session.cliId ?? 'unknown');
 }
 
-const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity'];
+const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity', 'qodercli'];
 export function cliCounts(records: InsightRecord[]): Array<{ id: string; count: number }> {
   const m = new Map<string, number>();
   for (const rec of records) {
@@ -539,8 +539,9 @@ function isSummaryRow(row: SafeInsightOverviewSession): boolean {
   return report?.status === 'transcript_missing' || report?.status === 'unsupported_cli' || report?.status === 'parse_error';
 }
 
-export async function fetchInsightsSummary(): Promise<SafeInsightOverview> {
-  const body = await requestJson<{ overview?: SafeInsightOverview }>('/api/insights/summary?limit=200', { cache: 'no-store' });
+export async function fetchInsightsSummary(options: { force?: boolean } = {}): Promise<SafeInsightOverview> {
+  const suffix = options.force ? '&refresh=1' : '';
+  const body = await requestJson<{ overview?: SafeInsightOverview }>(`/api/insights/summary?limit=200${suffix}`, { cache: 'no-store' });
   const overview = body?.overview;
   if (!Array.isArray(overview?.sessions) || !Number.isSafeInteger(overview.meta?.analyzedSessions)
     || overview.meta.analyzedSessions < 0 || !overview.sessions.every(isSummaryRow)) {

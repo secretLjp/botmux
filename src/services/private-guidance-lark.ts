@@ -3,7 +3,7 @@ import { materializeDashboardImages } from '../core/dashboard-images.js';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { getBot, getBotBrand, getStrictOwnerOpenId } from '../bot-registry.js';
+import { getBot, getBotBrand, getStrictOwnerOpenId, ownerResolutionAllowsAnonymous } from '../bot-registry.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import { config } from '../config.js';
 import { withBotSteerDirective } from '../core/bot-steer-directive.js';
@@ -15,7 +15,7 @@ import { fallbackTurnId, resolveSessionReplyTarget } from '../core/reply-target.
 import { triggerSessionTurn } from '../core/trigger-session.js';
 import { findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
-import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
+import { resolveVerifiedUserIdentityByUnionId, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { extractAuthoredMessageText, extractCardContent } from '../im/lark/message-parser.js';
@@ -37,7 +37,7 @@ import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
 const guidanceDependencies = {
   getBotConfig: (app: string) => getBot(app).config,
-  getStrictOwnerOpenId, resolveVerifiedUserIdentityByUnionId, resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
+  getStrictOwnerOpenId, ownerResolutionAllowsAnonymous, resolveVerifiedUserIdentityByUnionId, resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
   findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply, triggerSessionTurn,
 };
 type GuidanceDependencies = typeof guidanceDependencies;
@@ -72,13 +72,23 @@ export async function handlePrivateGuidance(
     }
     body = { op: 'open' };
   }
+  // Resolve the co-manager's person identity BEFORE enqueueing the append so
+  // an unverifiable identity fails the HTTP request (400) instead of dispatching
+  // an actorless turn that downstream context could re-attribute to the
+  // persisted owner.
+  let resolvedCoManagerSender: ResolvedSender | undefined;
+  if (request?.op === 'append' && request.coManager) {
+    if (!request.coManager.unionId) throw new Error('协管者身份缺少 union_id，未派发');
+    resolvedCoManagerSender = await deps.resolveVerifiedUserIdentityByUnionId(app, request.coManager.unionId);
+    if (!resolvedCoManagerSender) throw new Error('无法验证协管者身份，请稍后重试或联系管理员');
+  }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session, deps.getMessageDetail),
     generate: async (text, images, _allowPublish, dispatchTurnId) => {
       if (request?.op !== 'append') return correctOriginalSession(session, text, deps, dispatchTurnId);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', deps, dispatchTurnId, attachments, request.coManager);
+      const result = await dispatchOperatorInput(session, text, 'history', deps, dispatchTurnId, attachments, request.coManager, resolvedCoManagerSender);
       if (!result.ok) throw new Error(result.error || '原会话未返回答复');
       if (result.action === 'queued') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
       if (!result.output?.content?.trim()) throw new Error('原会话未返回答复');
@@ -119,7 +129,9 @@ async function openingQuestion(session: Session, readMessage: typeof getMessageD
 
 async function dispatchOperatorInput(
   session: Session, text: string, mode: 'draft' | 'history', deps: GuidanceDependencies,
-  id: string, attachments?: LarkAttachment[], coManager?: { unionId?: string },
+  id: string, attachments?: LarkAttachment[],
+  coManager?: { unionId?: string },
+  coManagerSender?: ResolvedSender,
 ) {
   const ds = deps.findActiveBySessionId(session.sessionId);
   const activeSessions = deps.getActiveSessionsRegistry();
@@ -127,9 +139,33 @@ async function dispatchOperatorInput(
     throw new Error('原 AI 会话未就绪');
   }
   const history = mode === 'history';
-  const dashboardOperator = history && (coManager || !deps.getStrictOwnerOpenId(ds.larkAppId)) ? {
-    sender: coManager?.unionId ? await deps.resolveVerifiedUserIdentityByUnionId(ds.larkAppId, coManager.unionId) : undefined,
-  } : undefined;
+  const strictOwnerOpenId = deps.getStrictOwnerOpenId(ds.larkAppId);
+  let dashboardOperator: { sender?: { openId: string; type: 'user' | 'bot'; name?: string; email?: string }; anonymous?: boolean } | undefined;
+  if (history) {
+    if (coManager) {
+      // The Dashboard only admits a co-manager carrying a validated on_ union
+      // id, and handlePrivateGuidance resolves it before enqueueing; resolve
+      // here too for direct callers. A personless/unresolvable co-manager turn
+      // must not be dispatched, because downstream context builders could
+      // re-attribute its missing sender to the persisted owner.
+      const sender = coManagerSender
+        ?? (coManager.unionId ? await deps.resolveVerifiedUserIdentityByUnionId(ds.larkAppId, coManager.unionId) : undefined);
+      if (!coManager.unionId || !sender) throw new Error('无法验证协管者身份，请稍后重试或联系管理员');
+      dashboardOperator = { sender };
+    } else if (!strictOwnerOpenId) {
+      // No resolvable strict owner. Only a positively clean ownerless /
+      // multi-operator configuration runs an explicit anonymous turn (flagged
+      // so Super-Agent never inherits the persisted owner). Any declared owner
+      // or unresolved email/union candidate leaves dashboardOperator unset so
+      // the actor:'owner' path runs and trigger fails closed with
+      // owner_unresolved instead of guessing an identity.
+      if (deps.ownerResolutionAllowsAnonymous?.(ds.larkAppId)) {
+        dashboardOperator = { sender: undefined, anonymous: true };
+      } else {
+        dashboardOperator = undefined;
+      }
+    }
+  }
   const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
   const native = hasNativeSteering && !deps.getBotConfig(ds.larkAppId).groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({

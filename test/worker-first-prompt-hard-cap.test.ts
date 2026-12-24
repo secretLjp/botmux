@@ -88,17 +88,17 @@ interface ScenarioRun {
  *  instant the worker's first prompt reached the PTY is observable. `chatty`
  *  keeps repainting (its blinking cursor) so quiescence is never reached. */
 function fakeCliScript(): string {
-  return [
-    '#!/bin/sh',
-    'if [ "$CHATTY" = 1 ]; then',
-    "  ( while :; do printf '\\033[?25l .'; sleep 0.2; done ) &",
-    'fi',
-    'while IFS= read -r line; do',
-    '  printf \'%s %s\\n\' "$(date +%s%3N)" "$line" >> "$HOME/cli-input.log"',
-    'done',
-    'wait',
-    '',
-  ].join('\n');
+  // A shell script looks like a failed CLI launch to the worker on macOS.
+  return `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+if (process.env.CHATTY === '1') {
+  setInterval(() => process.stdout.write('\\x1b[?25l .'), 200);
+}
+createInterface({ input: process.stdin }).on('line', line => {
+  appendFileSync(process.env.HOME + '/cli-input.log', Date.now() + ' ' + line + '\\n');
+});
+`;
 }
 
 const PROBE_TIMEOUT_MS = 150_000;
@@ -113,7 +113,12 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
   const probe = `hard-cap-probe-${scenario.name.split(':')[0]!.trim()}`;
 
   const logs: string[] = [];
-  const sessionId = `hardcap${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  // tmux names use the session id's short leading segment (slice(0, 8)); the
+  // entropy must be inside those first 8 chars. The timestamp used to lead and
+  // the random suffix was truncated away, so scenarios generated in the same
+  // millisecond collided on the private `-L hardcap-<8>` socket and the
+  // `bmx-<8>` session ("duplicate session") under high shard load.
+  const sessionId = `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}-hardcap`;
   // Node, not "whatever runs this file": the whole point here is a real PTY, and
   // node-pty's `tty.ReadStream` closes the master on the first EAGAIN read under
   // Bun — the kernel then SIGHUPs the fake CLI ~5ms after spawn, so the held
@@ -127,6 +132,7 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
       USERPROFILE: root,
       SESSION_DATA_DIR: root,
       BOTMUX_SESSION_ID: sessionId,
+      BOTMUX_TMUX_SOCKET: `hardcap-${sessionId.slice(0, 8)}`,
       BOTMUX_CHATTY: scenario.chattyPty ? '1' : '0',
       LARK_APP_ID: 'app_hard_cap',
       LARK_APP_SECRET: 'secret',
@@ -150,7 +156,7 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: `turn-${scenario.name}-init`,
     larkAppId: 'app_hard_cap',

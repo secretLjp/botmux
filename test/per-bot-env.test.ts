@@ -3,6 +3,7 @@ import {
   droppedReservedPerBotEnvKeys,
   isReservedPerBotEnvKey,
   sanitizePerBotEnv,
+  sessionEnvLock,
 } from '../src/core/per-bot-env.js';
 import { protectedMcpRedactedEnvKeys, type ProtectedMcpWorkerPolicy } from '../src/core/protected-mcp-capabilities.js';
 
@@ -52,6 +53,7 @@ describe('sanitizePerBotEnv()', () => {
     expect(
       sanitizePerBotEnv({
         BOTMUX_SESSION_ID: 'hijack',
+        TMATES_BOT_PROFILE: '/retired/private-profile.json',
         BOTMUX_CHAT_ID: 'x',
         BOTMUX: '0',
         LARK_APP_ID: 'cli_x',
@@ -84,6 +86,25 @@ describe('sanitizePerBotEnv()', () => {
     ).toEqual({ ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic' });
   });
 
+  it('allows exactly the hosted-proxy port range without opening the BOTMUX prefix', () => {
+    const key = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+    expect(sanitizePerBotEnv({
+      [key]: '30000-30019',
+      BOTMUX_LARK_TOOL_PROXY_PORT: '30000',
+      BOTMUX_LARK_TOOL_PROXY_PORTS_EXTRA: '31000-31019',
+      BOTMUX_SESSION_ID: 'hijack',
+    })).toEqual({ [key]: '30000-30019' });
+    expect(isReservedPerBotEnvKey(key)).toBe(false);
+    expect(sessionEnvLock(key)).toBeNull();
+    for (const reserved of ['BOTMUX_LARK_TOOL_PROXY_PORT', 'BOTMUX_LARK_TOOL_PROXY_PORTS_EXTRA', 'BOTMUX_SESSION_ID']) {
+      expect(isReservedPerBotEnvKey(reserved), reserved).toBe(true);
+      expect(sessionEnvLock(reserved), reserved).toBe('reserved');
+    }
+    // A dynamically protected capability can still deny the exact exception.
+    expect(isReservedPerBotEnvKey(key, [key])).toBe(true);
+    expect(sanitizePerBotEnv({ [key]: '30000-30019' }, [key])).toEqual({});
+  });
+
   it('returns an empty object for missing / non-object input', () => {
     expect(sanitizePerBotEnv(undefined)).toEqual({});
     expect(sanitizePerBotEnv(null)).toEqual({});
@@ -99,12 +120,13 @@ describe('droppedReservedPerBotEnvKeys()', () => {
       droppedReservedPerBotEnvKeys({
         CLAUDE_CONFIG_DIR: '/tmp/claude',
         CODEX_HOME: '/tmp/codex',
+        TMATES_BOT_PROFILE: '/retired/private-profile.json',
         BOTMUX_SESSION_ID: 'hijack',
         ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic',
         '1BAD': 'x',
         OK_OBJ: { nested: true },
       }),
-    ).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'BOTMUX_SESSION_ID']);
+    ).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'TMATES_BOT_PROFILE', 'BOTMUX_SESSION_ID']);
   });
 
   it('is empty for non-reserved or non-object input', () => {

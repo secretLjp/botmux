@@ -2,7 +2,7 @@ import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CRE
 import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
-import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
+import { sessionDisplayTitle, sessionEditableTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
 import {
@@ -22,7 +22,6 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from '../../core/close-residual.js';
-import { daemonVersionDiffersFromDisk, stripBotmuxVersionPrefix } from '../../utils/daemon-version-display.js';
 import {
   IDLE_CLEANUP_HOUR_OPTIONS,
   idleCleanupHoursLabel,
@@ -52,8 +51,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { dashboardLoginHref } from './auth-login.js';
-import { useClosedHistorySearch } from './closed-history-search.js';
+import { useClosedHistorySearch, useSessionContentSearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -95,7 +93,11 @@ import {
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
+import { useHistoryStickToBottom } from './session-history/useHistoryStickToBottom.js';
+import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } from './session-history/history-client.js';
 import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
+export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
 import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
 import {
@@ -110,13 +112,15 @@ import {
   type TextEdit,
   type TextRange,
 } from './create-session-composer.js';
-import { store } from './store.js';
+import { contentMatchesForQuery, store } from './store.js';
 import {
   botAvatarHtml,
   botDisplayName,
+  chatDisplayTitle,
   loadNameMaps,
   relTime,
-  stripMentionPrefix,
+  sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
   ui,
 } from './ui.js';
@@ -140,11 +144,8 @@ import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import {
-  appendOptimisticHistoryMessage,
-  mergeOptimisticHistoryMessages,
   UserBridgeComposer,
   type UserBridgeInfo,
-  type UserBridgeOptimisticMessage,
   type UserBridgeReplyTarget,
 } from './session-history/UserBridgeComposer.js';
 
@@ -176,269 +177,6 @@ function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, scope: '', status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
 }
 
-/**
- * Shared state controller for `HistoryModal`. A single monotonic generation ref
- * guards initial loads, earlier-page pagination, reaction hydration, post-send
- * background refreshes, and modal close so an older slow response can never
- * overwrite newer messages or a reopened modal.
- */
-export function useSessionHistoryState() {
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
-  const historyStateRef = useRef<HistoryState | null>(null);
-  historyStateRef.current = historyState;
-  const requestGenRef = useRef(0);
-  const loadedOlderRef = useRef(false);
-
-  const hydrateHistoryReactions = useCallback((sessionId: string, messages: readonly HistoryMessageItem[], seq: number): void => {
-    const ids = messages
-      .filter(m => !m.deleted && m.reactions === undefined && typeof m.messageId === 'string' && m.messageId.startsWith('om_'))
-      .map(m => m.messageId!);
-    if (ids.length === 0) return;
-    void (async () => {
-      try {
-        const res = await fetch(
-          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
-        );
-        if (!res.ok || requestGenRef.current !== seq) return;
-        const body = await res.json().catch(() => ({}));
-        if (requestGenRef.current !== seq) return;
-        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
-        if (!byId || typeof byId !== 'object') return;
-        setHistoryState(prev => {
-          if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
-          return {
-            ...prev,
-            messages: prev.messages.map(m => (
-              m.messageId && Array.isArray(byId[m.messageId])
-                ? { ...m, reactions: byId[m.messageId] }
-                : m
-            )),
-          };
-        });
-      } catch { /* graceful degradation */ }
-    })();
-  }, []);
-
-  const closeHistoryModal = useCallback((): void => {
-    requestGenRef.current += 1;
-    loadedOlderRef.current = false;
-    setHistoryState(null);
-  }, []);
-
-  const openHistoryModal = useCallback((row: any): void => {
-    if (!sessionSupports(row, 'history')) return;
-    const seq = ++requestGenRef.current;
-    loadedOlderRef.current = false;
-    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
-    void (async () => {
-      try {
-        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
-        if (requestGenRef.current !== seq) return;
-        if (r.status === 401 || r.status === 403) {
-          const accessError: HistoryState['accessError'] = r.status === 403 || r.headers.get('x-botmux-auth-scope') === 'workbench'
-            ? { kind: 'forbidden' }
-            : {
-              kind: 'sign-in',
-              loginUrl: dashboardLoginHref(r.headers.get('x-botmux-login-url') ?? undefined,
-                `#/sessions?history=${encodeURIComponent(row.sessionId)}`),
-            };
-          setHistoryState({ sessionId: row.sessionId, loading: false, messages: [], accessError });
-          return;
-        }
-        const body = await r.json().catch(() => ({}));
-        if (requestGenRef.current !== seq) return;
-        if (!r.ok || body?.ok === false) {
-          const errCode = String(body?.error ?? r.status);
-          let staleHint: HistoryState['staleHint'];
-          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
-            try {
-              // `diskVersion` is absent when the server cannot tell what is on
-              // disk (compiled binary): then no stale hint, never an inverted one.
-              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
-                diskVersion?: string;
-                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
-              };
-              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
-              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
-                staleHint = {
-                  running: stripBotmuxVersionPrefix(running!),
-                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
-                };
-              }
-            } catch { /* raw not_found only */ }
-          }
-          if (requestGenRef.current !== seq) return;
-          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
-            ...prev,
-            sessionId: row.sessionId,
-            loading: false,
-            messages: prev.messages,
-            error: errCode,
-            staleHint,
-          } : prev);
-          return;
-        }
-        if (!isHistoryPage(body)) {
-          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
-            ...prev, loading: false, error: t('sessions.history.invalidPage'),
-          } : prev);
-          return;
-        }
-        const messages: HistoryMessageItem[] = body.messages;
-        const scope = body.scope === 'chat' ? 'chat' : 'thread';
-        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
-          sessionId: row.sessionId,
-          loading: false,
-          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
-          ownerOpenId: body.ownerOpenId,
-          scope,
-          hasMore: Boolean(body.hasMore && body.pageToken),
-          pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-        } : prev);
-        hydrateHistoryReactions(row.sessionId, messages, seq);
-      } catch (e) {
-        if (requestGenRef.current !== seq) return;
-        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
-          ...prev,
-          sessionId: row.sessionId,
-          loading: false,
-          messages: prev.messages,
-          error: String(e),
-        } : prev);
-      }
-    })();
-  }, [hydrateHistoryReactions]);
-
-  const loadMoreSessionHistory = useCallback((): void => {
-    const current = historyStateRef.current;
-    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
-    const { sessionId, pageToken } = current;
-    const seq = requestGenRef.current;
-    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true, loadMoreFailed: false } : prev);
-    void (async () => {
-      try {
-        const r = await fetch(
-          `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
-        );
-        if (requestGenRef.current !== seq) return;
-        const body = await r.json().catch(() => ({}));
-        if (requestGenRef.current !== seq) return;
-        if (!r.ok || body?.ok === false || !isHistoryPage(body, pageToken)) throw new Error('history_page_unavailable');
-        const older: HistoryMessageItem[] = body.messages;
-        loadedOlderRef.current = true;
-        setHistoryState(curr => {
-          if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
-          const seen = new Set(curr.messages.map(m => m.messageId).filter(Boolean));
-          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
-          return {
-            ...curr,
-            loadingMore: false,
-            messages: [...uniqueOlder, ...curr.messages],
-            hasMore: Boolean(body.hasMore && body.pageToken),
-            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-          };
-        });
-        hydrateHistoryReactions(sessionId, older, seq);
-      } catch {
-        if (requestGenRef.current !== seq) return;
-        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false, loadMoreFailed: true } : curr);
-      }
-    })();
-  }, [hydrateHistoryReactions]);
-
-  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
-    setHistoryState(prev => {
-      if (!prev || prev.sessionId !== sessionId) return prev;
-      return {
-        ...prev,
-        loading: false,
-        error: undefined,
-        messages: appendOptimisticHistoryMessage(prev.messages, message),
-      };
-    });
-  }, []);
-
-  const updateHistoryReactions = useCallback((
-    sessionId: string,
-    messageId: string,
-    reactions: HistoryReaction[],
-  ): void => {
-    setHistoryState(prev => {
-      if (!prev || prev.sessionId !== sessionId) return prev;
-      return {
-        ...prev,
-        messages: prev.messages.map(message => message.messageId === messageId
-          ? { ...message, reactions }
-          : message),
-      };
-    });
-  }, []);
-
-  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
-    const seq = ++requestGenRef.current;
-    // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
-    // from an earlier generation (which will early-return without resetting
-    // `loadingMore`). Clear any stale `loadingMore` flag immediately so a
-    // failed refresh can never leave pagination stuck disabled.
-    setHistoryState(prev => (
-      prev && prev.sessionId === sessionId && prev.loadingMore
-        ? { ...prev, loadingMore: false }
-        : prev
-    ));
-    try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
-      if (requestGenRef.current !== seq) return;
-      const body = await r.json().catch(() => ({}));
-      if (requestGenRef.current !== seq) return;
-      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
-      const latest: HistoryMessageItem[] = body.messages;
-      setHistoryState(prev => {
-        if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
-        const latestIds = new Set(latest.map(m => m.messageId).filter(Boolean));
-        const earliestLatestTime = latest[0]?.createTime;
-        const seenOlderIds = new Set<string>();
-        const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
-          ? prev.messages.filter(m => {
-            if ((m as { _optimistic?: boolean })._optimistic) return false;
-            if (typeof m.createTime !== 'number' || m.createTime > earliestLatestTime) return false;
-            if (m.messageId) {
-              if (latestIds.has(m.messageId) || seenOlderIds.has(m.messageId)) return false;
-              seenOlderIds.add(m.messageId);
-            }
-            return true;
-          })
-          : [];
-        const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
-        return {
-          ...prev,
-          loading: false,
-          loadingMore: false,
-          error: undefined,
-          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
-          scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
-          messages: preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
-          ...(loadedOlderRef.current
-            ? {}
-            : {
-                hasMore: Boolean(body.hasMore && body.pageToken),
-                pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-              }),
-        };
-      });
-      hydrateHistoryReactions(sessionId, latest, seq);
-    } catch { /* silent background refresh */ }
-  }, [hydrateHistoryReactions]);
-
-  return {
-    historyState,
-    openHistoryModal,
-    closeHistoryModal,
-    loadMoreSessionHistory,
-    appendHistoryOptimisticMessage,
-    updateHistoryReactions,
-    refreshHistoryModal,
-  };
-}
 type TerminalState = {
   sessionId: string;
   url: string | null;
@@ -762,6 +500,7 @@ function sortValue(s: any, key: string): string | number | boolean {
   if (key === 'tokenOut') return tokenCount(s.tokenUsage?.out) ?? -1;
   if (key === 'adopt') return !!s.adopt;
   if (key === 'chat') return sessionLocationText(s).toLowerCase();
+  if (key === 'title') return sessionDisplayTitle(s).toLowerCase();
   if (key === 'cliId') return sessionCliDisplayName(s).toLowerCase();
   return String(s[key] ?? '').toLowerCase();
 }
@@ -1190,6 +929,7 @@ export function SessionsTableBase(props: {
   onToggleColumn: (colId: string) => void;
   onResetColumns: () => void;
   onOpen: (row: any) => void;
+  onPreloadHistory?: (row: any) => void;
   onSelect: (id: string, selected: boolean) => void;
   onSelectAll: (selected: boolean) => void;
   onSort: (key: string) => void;
@@ -1275,8 +1015,16 @@ export function SessionsTableBase(props: {
           </td>
         );
       }
-      case 'title':
-        return <td className="sessions-table-text-cell" data-label={labels.title} title={sessionDisplayTitle(row)}><div>{Array.from(stripMentionPrefix(sessionDisplayTitle(row))).slice(0, 48).join('')}</div>{props.hiddenColumns.has('chat') && row.chatDisplayName ? <small>{sessionLocationText(row)}</small> : null}{sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}</td>;
+      case 'title': {
+        const title = sessionDisplayTitle(row);
+        const runtime = sessionRuntimeLabel(row);
+        const meta = [props.hiddenColumns.has('chat') && chatDisplayTitle(row) && sessionLocationText(row), runtime.text].filter(Boolean).join(' · ');
+        return <td className="sessions-table-text-cell" data-label={labels.title} title={title}>
+          <div>{Array.from(title).slice(0, 48).join('')}</div>
+          {meta && <small title={runtime.hint || meta}>{meta}</small>}
+          {sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}
+        </td>;
+      }
       case 'workingDir':
         return <td className="sessions-table-path-cell" data-label={labels.workingDir} title={row.workingDir ?? ''}>{String(row.workingDir ?? '').slice(-34)}</td>;
       case 'spawnedAt':
@@ -1345,7 +1093,14 @@ export function SessionsTableBase(props: {
           const closed = row.status === 'closed';
           const id = String(row.sessionId);
           return (
-            <tr key={id} data-id={id} onClick={() => props.onOpen(row)}>
+            <tr
+              key={id}
+              data-id={id}
+              onClick={() => props.onOpen(row)}
+              onMouseEnter={() => props.onPreloadHistory?.(row)}
+              onFocus={() => props.onPreloadHistory?.(row)}
+              onPointerDown={() => props.onPreloadHistory?.(row)}
+            >
               <td className="sessions-table-select-cell" data-label={labels.select} onClick={event => event.stopPropagation()}>
                 <input
                   type="checkbox"
@@ -1393,14 +1148,6 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
-function isHistoryPage(body: unknown, previousToken?: string): boolean {
-  if (!body || typeof body !== 'object') return false;
-  const page = body as { messages?: unknown; hasMore?: unknown; pageToken?: unknown };
-  if (!Array.isArray(page.messages) || !page.messages.every(item => item && typeof item === 'object' && !Array.isArray(item))) return false;
-  if (page.hasMore !== undefined && typeof page.hasMore !== 'boolean') return false;
-  return !page.hasMore || (typeof page.pageToken === 'string' && !!page.pageToken.trim() && page.pageToken !== previousToken);
-}
-
 export function HistoryModal(props: {
   state: HistoryState | null;
   privateMessageId?: string;
@@ -1415,22 +1162,30 @@ export function HistoryModal(props: {
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [dialogVisible, setDialogVisible] = useState(false);
+  const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
+    containerRef: bodyRef,
+    sessionId: props.state?.sessionId,
+    openGeneration: props.state?.openGeneration,
+    active: Boolean(props.state && row),
+    visible: dialogVisible,
+    messages: props.state?.messages ?? [],
+  });
+  const handleClose = useCallback(() => {
+    setDialogVisible(false);
+    props.onClose();
+  }, [props.onClose]);
+  const handleDialogOpen = useCallback(() => setDialogVisible(true), []);
+  // Recover visibility from the committed open state. A same-batch close+reopen
+  // can skip the intermediate null commit, so the native onOpen callback (which
+  // fires once per showModal) does not re-run and dialogVisible would stay false,
+  // disabling the stick-to-bottom pin for the reopened generation.
+  const historyOpenGeneration = props.state?.openGeneration;
+  useEffect(() => {
+    setDialogVisible(Boolean(props.state));
+  }, [props.state, historyOpenGeneration]);
   const following = useRef(true);
   const [unread, setUnread] = useState(false);
-  const pinnedSessionRef = useRef<string | null>(null);
-  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
-  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
-  const count = props.state?.messages.length ?? 0;
-  const loadingMore = Boolean(props.state?.loadingMore);
-  const currentSessionId = props.state?.sessionId ?? null;
-
-  useEffect(() => {
-    if (!currentSessionId) {
-      pinnedSessionRef.current = null;
-    }
-    prependAnchorRef.current = null;
-  }, [currentSessionId]);
-
   function jumpToLatest() {
     const el = bodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -1441,55 +1196,36 @@ export function HistoryModal(props: {
   useLayoutEffect(() => {
     following.current = true;
     setUnread(false);
-  }, [currentSessionId]);
+  }, [props.state?.sessionId]);
 
   useLayoutEffect(() => {
     if (!props.privateMessageId) return;
     if (following.current) jumpToLatest();
     else setUnread(true);
   }, [props.privateMessageId]);
-
-  // Initial open pins to the newest message; prepending older messages keeps the
-  // current reading position stable and clears stale anchors on empty/failed pages.
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el || !props.state) return;
-    if (prependAnchorRef.current && !loadingMore) {
-      if (loaded && count > prependAnchorRef.current.count) {
-        el.scrollTop += el.scrollHeight - prependAnchorRef.current.scrollHeight;
-      }
-      prependAnchorRef.current = null;
-      return;
-    }
-    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
-      jumpToLatest();
-      pinnedSessionRef.current = props.state.sessionId;
-    }
-  }, [loaded, props.state?.sessionId, count, loadingMore]);
-
   const handleLoadMore = useCallback(() => {
-    const el = bodyRef.current;
-    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, count };
+    releaseStickiness();
     props.onLoadMore?.();
-  }, [count, props.onLoadMore]);
+  }, [props.onLoadMore, releaseStickiness]);
 
   return (
     <ModalDialog
       id="history-modal"
       className="history-modal"
       open={!!props.state}
-      onClose={props.onClose}
+      onClose={handleClose}
+      onOpen={handleDialogOpen}
     >
       {props.state && row ? (
         <>
           <div className="term-modal-head">
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
-              <strong title={String(row.title ?? '')}>{(stripMentionPrefix(row.title) || row.sessionId).slice(0, 60)}</strong>
-              <span className="history-scope-tag">{t('sessions.history.title')}</span>
+              <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
+              <span className="history-scope-tag">{t(props.state.source === 'local' ? 'sessions.history.localTitle' : 'sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
-              <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
+              <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={handleClose} />
             </span>
           </div>
           {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
@@ -1532,7 +1268,7 @@ export function HistoryModal(props: {
                     </button>
                   </div>
                 ) : null}
-                <div>{t('sessions.history.empty')}</div>
+                <div>{t(props.state.hint === 'local_history_unavailable' ? 'sessions.history.localUnavailable' : 'sessions.history.empty')}</div>
               </div>
             ) : null}
             {!props.state.loading && props.state.messages.length > 0 ? (
@@ -1543,9 +1279,12 @@ export function HistoryModal(props: {
                 scope={props.state.scope}
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
-                onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                loadMoreFailed={props.state.loadMoreFailed}
+                onLoadMore={handleLoadMore}
                 messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
+                initialPinCompleteRef={initialPinCompleteRef}
+                initialPinVersion={initialPinVersion}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
                 onReactionsChange={props.onReactionsChange}
@@ -1569,7 +1308,8 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const title = stripMentionPrefix(props.row.title) || props.row.sessionId;
+  const title = sessionDisplayTitle(props.row);
+  const initial = sessionEditableTitle(props.row);
 
   useLayoutEffect(() => {
     if (!editing || !inputRef.current) return;
@@ -1601,7 +1341,7 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   const finish = (commit: boolean) => {
     const next = value.trim();
     setEditing(false);
-    if (commit && next && next !== title) props.onRename(props.row, next);
+    if (commit && next && next !== initial) props.onRename(props.row, next);
   };
 
   if (editing) {
@@ -1624,13 +1364,13 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   }
   return (
     <>
-      <strong className="term-modal-name" title={String(props.row.title ?? title)}>{String(title).slice(0, 60)}</strong>
+      <strong className="term-modal-name" title={sessionTitleTooltip(props.row, title)}>{String(title).slice(0, 60)}</strong>
       <IconActionButton
         id="term-modal-edit"
         icon={ICON.edit}
         label={t('sessions.kanban.rename')}
         onClick={() => {
-          setValue(stripMentionPrefix(props.row.title) || '');
+          setValue(initial);
           setEditing(true);
         }}
       />
@@ -1658,7 +1398,7 @@ function TerminalModal(props: { state: TerminalState | null; onClose: () => void
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <span className="term-modal-title-copy">
                 <span className="term-modal-title-main">
-                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{row.title || row.sessionId}</strong>}
+                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{sessionDisplayTitle(row)}</strong>}
                   <StatusBadge row={row} />
                 </span>
                 <span className="term-modal-subtitle">
@@ -1847,8 +1587,10 @@ export function SessionDetailsDrawer(props: {
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
-  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed
+    && (!!terminal || (row.nativeSessionWeb === true && shouldOpenWritableTerminal()));
   const usage = row ? formatSessionRowUsage(row) : null;
+  const runtime = sessionRuntimeLabel(row);
   const [envOpen, setEnvOpen] = useState(false);
   useEffect(() => { setEnvOpen(false); }, [row?.sessionId]);
   return (
@@ -1862,7 +1604,7 @@ export function SessionDetailsDrawer(props: {
         <article>
           <header>
             <div className="drawer-title-row">
-              <h3>{stripMentionPrefix(row.title) || row.sessionId}</h3>
+              <h3 title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row)}</h3>
               <IconActionButton id="drawer-close" className="card-act drawer-close-btn" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </div>
             <span className="drawer-status-line">
@@ -1874,7 +1616,8 @@ export function SessionDetailsDrawer(props: {
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
           <div className="drawer-body">
-            <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}
+              {runtime.text && <span title={runtime.hint}> · {runtime.text}</span>}</p>
             {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
               {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
               {row.entryAgentHit?.entryAlias && <> · {t('entryAgent.explicit')} {row.entryAgentHit.entryAlias}</>}
@@ -2035,7 +1778,7 @@ export function SessionDetailsDrawer(props: {
         open={envOpen}
         larkAppId={String(row.larkAppId ?? '')}
         sessionId={String(row.sessionId)}
-        title={stripMentionPrefix(row.title) || undefined}
+        title={sessionDisplayTitle(row) || undefined}
         onClose={() => setEnvOpen(false)}
       />
     ) : null}
@@ -2689,6 +2432,7 @@ export function useSessionCreateEntry(openCreateSession: () => Promise<void>, bl
 }
 
 export function SessionsPage(): React.JSX.Element {
+  const titleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   useT();
   const providerRoster = useProviderRoster();
   const { onlyWecom, hasWecomBots } = providerRoster;
@@ -2714,6 +2458,8 @@ export function SessionsPage(): React.JSX.Element {
   // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
   const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
+  useSessionContentSearch(bootstrapped ? filters.q : '', 'sessions');
+  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, filters.q, 'sessions'));
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2747,18 +2493,36 @@ export function SessionsPage(): React.JSX.Element {
     appendHistoryOptimisticMessage,
     updateHistoryReactions,
     refreshHistoryModal,
+    preloadHistory,
   } = useSessionHistoryState();
   const closeHistoryModal = useCallback(() => {
     resetHistoryModal();
     setAssistantLinkId(null);
     clearHashQueryParam('history');
   }, [resetHistoryModal]);
+  const historyPreloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleHistoryPreload = useCallback((row: any): void => {
+    if (historyPreloadTimerRef.current) clearTimeout(historyPreloadTimerRef.current);
+    historyPreloadTimerRef.current = setTimeout(() => {
+      historyPreloadTimerRef.current = null;
+      preloadHistory(row);
+    }, 200);
+  }, [preloadHistory]);
+  useEffect(() => () => {
+    if (historyPreloadTimerRef.current) clearTimeout(historyPreloadTimerRef.current);
+  }, []);
   const [historyBridge, setHistoryBridge] = useState<{
     sessionId: string;
     bridge: UserBridgeInfo | null;
   } | null>(null);
   const [historyReplyTarget, setHistoryReplyTarget] = useState<UserBridgeReplyTarget | null>(null);
   const historySessionId = historyState?.sessionId;
+  const handleHistoryReactionsChange = useCallback((messageId: string, reactions: HistoryReaction[]): void => {
+    if (historySessionId) updateHistoryReactions(historySessionId, messageId, reactions);
+  }, [historySessionId, updateHistoryReactions]);
+  const refreshActiveHistory = useCallback((): Promise<void> => (
+    historySessionId ? refreshHistoryModal(historySessionId) : Promise.resolve()
+  ), [historySessionId, refreshHistoryModal]);
   useEffect(() => {
     setHistoryReplyTarget(null);
   }, [historySessionId]);
@@ -2842,13 +2606,13 @@ export function SessionsPage(): React.JSX.Element {
 
   const rows = useMemo(() => (
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
-    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
+    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban', contentMatches })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [filters, revision, sortDir, sortKey, storeRows, viewMode]);
+  ), [contentMatches, filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
-    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
-  ), [filters, revision, storeRows]);
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
+  ), [contentMatches, filters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
@@ -2871,6 +2635,31 @@ export function SessionsPage(): React.JSX.Element {
     }
     return { kanbanRows: onBoard, dormantOffBoard: off };
   }, [filters.scope, filters.status, rows, viewMode]);
+
+  // Idle prefetch warms only daemon-local snapshots for the recent visible window;
+  // it never creates Feishu OpenAPI traffic. Hover/focus/pointer preload still
+  // handles a cold miss explicitly.
+  const historyModalOpen = Boolean(historyState);
+  useEffect(() => {
+    if (!bootstrapped || historyModalOpen) return undefined;
+    const visibleRows = viewMode === 'table' ? rows.slice(0, tableLimit) : kanbanRows;
+    const candidates = selectHistoryPreloadCandidates(
+      visibleRows,
+      row => sessionSupports(row, 'history'),
+      row => sessionLastActivityAt(row),
+      SESSION_HISTORY_IDLE_PRELOAD_LIMIT,
+    );
+    if (candidates.length === 0) return undefined;
+    const run = () => {
+      for (const row of candidates) preloadHistory(row, { cache: 'only' });
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const handle = window.requestIdleCallback(run, { timeout: 1_500 });
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timer = setTimeout(run, 300);
+    return () => clearTimeout(timer);
+  }, [bootstrapped, historyModalOpen, kanbanRows, preloadHistory, rows, tableLimit, viewMode]);
 
   useEffect(() => {
     setTableLimit(TABLE_PAGE_SIZE);
@@ -2932,7 +2721,12 @@ export function SessionsPage(): React.JSX.Element {
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
   const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
-  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
+  // hostTerminal (legacy owner) is an authoritative fallback: if the
+  // /api/workbench/capabilities probe transiently fails and leaves the parsed
+  // capabilities all-false, the owner must not lose the private composer until
+  // a reload. Platform co-managers still rely on canAppendPrivateHistory.
+  const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
+  const assistantSession = canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
     ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
@@ -3029,7 +2823,9 @@ export function SessionsPage(): React.JSX.Element {
   const persistRename = useCallback(async (row: any, title: string): Promise<void> => {
     if (!sessionSupports(row, 'rename')) return;
     const prevTitle = row.title;
+    const prevSource = row.titleSource;
     row.title = title;
+    row.titleSource = 'dashboard';
     refresh();
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/rename`, {
@@ -3040,11 +2836,13 @@ export function SessionsPage(): React.JSX.Element {
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         row.title = prevTitle;
+        row.titleSource = prevSource;
         refresh();
         if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
       }
     } catch (e) {
       row.title = prevTitle;
+      row.titleSource = prevSource;
       refresh();
       toast(`${t('sessions.kanban.renameFail')}: ${e}`, { kind: 'error' });
     }
@@ -3075,7 +2873,11 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
-        if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
+          toast(body.message, { kind: 'warning' });
+        } else if (r.status !== 401) {
+          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        }
         return false;
       }
       if (body?.archiveError) {
@@ -3740,6 +3542,7 @@ export function SessionsPage(): React.JSX.Element {
           onToggleColumn={tableOnToggleColumn}
           onResetColumns={tableOnResetColumns}
           onOpen={listOnOpen}
+          onPreloadHistory={scheduleHistoryPreload}
           onSelect={listOnSelect}
           onSelectAll={tableOnSelectAll}
           onSort={handleSort}
@@ -3762,6 +3565,7 @@ export function SessionsPage(): React.JSX.Element {
             onClose={kanbanOnClose}
             onDetails={kanbanOnDetails}
             onHistory={openHistoryModal}
+            onPreloadHistory={scheduleHistoryPreload}
             onMoveRows={handleKanbanMoves}
             onOpenTerminal={kanbanOnOpenTerminal}
             onRename={kanbanOnRename}
@@ -3771,6 +3575,7 @@ export function SessionsPage(): React.JSX.Element {
             onToggleSelect={kanbanOnToggleSelect}
             selectedSessionIds={selected}
             namesVersion={revision}
+            titleMode={titleMode}
           />
         </div>
         ) : null}
@@ -3806,10 +3611,8 @@ export function SessionsPage(): React.JSX.Element {
         privateMessageId={latestPrivate?.messageId}
         userBridge={historyState && historyBridge?.sessionId === historyState.sessionId ? historyBridge.bridge : null}
         onReply={setHistoryReplyTarget}
-        onReactionsChange={(messageId, reactions) => {
-          if (historyState) updateHistoryReactions(historyState.sessionId, messageId, reactions);
-        }}
-        onRefreshHistory={historyState ? () => refreshHistoryModal(historyState.sessionId) : undefined}
+        onReactionsChange={handleHistoryReactionsChange}
+        onRefreshHistory={historySessionId ? refreshActiveHistory : undefined}
         messageAction={id => {
           const { view, sending, request } = privateHistory;
           const turn = view?.turns.find(t => t.history && t.id === id);
@@ -3832,8 +3635,8 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
-            assistantOwnerActions={ui.hostTerminal}
             preferAssistant={isAssistantLink && Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

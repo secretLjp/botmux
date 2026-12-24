@@ -5,10 +5,6 @@ import { join } from 'node:path';
 import { createElement, Fragment } from 'react';
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DingtalkConfigViewDto, DingtalkConnectionDto } from '../src/im/dingtalk/contract/dashboard-dto.js';
-import type { DingtalkApi } from '../src/dashboard/web/dingtalk-api.js';
-import { createDingtalkStore } from '../src/dashboard/web/dingtalk-store.js';
-import { DingtalkBotDefaultsCard } from '../src/dashboard/web/dingtalk-bot-defaults-card.js';
 import { CustomizationPage } from '../src/dashboard/web/customization-page.js';
 import { RolesPage } from '../src/dashboard/web/roles-page.js';
 import { WorkflowDraftPage } from '../src/dashboard/web/workflow-draft-page.js';
@@ -387,7 +383,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
           ],
         });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -488,7 +484,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -586,7 +582,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -672,7 +668,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'B1' }, { larkAppId: BOT2, botName: 'B2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -753,7 +749,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -847,7 +843,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }, { larkAppId: BOT2 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2 }] });
       if (url === `/api/role-profiles/${PROFILE}`) {
         return Response.json({ entries: [
           { profileId: PROFILE, larkAppId: BOT1, content: server[BOT1] },
@@ -900,7 +896,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     const putP = new Promise<Response>(res => { resolvePut = res; });
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
       if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
         if (init?.method === 'PUT') return putP;
@@ -930,7 +926,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     const putP = new Promise<Response>(res => { resolvePut = res; });
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
       if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
         if (init?.method === 'PUT') return putP;
@@ -971,7 +967,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     let saveEntriesTaken = false;
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) {
         // First entries call after arming is the save's (held stale); the delete's
         // later call returns the emptied list immediately.
@@ -1026,7 +1022,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: B1 }, { larkAppId: B2 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P1, botCount: 1 }, { profileId: P2, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P1, botCount: 1 }, { profileId: P2, botCount: 1 }] });
       if (url === `/api/role-profiles/${P1}`) {
         if (armP1) return p1EntriesP; // save-triggered P1 entries held
         return Response.json({ entries: [{ profileId: P1, larkAppId: B1, content: 'P1' }] });
@@ -1074,7 +1070,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) {
         return Response.json({ entries: [
           { profileId: P, larkAppId: A, content: 'A-OLD' },
@@ -1131,7 +1127,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
       if (url === `/api/role-profiles/${P}/${A}`) {
         if (init?.method === 'PUT') return putP;
@@ -1176,7 +1172,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
       if (url === `/api/role-profiles/${P}/${A}`) {
         if (init?.method === 'PUT') return putP;
@@ -1221,7 +1217,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) {
         if (entriesPhase === 'hold-save') { entriesPhase = 'after'; return saveEntriesP; }
         if (entriesPhase === 'after') return Response.json({ entries: [] });
@@ -1274,7 +1270,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B2 }] });
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         // The save's post-PUT profile-list refresh is held until the switch is done.
         if (holdList) { holdList = false; return listP; }
         return Response.json({ profiles: [{ profileId: P }, { profileId: Q }] });
@@ -1462,145 +1458,6 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expectClean(win);
   });
 
-  it('DingtalkBotDefaultsCard guards config & allowedUsers edits, blocks reload on cancel, and clears on save/confirmed reload', async () => {
-    const win = createFakeWindow('#/bot-defaults');
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    vi.stubGlobal('window', win);
-    vi.stubGlobal('location', win.location);
-    vi.stubGlobal('history', win.history);
-    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
-
-    const row: DingtalkConnectionDto = {
-      id: 'd'.repeat(64),
-      label: 'DingTalk Bot',
-      clientIdHint: '…1234',
-      allowedUserCount: 2,
-      adminCount: 1,
-      configuration: 'ready',
-      gateway: 'running',
-      connection: 'connected',
-      ownership: 'fleet',
-      canStart: false,
-      canStop: true,
-      canRestart: true,
-      restartState: 'unknown',
-    };
-    let serverConfig: DingtalkConfigViewDto = {
-      id: row.id,
-      revision: '1'.repeat(64),
-      displayName: row.label,
-      cli: 'codex',
-      backend: 'pty',
-      model: 'gpt-5',
-      workingDirectory: '/work/repo',
-      groupSessionMode: 'per_user',
-      hideLocalAddresses: true,
-      allowedUsers: ['admin', 'staff'],
-      admins: ['admin'],
-      clientIdHint: row.clientIdHint,
-      corpIdHint: '…corp',
-      robotCodeHint: '…robot',
-      managedCorePort: 9000,
-      credentialSource: 'env',
-      secretEnvName: 'DINGTALK_CLIENT_SECRET',
-      availableClis: ['codex', 'claude-code'],
-      availableBackends: ['pty', 'tmux'],
-      requiresRestartFields: ['cli', 'backend', 'model', 'workingDirectory'],
-    };
-
-    const api: DingtalkApi = {
-      list: vi.fn(async () => ({ connections: [row] })),
-      config: vi.fn(async () => ({ ...serverConfig, allowedUsers: [...serverConfig.allowedUsers] })),
-      patch: vi.fn(async (_id, patch) => {
-        serverConfig = {
-          ...serverConfig,
-          ...patch,
-          allowedUsers: patch.allowedUsers ?? serverConfig.allowedUsers,
-          revision: '2'.repeat(64),
-        };
-        return { ...serverConfig, restartFieldsChanged: false, restartState: 'unknown' as const };
-      }),
-      action: vi.fn(async () => ({ connection: row })),
-      logs: vi.fn(async () => ({
-        id: row.id,
-        source: 'gateway' as const,
-        lines: 100,
-        sandboxHint: false,
-        streams: {
-          out: { status: 'ok' as const, text: '', truncated: false },
-          err: { status: 'ok' as const, text: '', truncated: false },
-        },
-      })),
-    };
-
-    const client = createDingtalkStore(api, () => true);
-    client.setAccess(true, 1);
-    await client.refresh();
-
-    await act(async () => {
-      renderer = TestRenderer.create(createElement(
-        Fragment,
-        null,
-        createElement(DingtalkBotDefaultsCard, { connection: row, client }),
-        createElement(ConfirmModalRoot),
-      ));
-    });
-    await flushMicrotasks();
-
-    const root = renderer!.root;
-    const usersInput = () => root.findByProps({ name: 'allowedUsers' });
-    const reloadButton = () => root.findAllByType('button').find(
-      b => collectText(b).includes(dashboardT('dingtalk.reloadConfig')),
-    )!;
-    expect(usersInput().props.value).toBe('admin\nstaff');
-    expectClean(win);
-    expect(api.config).toHaveBeenCalledTimes(1);
-
-    // Edit allowedUsers textarea -> registers leave guard and beforeunload.
-    await act(async () => {
-      usersInput().props.onChange({ currentTarget: { value: 'admin\nstaff\nnew_member' } });
-    });
-    expectGuarded(win);
-
-    // Reload button asks before discarding; canceling preserves draft and does not refetch config.
-    await act(async () => {
-      reloadButton().props.onClick();
-    });
-    expect(dialogOf(root).props['aria-labelledby']).toBeDefined();
-    expect(api.config).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      clickDialogCancel(root);
-    });
-    expect(dialogOf(root).props['aria-labelledby']).toBeUndefined();
-    expect(api.config).toHaveBeenCalledTimes(1);
-    expect(usersInput().props.value).toBe('admin\nstaff\nnew_member');
-    expectGuarded(win);
-
-    // Save clears both leave guard and beforeunload immediately.
-    await act(async () => {
-      root.findByType('form').props.onSubmit({ preventDefault() {} });
-    });
-    await flushMicrotasks();
-    expect(api.patch).toHaveBeenCalledTimes(1);
-    expectClean(win);
-
-    // Edit again and confirm reload -> refetches config, discards draft, and clears guards.
-    await act(async () => {
-      usersInput().props.onChange({ currentTarget: { value: 'admin\ntemp_edit' } });
-    });
-    expectGuarded(win);
-    await act(async () => {
-      reloadButton().props.onClick();
-    });
-    await act(async () => {
-      clickDialogConfirm(root);
-    });
-    await flushMicrotasks();
-    expect(api.config).toHaveBeenCalledTimes(2);
-    expect(usersInput().props.value).toBe('admin\nstaff\nnew_member');
-    expectClean(win);
-  });
 });
 
 describe('/help CLI parity & /insight active-CLI resolution', () => {

@@ -21,6 +21,24 @@ export type QuotedReadMessage = RenderedQuotedMessage & {
   attachmentDownloadSkipped?: boolean;
 };
 
+export async function assertMessageOriginsAllowed(
+  items: unknown[], isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>,
+) {
+  if (!isChatBlocked) return;
+  const origins = new Set<string>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || !('chat_id' in item) || typeof item.chat_id !== 'string' || !item.chat_id) {
+      throw Object.assign(new Error('Context Sharing: 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+    origins.add(item.chat_id);
+  }
+  for (const chatId of origins) {
+    if (await isChatBlocked(chatId)) {
+      throw Object.assign(new Error('Context Sharing: 该消息所在群不允许读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+  }
+}
+
 export async function readQuotedMessages(
   appId: string,
   options: QuotedReadOptions,
@@ -30,6 +48,10 @@ export async function readQuotedMessages(
     resolveMergedCard: ResolveMergedCardFn;
     downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
+    /** Authoritative per-chat policy check. When installed, every message and
+     *  every merge-forward descendant must be allowed; a missing/unprovable
+     *  real chat id fails closed. */
+    isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
   return withMessageReadContext(async () => {
@@ -41,6 +63,11 @@ export async function readQuotedMessages(
         if (options.currentChatId !== undefined && rawMessage.chat_id !== options.currentChatId) {
           throw Object.assign(new Error('botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
         }
+        // Policy must cover the parent AND every merge-forward descendant
+        // (the platform returns the whole flat descendant tree in detail.items)
+        // BEFORE rendering/expansion/download. A descendant whose origin chat
+        // cannot be proven fails closed too.
+        await assertMessageOriginsAllowed(detail.items, deps.isChatBlocked);
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
         );

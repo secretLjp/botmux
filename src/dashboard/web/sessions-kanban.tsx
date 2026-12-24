@@ -1,6 +1,7 @@
 import { isWecomSource, sessionSupports } from './providers/registry.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
-import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
+import { sessionDisplayTitle, sessionEditableTitle, sessionLastActivityAt } from './sessions.js';
+import type { SessionTitleMode } from '../../core/session-title-mode.js';
 import { ModelPinChip } from './model-pin.js';
 import { RuntimeModeBadge } from './session-qoder-metadata.js';
 import type React from 'react';
@@ -29,7 +30,8 @@ import {
   chatAvatarHtml,
   chatDisplayTitle,
   relTime,
-  stripMentionPrefix,
+  sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
@@ -39,6 +41,7 @@ import { previewMarkdownHtml } from './preview-markdown.js';
 import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
+import { store } from './store.js';
 
 export interface SessionsKanbanIcons {
   feishu: string;
@@ -69,6 +72,7 @@ export interface SessionsKanbanCallbacks {
   onInterrupt?: (row: any, button?: HTMLButtonElement) => void;
   onDetails: (row: any) => void;
   onHistory: (row: any) => void;
+  onPreloadHistory?: (row: any) => void;
   onMoveRows: (moves: SessionsKanbanMove[]) => void;
   /** 卡片唯一的「终端」入口：页面侧按身份决定开可操作终端还是只读终端。 */
   onOpenTerminal?: (row: any, button: HTMLButtonElement) => void;
@@ -80,6 +84,7 @@ export interface SessionsKanbanCallbacks {
   /** 名字表（botDisplayName/chatDisplayTitle 读的模块级 Map）解析完成后自增。
    *  卡片被 memo 且行对象引用不变，没有这个判据名字表回来后卡片会停在 cli_xxx。 */
   namesVersion?: number;
+  titleMode?: SessionTitleMode;
 }
 
 export type SessionsKanbanProps = SessionsKanbanState & SessionsKanbanCallbacks & {
@@ -142,10 +147,6 @@ function kanbanColumnDotClass(id: SessionKanbanColumn): string {
 
 function rawHtml(html: string): { __html: string } {
   return { __html: html };
-}
-
-function rowTitle(row: any): string {
-  return stripMentionPrefix(sessionDisplayTitle(row)) || row.sessionId;
 }
 
 function clusterRows(columnRows: any[]): { clusters: ClusterItem[]; flat: any[] } {
@@ -367,10 +368,12 @@ type ExchangePreview = ReturnType<typeof sessionExchangePreview>;
  */
 function CardPreview(props: {
   exchange: ExchangePreview;
+  hasPreview: boolean;
+  onLoadPreview: () => void;
   onOpenHistory?: () => void;
 }): React.JSX.Element | null {
-  const { exchange, onOpenHistory } = props;
-  const text = exchange.botText || exchange.userText;
+  const { exchange, hasPreview, onLoadPreview, onOpenHistory } = props;
+  const text = exchange.botText || exchange.userText || (hasPreview ? '…' : '');
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -402,6 +405,9 @@ function CardPreview(props: {
   }, [clearTimer]);
 
   useEffect(() => () => clearTimer(), [clearTimer]);
+  useEffect(() => {
+    if (open) onLoadPreview();
+  }, [open, onLoadPreview]);
 
   useLayoutEffect(() => {
     if (!open) return undefined;
@@ -440,7 +446,10 @@ function CardPreview(props: {
   if (!text) return null;
 
   const handlePointerEnter = (event: React.PointerEvent<HTMLElement>) => {
-    if (event.pointerType !== 'touch') scheduleOpen();
+    if (event.pointerType !== 'touch') {
+      onLoadPreview();
+      scheduleOpen();
+    }
   };
   const handlePointerLeave = (event: React.PointerEvent<HTMLElement>) => {
     if (event.pointerType !== 'touch') scheduleClose();
@@ -453,7 +462,7 @@ function CardPreview(props: {
     onOpenHistory?.();
   };
 
-  const tooltip = open && typeof document !== 'undefined' ? createPortal(
+  const tooltip = open && (exchange.userFullText || exchange.botFullText) && typeof document !== 'undefined' ? createPortal(
     <div
       ref={popRef}
       className="session-card-exchange-tooltip"
@@ -507,6 +516,8 @@ function CardPreview(props: {
         onClick={handleActivate}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
+        onFocus={() => { onLoadPreview(); scheduleOpen(); }}
+        onBlur={scheduleClose}
       >
         {text}
       </button>
@@ -520,7 +531,7 @@ function RenameInput(props: {
   onCancel: () => void;
   onCommit: (row: any, title: string) => void;
 }): React.JSX.Element {
-  const initial = stripMentionPrefix(props.row.title) || '';
+  const initial = sessionEditableTitle(props.row);
   const [value, setValue] = useState(initial);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const settledRef = useRef(false);
@@ -582,7 +593,7 @@ function KanbanCardBase(props: {
   // 卡片被 memo 且比较器不看 locale，必须自己订阅，否则切语言时文案停在旧语言。
   useT();
   const { callbacks, row } = props;
-  const title = rowTitle(row);
+  const title = sessionDisplayTitle(row);
   const botName = botDisplayName(row);
   const chatTitle = chatDisplayTitle(row);
   const repo = repoBasename(row.workingDir);
@@ -594,6 +605,11 @@ function KanbanCardBase(props: {
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
+  const hasPreview = Boolean(exchange.userText || exchange.botText || row.previewUserAt || row.previewBotAt
+    || row.previewUserAvailable || row.previewBotAvailable);
+  const loadPreview = useCallback(() => {
+    void store.ensureSessionPreview(String(row.sessionId)).catch(() => undefined);
+  }, [row.sessionId]);
   // 预览热区仅在会话支持 history 且页面提供 onHistory 时可点；否则 CardPreview 退回只读
   // <p>，点击照常冒泡给整卡打开详情。激活时先 cancelOpen() 撤掉整卡单击的 220ms 延迟
   // 定时器——覆盖「先点卡片其它区域排了详情、紧接着点预览」的交叠，避免历史弹窗打开后
@@ -605,6 +621,7 @@ function KanbanCardBase(props: {
     }
     : undefined;
   const meta = [botName, chatTitle].filter(Boolean).join(' · ');
+  const runtime = sessionRuntimeLabel(row);
   const status = String(row.status ?? 'unknown');
   const isEditing = props.editingId === row.sessionId;
   const selected = callbacks.selectedSessionIds.has(String(row.sessionId));
@@ -676,6 +693,9 @@ function KanbanCardBase(props: {
       draggable={sessionSupports(row, 'board')}
       onClick={event => props.onCardClick(row, event)}
       onKeyDown={event => props.onCardKeyDown(row, event)}
+      onMouseEnter={() => callbacks.onPreloadHistory?.(row)}
+      onFocus={() => callbacks.onPreloadHistory?.(row)}
+      onPointerDown={() => callbacks.onPreloadHistory?.(row)}
       onDragStart={event => props.onDragStartCard(row, event)}
     >
       <div className="kanban-card-head">
@@ -708,7 +728,7 @@ function KanbanCardBase(props: {
         ) : (
           <p
             className="kanban-card-title"
-            title={String(row.title ?? title)}
+            title={sessionTitleTooltip(row, title)}
             onDoubleClick={(event) => {
               event.stopPropagation();
               if (!sessionSupports(row, 'rename')) return;
@@ -736,7 +756,8 @@ function KanbanCardBase(props: {
           {meta}
         </p>
       ) : null}
-      <CardPreview exchange={exchange} onOpenHistory={openHistoryFromPreview} />
+      {runtime.text && <p className="kanban-card-meta" title={runtime.hint}>{runtime.text}</p>}
+      <CardPreview exchange={exchange} hasPreview={hasPreview} onLoadPreview={loadPreview} onOpenHistory={openHistoryFromPreview} />
       <div className="kanban-card-foot">
         <span className="kanban-card-updated">
           {t('sessions.kanban.updated', { time: relTime(sessionLastActivityAt(row) ?? 0) })}
@@ -747,7 +768,7 @@ function KanbanCardBase(props: {
             title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
-        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (
+        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl || row.nativeSessionWeb) && callbacks.onOpenTerminal ? (
           <button
             type="button"
             className="kanban-card-term"
@@ -785,7 +806,7 @@ const KanbanCard = memo(KanbanCardBase, (prev, next) => {
   // 渲染时读到的字段。
   const a = prev.callbacks;
   const b = next.callbacks;
-  if (a.namesVersion !== b.namesVersion) return false;
+  if (a.namesVersion !== b.namesVersion || a.titleMode !== b.titleMode) return false;
   if (a.icons !== b.icons
     || a.canRestartSession !== b.canRestartSession
     || a.lockActionLabel !== b.lockActionLabel
@@ -795,6 +816,7 @@ const KanbanCard = memo(KanbanCardBase, (prev, next) => {
     || a.onDetails !== b.onDetails
     || a.onToggleSelect !== b.onToggleSelect
     || a.onHistory !== b.onHistory
+    || a.onPreloadHistory !== b.onPreloadHistory
     || a.onOpenTerminal !== b.onOpenTerminal
     || a.onRename !== b.onRename
     || a.onRestart !== b.onRestart

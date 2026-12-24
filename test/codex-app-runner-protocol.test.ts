@@ -48,6 +48,13 @@ describe('Codex App runner input protocol', () => {
     });
   });
 
+  it('round-trips a queued root grant without sending the legacy join flag', () => {
+    const line = `${CODEX_APP_INPUT_PREFIX}${encodeRunnerInput('queued', undefined, 'om_queued', { receiveOnly: true })}`;
+    expect(decodeCodexAppRunnerInput(line)).toEqual({
+      type: 'message', content: 'queued', replyTurnId: 'om_queued', codexAppReceiveSteer: true,
+    });
+  });
+
   it('uses the legacy sidecar client id when the top-level correlation field is absent', () => {
     expect(decodeCodexAppRunnerInput(encodedLine({
       type: 'message',
@@ -68,6 +75,7 @@ describe('Codex App runner input protocol', () => {
     encodedLine({ type: 'message', content: 'x', replyTurnId: 42 }),
     encodedLine({ type: 'message', content: 'x', replyTurnId: '' }),
     encodedLine({ type: 'message', content: 'x', hidden: true }),
+    encodedLine({ type: 'message', content: 'x', codexAppSteerable: true, codexAppReceiveSteer: true }),
     encodedLine({ type: 'message', content: 'x', codexAppInput: { text: 42 } }),
   ])('rejects malformed external input: %s', line => {
     expect(decodeCodexAppRunnerInput(line)).toBeUndefined();
@@ -111,6 +119,16 @@ describe('Codex App lifecycle event normalization', () => {
       replyTurnId: 'om_follow_up',
       queueLength: 0,
     });
+  });
+
+  it('accepts a display-only batch acceptance but rejects the flag elsewhere', () => {
+    const event = {
+      kind: 'steer_accepted', atMs: 123, appTurnId: 'app-turn-1', replyTurnId: 'om_earlier', deliveryOnly: true as const,
+    };
+    expect(normalizeCodexAppLifecycleEvent(event)).toEqual(event);
+    expect(normalizeCodexAppLifecycleEvent({ ...event, deliveryOnly: false })).toBeUndefined();
+    expect(normalizeCodexAppLifecycleEvent({ ...event, kind: 'steer_attempt' })).toBeUndefined();
+    expect(normalizeCodexAppLifecycleEvent({ ...event, kind: 'unknown_outcome', operation: 'turn/steer', category: 'rpc' })).toBeUndefined();
   });
 
   it.each([

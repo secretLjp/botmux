@@ -1,6 +1,15 @@
 const STANDALONE_WORKER_FIRST_IPC_TIMEOUT_MS = 30_000;
 
-if (process.argv[2] === '__worker' && typeof process.send === 'function') {
+const directCoreOnly = process.argv[2] === '__core-only'
+  || (process.argv[2] === '--no-env-file'
+    && (process.argv[3] === '--config' || process.argv[3]?.startsWith('--config='))
+    && process.argv[process.argv[3] === '--config' ? 5 : 4] === '__core-only');
+
+if (directCoreOnly) {
+  // Managed native-core settings and the per-launch credential must reach the
+  // dedicated entry before the full CLI/config graph can freeze them.
+  await import('./index-core-only.js');
+} else if (process.argv[2] === '__worker' && typeof process.send === 'function') {
   const {
     waitForWorkerIpcPreloadMessage,
   } = await import('./worker-ipc-preload.js');
@@ -31,6 +40,16 @@ if (process.argv[2] === '__worker' && typeof process.send === 'function') {
   // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
   // the Node launcher does, without retaining the command dispatch graph.
   await import('./program-status-relay.js');
+} else if (process.argv[2] === '__plugin-supervisor-swap') {
+  // The old updater's install probe cannot wait for slow plugin shutdown. This
+  // detached leaf owns the complete handoff without loading the full CLI graph.
+  await import('./index-plugin-supervisor-swap.js');
+} else if (process.argv[2] === '__external-service') {
+  const { runAotExternalServiceEntry } = await import('./core/plugins/external-service-entry.js');
+  await runAotExternalServiceEntry(process.argv.slice(3));
+} else if (process.argv[2] === '__tmux-pipe-relay') {
+  // AOT has no Bun CLI for `-e`; keep this tiny streaming entry out of cli.js.
+  process.stdin.pipe(process.stdout);
 } else if (process.argv[2] === 'user-prompt-hook' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
   // Claude waits for the context claim on each prompt. Riff keeps its host
   // dispatch in the full CLI, and this local hook owns its stdout flush.

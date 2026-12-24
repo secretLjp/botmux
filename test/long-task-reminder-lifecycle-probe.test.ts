@@ -40,6 +40,8 @@ vi.mock('../src/bot-registry.js', () => ({
   getBotBrand: vi.fn(() => undefined),
   resolveBrandLabel: vi.fn(() => undefined),
   resolveUsageDisplay: vi.fn(() => 'footer'),
+  DEFAULT_COST_DISPLAY: 'off',
+  resolveCostDisplay: vi.fn(() => 'off'),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -115,6 +117,7 @@ function makeDs(opts: { cliId?: string; promptInjection?: 'default' | 'none'; wo
 }
 
 
+import { currentTurnStartedAtMs } from '../src/core/task-progress-display.js';
 import { LongTaskReminderController, runningLongTasks } from '../src/core/long-task-reminder.js';
 
 /** Drive real worker IPC handlers; all application side effects are already mocked above. */
@@ -207,6 +210,18 @@ describe('independent execution retirement probes', () => {
     expect(runningLongTasks(h.ds)[0].workerGeneration).toBe(2);
   });
 
+  it('keeps the first start of a turn as its task-progress boundary when a later start is replayed', async () => {
+    const h = lifecycle({ cliId: 'claude-code' });
+    h.ds.currentTurnId = 'om_replayed';
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 100_000 });
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 500_000 });
+    expect(currentTurnStartedAtMs(h.ds)).toBe(100_000);
+    // The long-task clock still follows the latest native write.
+    expect(runningLongTasks(h.ds)[0].startedAtMs).toBe(500_000);
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 550_000 });
+    expect(currentTurnStartedAtMs(h.ds)).toBe(100_000);
+  });
+
   it('accepts a fresh attempt of the same turn while ignoring its already-completed predecessor', async () => {
     /** Drive native starts and terminals through the same production worker generation. */
     const h = lifecycle();
@@ -235,7 +250,10 @@ describe('independent execution retirement probes', () => {
 });
 
 describe('non-turn-terminal PTY execution lifecycle settlement', () => {
-  it.each(['antigravity', 'kimi', 'opencode'] as const)(
+  // opencode moved to the structured SQLite turn-terminal class (same as
+  // opencode2) when its transcript bridge was enabled; its idle settlement is
+  // covered in the turn-terminal group below.
+  it.each(['antigravity', 'kimi'] as const)(
     '%s (default terminal mode): retires execution on idle screen so completed turns never fire reminders',
     async cliId => {
       const h = lifecycle({ cliId });
@@ -377,6 +395,7 @@ describe('non-turn-terminal PTY execution lifecycle settlement', () => {
   it.each([
     { label: 'claude-code', opts: { cliId: 'claude-code' } },
     { label: 'codex', opts: { cliId: 'codex' } },
+    { label: 'opencode', opts: { cliId: 'opencode' } },
     { label: 'antigravity ACP', opts: { cliId: 'antigravity', env: { AGY_BOTMUX_TRANSPORT: 'acp' } } },
     { label: 'antigravity zero-prompt', opts: { cliId: 'antigravity', promptInjection: 'none' as const } },
   ])('$label (turn-terminal CLI): transient idle screen does not prematurely retire execution before turn_terminal', async ({ opts }) => {

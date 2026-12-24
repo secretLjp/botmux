@@ -25,7 +25,7 @@ const defaultRequest = async (req: CotRequest) => req.method === 'POST'
   ? { code: 0, data: { cot_id: 'cot_doubao', message_id: 'om_doubao_progress' } }
   : { code: 0, data: {} };
 const request = vi.fn(defaultRequest);
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: () => ({ config: { cotEnabled: true, cliId: 'doubao', replyCardMode: 'unified', replyCardNativeCot: true } }),
   getBotClient: () => ({ request }),
   normalizeUsageDisplay: () => 'off',
@@ -78,7 +78,8 @@ async function waitUntil(check: () => boolean, logs: string[]): Promise<void> {
 }
 
 describe.skipIf(process.platform === 'win32')('Doubao worker execution progress', () => {
-  it.skipIf(!tmuxAvailable).each(['tmux', 'pty'] as const)('settles a cold export-only native progress bubble and its successor exactly once on %s', async backendType => {
+  it.skipIf(!tmuxAvailable)('settles a cold export-only native progress bubble and its successor exactly once on tmux', async () => {
+    const backendType = 'tmux' as const;
     root = mkdtempSync(join(tmpdir(), 'doubao-cold-cot-'));
     const dataDir = join(root, 'data');
     mkdirSync(dataDir);
@@ -179,8 +180,8 @@ describe.skipIf(process.platform === 'win32')('Doubao worker execution progress'
   }, 90_000);
 
   for (const { backendType, resumed, restart } of [
-    { backendType: 'pty', resumed: false, restart: 'none' }, { backendType: 'tmux', resumed: false, restart: 'none' },
-    { backendType: 'pty', resumed: true, restart: 'none' },
+    { backendType: 'tmux', resumed: false, restart: 'none' },
+    { backendType: 'tmux', resumed: true, restart: 'none' },
     { backendType: 'tmux', resumed: false, restart: 'tools' },
     { backendType: 'tmux', resumed: false, restart: 'tools-during-restart' },
     { backendType: 'tmux', resumed: false, restart: 'partial-final' },

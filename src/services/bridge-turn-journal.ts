@@ -36,6 +36,27 @@ import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
+import type { AntigravityTimerCondition } from './antigravity-transcript.js';
+
+export interface DoubaoExportJournalCall {
+  id: string;
+  description?: string;
+  /** Deterministic export text derived from full tool arguments/results for
+   *  known description-less tools. Older checkpoints omit it. */
+  anchor?: string;
+  /** A manage_environment call whose matching tool_result has not arrived yet.
+   *  Persisting this correlation lets a reattached worker consume that result
+   *  without accepting device-shaped JSON from an unrelated tool. */
+  awaitingDeviceName?: true;
+}
+
+/** Whole-turn Doubao export metadata captured at the same native frontier as
+ *  nativeUserProof. Call ids make post-restore drain observation idempotent;
+ *  ordered descriptions/anchors preserve duplicate text from distinct calls. */
+export interface DoubaoExportJournalState {
+  trajectoryOffset: number;
+  calls: DoubaoExportJournalCall[];
+}
 
 export interface BridgeTurnJournalEntry {
   turnId: string;
@@ -50,6 +71,10 @@ export interface BridgeTurnJournalEntry {
     transcriptTail?: { start: number; endOffset: number; sha256: string; mtimeMs?: number; ctimeMs?: number };
     transcriptCursorComplete?: boolean;
     transcriptGeneration?: number;
+    /** Bounded provenance of Antigravity orphan task/subagent IDs released by
+     *  summary-DB reconciliation. Survives worker restart so a late stale
+     *  notification from a released task cannot clear a newer anonymous wait. */
+    releasedOrphanTaskIds?: string[];
   };
   /** Antigravity-only scheduled recovery sidecar entry. The pre-wake cursor and
    *  byte offset let a successor replay the native wake without replaying CLI
@@ -65,10 +90,22 @@ export interface BridgeTurnJournalEntry {
   scheduledFrontier?: {
     activeDaemonTaskIds?: string[];
     scheduleDaemonTaskIds?: string[];
+    oneShotScheduleTaskIds?: string[];
+    /** Launch-step and early-termination metadata needed to keep silent
+     *  `TimerCondition` preemption working when recovery starts at a quiet
+     *  frontier instead of replaying full daemon history. */
+    oneShotScheduleTimers?: {
+      taskId: string;
+      runningStep?: number;
+      timerCondition?: AntigravityTimerCondition;
+    }[];
     ignoredDaemonTaskIds?: string[];
   };
   /** Exact native user record already attributed before a persistent reattach. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };
+  /** Full ordered export calls observed through nativeUserProof's frontier.
+   *  Older journals omit this and retain the bounded trajectory rescan fallback. */
+  doubaoExport?: DoubaoExportJournalState;
   /** Only newly admitted turns under the negotiated protocol opt in. */
   handoffVersion?: 1;
   pendingFinal?: FinalOutputSnapshot;
@@ -106,7 +143,9 @@ export interface BridgeTurnJournalEntry {
   jsonlPath: string;
   /** Consumed transcript offset when the mark was armed. The turn's user
    *  line can only exist at/after this byte, so restore re-drains from here
-   *  instead of re-reading the whole file. Always a line boundary. */
+   *  instead of re-reading the whole file. Always a line boundary. After
+   *  Doubao confirms the assignment independently, this lower bound narrows
+   *  to the first owned tool row (or the frontier until there is one). */
   offsetAtMark: number;
   /** Set when a later CLI generation of the same worker process took the
    *  entry over: the turn's in-memory carryover or restart note is queued to
@@ -258,7 +297,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || !Number.isFinite(entry.pendingNotice.createdAtMs))) {
         throw new Error('Invalid pending bridge notice journal');
       }
-      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, ...rest } = entry;
+      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, doubaoExport, ...rest } = entry;
       const cursorStepsValid = antigravityCursor?.transcriptConsumedSteps === undefined
         || (Array.isArray(antigravityCursor.transcriptConsumedSteps)
           && antigravityCursor.transcriptConsumedSteps.every((item: any) => typeof item?.type === 'string'
@@ -276,6 +315,16 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && typeof cursorTail.sha256 === 'string' && /^[a-f0-9]{64}$/.test(cursorTail.sha256)
         && (cursorTail.mtimeMs === undefined || Number.isFinite(cursorTail.mtimeMs))
         && (cursorTail.ctimeMs === undefined || Number.isFinite(cursorTail.ctimeMs)));
+      // Released orphan provenance is a bounded list of task/subagent tokens.
+      // Reject control characters (log/argument injection) and oversized lists
+      // rather than trusting an externally edited journal.
+      const cursorReleasedIds = antigravityCursor?.releasedOrphanTaskIds;
+      const cursorReleasedIdsValid = cursorReleasedIds === undefined
+        || (Array.isArray(cursorReleasedIds)
+          && cursorReleasedIds.length <= 256
+          && cursorReleasedIds.every((id: unknown) => typeof id === 'string'
+            && id.length > 0 && id.length <= 512
+            && !/[\u0000-\u001f\u007f]/.test(id)));
       const validCursor = isJsonObject(antigravityCursor)
         && typeof antigravityCursor.transcriptPath === 'string' && !!antigravityCursor.transcriptPath
         && typeof antigravityCursor.transcriptFileIdentity === 'string' && !!antigravityCursor.transcriptFileIdentity
@@ -287,7 +336,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
             && antigravityCursor.transcriptGeneration >= 0))
         && (antigravityCursor.transcriptCursorComplete === undefined
           || typeof antigravityCursor.transcriptCursorComplete === 'boolean')
-        && cursorStepsValid && cursorIdsValid && cursorTailValid;
+        && cursorStepsValid && cursorIdsValid && cursorTailValid && cursorReleasedIdsValid;
       const cursor = validCursor ? {
         transcriptPath: antigravityCursor.transcriptPath as string,
         transcriptFileIdentity: antigravityCursor.transcriptFileIdentity as string,
@@ -314,6 +363,9 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
           ? { transcriptCursorComplete: antigravityCursor.transcriptCursorComplete } : {}),
         ...(typeof antigravityCursor.transcriptGeneration === 'number'
           ? { transcriptGeneration: antigravityCursor.transcriptGeneration } : {}),
+        ...(Array.isArray(cursorReleasedIds) && cursorReleasedIds.length > 0
+          ? { releasedOrphanTaskIds: [...new Set(cursorReleasedIds as string[])].slice(-256) }
+          : {}),
       } : undefined;
       const validStringArray = (value: unknown): boolean => value === undefined
         || (Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0));
@@ -322,9 +374,22 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && (scheduledFire.taskId === undefined || typeof scheduledFire.taskId === 'string')
         && (scheduledFire.replyAnchorTurnId === undefined || typeof scheduledFire.replyAnchorTurnId === 'string')
         && (scheduledFire.replyContextTurnId === undefined || typeof scheduledFire.replyContextTurnId === 'string'));
+      const validOneShotScheduleTimers = scheduledFrontier?.oneShotScheduleTimers === undefined
+        || (Array.isArray(scheduledFrontier.oneShotScheduleTimers)
+          && scheduledFrontier.oneShotScheduleTimers.every((timer: any) => isJsonObject(timer)
+            && typeof timer.taskId === 'string' && timer.taskId.length > 0
+            && (timer.runningStep === undefined
+              || (Number.isSafeInteger(timer.runningStep) && timer.runningStep >= 0))
+            && (timer.timerCondition === undefined || (isJsonObject(timer.timerCondition)
+              && (timer.timerCondition.kind === 'any'
+                || (timer.timerCondition.kind === 'sender'
+                  && typeof timer.timerCondition.senderId === 'string'
+                  && timer.timerCondition.senderId.length > 0))))));
       const validScheduledFrontier = scheduledFrontier === undefined || (isJsonObject(scheduledFrontier)
         && validStringArray(scheduledFrontier.activeDaemonTaskIds)
         && validStringArray(scheduledFrontier.scheduleDaemonTaskIds)
+        && validStringArray(scheduledFrontier.oneShotScheduleTaskIds)
+        && validOneShotScheduleTimers
         && validStringArray(scheduledFrontier.ignoredDaemonTaskIds));
       const scheduled = {
         ...(validScheduledFire && isJsonObject(scheduledFire) ? { scheduledFire: {
@@ -336,12 +401,44 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(validScheduledFrontier && isJsonObject(scheduledFrontier) ? { scheduledFrontier: {
           ...(Array.isArray(scheduledFrontier.activeDaemonTaskIds) ? { activeDaemonTaskIds: [...new Set(scheduledFrontier.activeDaemonTaskIds as string[])] } : {}),
           ...(Array.isArray(scheduledFrontier.scheduleDaemonTaskIds) ? { scheduleDaemonTaskIds: [...new Set(scheduledFrontier.scheduleDaemonTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.oneShotScheduleTaskIds) ? { oneShotScheduleTaskIds: [...new Set(scheduledFrontier.oneShotScheduleTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.oneShotScheduleTimers) ? {
+            oneShotScheduleTimers: [...new Map((scheduledFrontier.oneShotScheduleTimers as any[]).map(timer => [timer.taskId, {
+              taskId: timer.taskId as string,
+              ...(typeof timer.runningStep === 'number' ? { runningStep: timer.runningStep as number } : {}),
+              ...(isJsonObject(timer.timerCondition) ? {
+                timerCondition: timer.timerCondition.kind === 'any'
+                  ? { kind: 'any' as const }
+                  : { kind: 'sender' as const, senderId: timer.timerCondition.senderId as string },
+              } : {}),
+            }])).values()],
+          } : {}),
           ...(Array.isArray(scheduledFrontier.ignoredDaemonTaskIds) ? { ignoredDaemonTaskIds: [...new Set(scheduledFrontier.ignoredDaemonTaskIds as string[])] } : {}),
         } } : {}),
       };
+      // Optional export metadata is sanitized independently: a bad field falls
+      // back to the legacy bounded rescan and must not discard the pending turn.
+      const validDoubaoExport = isJsonObject(doubaoExport)
+        && Number.isSafeInteger(doubaoExport.trajectoryOffset) && doubaoExport.trajectoryOffset >= 0
+        && Array.isArray(doubaoExport.calls)
+        && doubaoExport.calls.every((call: any) => isJsonObject(call)
+          && typeof call.id === 'string' && call.id.length > 0
+          && (call.description === undefined || typeof call.description === 'string')
+          && (call.anchor === undefined || typeof call.anchor === 'string')
+          && (call.awaitingDeviceName === undefined || call.awaitingDeviceName === true));
+      const durableDoubaoExport: DoubaoExportJournalState | undefined = validDoubaoExport ? {
+        trajectoryOffset: doubaoExport.trajectoryOffset as number,
+        calls: (doubaoExport.calls as any[]).map(call => ({
+          id: call.id as string,
+          ...(typeof call.description === 'string' ? { description: call.description as string } : {}),
+          ...(typeof call.anchor === 'string' ? { anchor: call.anchor as string } : {}),
+          ...(call.awaitingDeviceName === true ? { awaitingDeviceName: true as const } : {}),
+        })),
+      } : undefined;
       const plain = {
         ...rest,
         ...scheduled,
+        ...(durableDoubaoExport ? { doubaoExport: durableDoubaoExport } : {}),
         ...(cursor ? { antigravityCursor: cursor } : {}),
         ...(typeof inputTextHash === 'string' && /^[a-f0-9]{64}$/.test(inputTextHash) ? { inputTextHash } : {}),
         ...(typeof wholeInputHash === 'string' && /^[a-f0-9]{64}$/.test(wholeInputHash) ? { wholeInputHash } : {}),

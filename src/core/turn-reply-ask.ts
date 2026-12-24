@@ -4,15 +4,16 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { getBot, normalizeUsageDisplay } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { getAskSnapshot } from './ask-broker.js';
-import type { AskResult, CreateAskInput, PendingAsk } from './ask-types.js';
-import { NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
+import type { AskCardShell, AskResult, CreateAskInput, PendingAsk } from './ask-types.js';
+import { NATIVE_STANDALONE_ASK_ORIGIN, hasAskCardShell } from './ask-types.js';
 import { isHookPermissionAskWithAutoApprove } from './ask-hook/types.js';
 import type { DaemonSession } from './types.js';
-import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './turn-reply-card.js';
-import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
+import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked, replyFooterHomeAnchorForRecord, stripReplyFooterSessionNameForRecord } from './turn-reply-card.js';
+import { TurnReplyCardStore, replyCardIsTerminal, replyCardTurnStartedAtMs, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { getSession } from '../services/session-store.js';
-import { readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import { askPresentation, type AskPresentation } from '../im/lark/ask-card-look.js';
 import { MessageWithdrawnError, replyMessage, sendMessage, uploadFile } from '../im/lark/client.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -27,10 +28,13 @@ const DRAFTLESS_PRESENTATIONS: ReadonlySet<AskPresentation> = new Set(['quick', 
  * progress/phase/tool update, and Feishu replaces the whole card, so unsubmitted ticks and notes
  * of a form (choice or input) would be reset. Forms are sent as their own card instead.
  * Large choice sets retain standalone presentation without truncation.
- * A mention needs a new message: an inline Ask arrives by PATCH, which never notifies. */
+ * A mention needs a new message: an inline Ask arrives by PATCH, which never notifies.
+ * A caller-chosen card shell (title, colour, body, button row, timeout default) only exists on
+ * the standalone card, so such an Ask is never embedded. */
 export function replyCardAskTarget(
   ds: DaemonSession | undefined,
-  input: Pick<CreateAskInput, 'sessionId' | 'larkAppId' | 'chatId' | 'rootMessageId' | 'questions' | 'mentionedOpenId' | 'originKind'>,
+  input: Pick<CreateAskInput, 'sessionId' | 'larkAppId' | 'chatId' | 'rootMessageId' | 'questions' | 'mentionedOpenId' | 'originKind'
+    | keyof AskCardShell>,
   origin: { originTurnId?: unknown; originDispatchAttempt?: unknown },
 ): CreateAskInput['replyCardTarget'] {
   if (input.originKind === NATIVE_STANDALONE_ASK_ORIGIN) return undefined;
@@ -44,6 +48,8 @@ export function replyCardAskTarget(
     || input.sessionId !== ds.session.sessionId || input.larkAppId !== ds.larkAppId || input.chatId !== ds.chatId
     || !sameAnchor
     || input.mentionedOpenId
+    || hasAskCardShell(input)
+    || input.questions[0]?.diff !== undefined // only the standalone Ask can display a patch
     || !DRAFTLESS_PRESENTATIONS.has(askPresentation(input))
     || input.questions.reduce((sum, q) => sum + q.options.length, 0) > 16
     || Buffer.byteLength(JSON.stringify(input.questions), 'utf8') > 3000) return undefined;
@@ -89,16 +95,29 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
     : typeof ask.rootMessageId === 'string' && ask.rootMessageId.startsWith('om_')
       ? ask.rootMessageId
       : undefined;
+  const initialRecord = store.read(key);
+  if (!initialRecord) throw new Error('Ask reply-card destination unavailable');
+  const footerHomeAnchor = replyFooterHomeAnchorForRecord(initialRecord);
+  const deliveredTarget = replyRoot
+    ? { mode: 'thread' as const, rootMessageId: replyRoot, chatId: ask.chatId }
+    : { mode: 'plain' as const, chatId: ask.chatId };
   const transport: TurnReplyCardTransport = {
     forcePatch,
     beforeEffect,
-    send: (body, uuid) => replyRoot
-      ? replyMessage(ask.larkAppId, replyRoot, body, 'interactive', true, uuid, undefined,
-          groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined)
-      : sendMessage(ask.larkAppId, ask.chatId, body, 'interactive', uuid, undefined,
-          groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined),
-    patch: (messageId, body) => patchReplyCardWithAuditRedaction(ask.larkAppId, body, `ask turn=${ask.replyCardTarget!.turnId.substring(0, 8)}`,
-      card => patchPublishedGroupCard(ask.larkAppId, ask.chatId, messageId, card, replyRoot, groupContextAuthorOrigin)),
+    deliveredTarget: () => deliveredTarget,
+    send: (body, uuid) => {
+      const safeBody = stripReplyFooterSessionNameForRecord(store.read(key), footerHomeAnchor, body, deliveredTarget);
+      return replyRoot
+        ? replyMessage(ask.larkAppId, replyRoot, safeBody, 'interactive', true, uuid, undefined,
+            groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined)
+        : sendMessage(ask.larkAppId, ask.chatId, safeBody, 'interactive', uuid, undefined,
+            groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined);
+    },
+    patch: (messageId, body) => {
+      const safeBody = stripReplyFooterSessionNameForRecord(store.read(key), footerHomeAnchor, body, deliveredTarget);
+      return patchReplyCardWithAuditRedaction(ask.larkAppId, safeBody, `ask turn=${ask.replyCardTarget!.turnId.substring(0, 8)}`,
+        card => patchPublishedGroupCard(ask.larkAppId, ask.chatId, messageId, card, replyRoot, groupContextAuthorOrigin));
+    },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
     sendOverflow: async (text, uuid) => {
       const path = join(store.directory, `${store.id(key)}-reply.md`);
@@ -113,17 +132,23 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
     render: record => {
       const cfg = getBot(ask.larkAppId).config;
       const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
+      const cliId = sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? cfg.cliId;
+      const hidden = sess?.hiddenThinkingTurns?.includes(record.turnId);
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
-        cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? cfg.cliId,
+        cliId,
+        planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,
       });
       return buildTurnReplyCard(record, {
         ...replyCardPresentation(cfg, ask.chatId), locale: localeForBot(ask.larkAppId),
-        canStop: replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
+        // Ask publication has no live worker capability snapshot.
+        canStop: cliId !== 'remote-runner' && replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
+        codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(ask.larkAppId),
         ...(taskProgress ? { taskProgress } : {}),
       });
     },

@@ -16,6 +16,7 @@ import { isCriticalInterruptKey, sendCriticalControlKey } from '../src/adapters/
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { cursorStopLeftParkedFollowUp } from '../src/adapters/cli/cursor.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { createSubmitFailureChainController } from '../src/services/submit-failure-chain.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
@@ -66,6 +67,9 @@ function harness(
     // structuredBridgeIs predicate; other-CLI tests keep it inert.
     structuredBridgeIs: (id: string) => (opts.doubao ? id === 'doubao' : false),
     codexBridgeQueue: new CodexBridgeQueue(Date.now),
+    submitFailureChains: createSubmitFailureChainController(),
+    argvDurableInitialPromptCompletion: undefined,
+    spawnArgvTurnStartCancelled: false,
     codexBridgeIngest: vi.fn(),
     isPromptReady: false,
     // These are not quota pools; quota recovery must remain inert.
@@ -88,6 +92,11 @@ function harness(
   // real stop gate stays inert because no failed-turn rewind is modelled here.
   state.stopHeldFailedTurnRewind = loadWorkerFunction('stopHeldFailedTurnRewind', state);
   state.discardScheduledBacklogForStop = loadWorkerFunction('discardScheduledBacklogForStop', state);
+  // retireDoubaoBridgeTurnOnInterrupt now drops through the shared durable
+  // wrapper; that wrapper lives outside the extracted term-action slice, so the
+  // bespoke with(state) factory cannot see it. Wire the real one; without a
+  // journal path in this fixture its checkpoints are no-ops.
+  state.dropStructuredPendingTurn = loadWorkerFunction('dropStructuredPendingTurn', state);
   const factory = new Function('state', `with (state) { ${slice}; return { handleTermAction }; }`);
   const handler = factory(state) as { handleTermAction: (key: string) => Promise<void> };
   return {

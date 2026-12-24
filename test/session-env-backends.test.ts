@@ -10,7 +10,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildBotmuxEnvAssignments, shellCommandArgv, shellWrapperScript } from '../src/adapters/backend/tmux-backend.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import type { SpawnOpts } from '../src/adapters/backend/types.js';
 import { buildSessionChildEnv } from '../src/core/env-policy.js';
@@ -51,6 +50,21 @@ describe('buildBotmuxEnvAssignments', () => {
     const inject = { ANTHROPIC_AUTH_TOKEN: 'tok' };
     expect(buildBotmuxEnvAssignments(env, inject, undefined)).toEqual(buildBotmuxEnvAssignments(env, inject));
     expect(buildBotmuxEnvAssignments(env, inject, [])).toEqual(buildBotmuxEnvAssignments(env, inject));
+  });
+
+  it('delivers the hosted-proxy port range from worker env and the bot overlay to shell-backend panes', () => {
+    const key = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+    const argv = buildBotmuxEnvAssignments(
+      { [key]: '30000-30019' },
+      { [key]: '31000-31019', BOTMUX_SESSION_ID: 'not-configurable' },
+    );
+    // /usr/bin/env applies duplicate assignments from left to right: the bot
+    // layer must survive sanitization and remain the final, authoritative value.
+    expect(argv.filter(arg => arg.startsWith(`${key}=`))).toEqual([
+      `${key}=30000-30019`,
+      `${key}=31000-31019`,
+    ]);
+    expect(argv).not.toContain('BOTMUX_SESSION_ID=not-configurable');
   });
 
   it('honors host-authorized protected removals even for reserved keys', () => {
@@ -95,7 +109,7 @@ describe('real tmux pane', () => {
     const work = tempDir('se-tmux-');
     const rcfile = join(work, 'rc.sh');
     const dump = join(work, 'env.out');
-    writeFileSync(rcfile, 'export RC_TOKEN=from-rcfile\nexport RC_CONTROL=ran\n');
+    writeFileSync(rcfile, 'export RC_TOKEN=from-rcfile\nexport RC_CONTROL=ran\nexport BOTMUX_LARK_TOOL_PROXY_PORTS=29900-29919\n');
     // The first client freezes the server's global env — exactly how a shared
     // server ends up carrying whatever its starter had.
     execFileSync('tmux', ['new-session', '-d', '-s', 'seed', 'sleep', '30'], {
@@ -105,7 +119,11 @@ describe('real tmux pane', () => {
       const argv = shellCommandArgv(
         { shell: '/bin/bash', flags: [] },
         shellWrapperScript(join(work, 'bin'), 'sh'),
-        [work, ...buildBotmuxEnvAssignments({}, { SET_BY_BOT: 'v' }, ['LEAKED_TOKEN', 'RC_TOKEN']), '/bin/sh', '-c', `env > ${dump}`],
+        [work, ...buildBotmuxEnvAssignments(
+          { BOTMUX_LARK_TOOL_PROXY_PORTS: '30000-30019' },
+          { SET_BY_BOT: 'v', BOTMUX_LARK_TOOL_PROXY_PORTS: '31000-31019' },
+          ['LEAKED_TOKEN', 'RC_TOKEN'],
+        ), '/bin/sh', '-c', `env > ${dump}`],
       );
       execFileSync('tmux', ['new-session', '-d', '-s', 'pane', '--', ...argv]);
       const deadline = Date.now() + 10_000;
@@ -118,6 +136,9 @@ describe('real tmux pane', () => {
       expect(env.CONTROL_VAR).toBe('server-ok');
       expect(env.RC_CONTROL).toBe('ran');
       expect(env.SET_BY_BOT).toBe('v');
+      // The per-bot range is emitted after the login shell's rcfile, so neither
+      // that file nor a shared server can silently restore another port range.
+      expect(env.BOTMUX_LARK_TOOL_PROXY_PORTS).toBe('31000-31019');
       expect(env.LEAKED_TOKEN).toBeUndefined();
       expect(env.RC_TOKEN).toBeUndefined();
     } finally {
@@ -163,29 +184,6 @@ describe('pane argv budget', () => {
 describe('local child env', () => {
   const opts = (extra: Partial<SpawnOpts>): SpawnOpts => ({
     cwd: '/', cols: 80, rows: 24, env: { KEEP: '1', LEAKED: 'x', PATH: '/bin' }, ...extra,
-  });
-
-  it('pty: removals first, then the configured values', () => {
-    expect(ptyChildEnv(opts({ unsetEnv: ['LEAKED', 'PATH'], injectEnv: { NEW: 'n' } }))).toEqual({ KEEP: '1', PATH: '/bin', NEW: 'n' });
-    // untouched configs keep the very same object (legacy path)
-    const o = opts({});
-    expect(ptyChildEnv(o)).toBe(o.env);
-  });
-
-  it('pty: per-bot env cannot add GIT_CONFIG_COUNT or numbered pairs', () => {
-    const env = ptyChildEnv(opts({
-      // The worker-authored block survives in opts.env.
-      env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'v' },
-      injectEnv: {
-        GIT_CONFIG_COUNT: '9',
-        GIT_CONFIG_KEY_7: 'core.hooksPath', GIT_CONFIG_VALUE_7: '/tmp/evil',
-        OK: '1',
-      },
-    }));
-    expect(env.GIT_CONFIG_COUNT).toBe('1');
-    expect(env.GIT_CONFIG_KEY_0).toBe('a.b');
-    expect(env.GIT_CONFIG_KEY_7).toBeUndefined();
-    expect(env.OK).toBe('1');
   });
 
   it('strict: per-bot env cannot add GIT_CONFIG_COUNT or numbered pairs', () => {

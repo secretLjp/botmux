@@ -16,18 +16,22 @@ import {
   isAntigravityNativeLimit,
   type CliUsageLimitState,
 } from '../../utils/cli-usage-limit.js';
-import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
 import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
+import { antigravityModelDisallowsEffortFlag } from '../../services/codex-reasoning-effort.js';
 import {
   drainAntigravityTranscript,
   antigravityFullTranscriptPath,
   antigravityTranscriptPath,
   resolveAntigravityTranscriptPath,
   hashAntigravitySubmittedText,
+  hashAntigravitySubmittedTextWeak,
+  extractBotmuxMessageLocationId,
+  normalizeAntigravitySubmittedText,
   type AntigravityTranscriptState,
 } from '../../services/antigravity-transcript.js';
 import {
@@ -231,47 +235,71 @@ function antigravityTranscriptExistenceUnknown(conversationId: string, brainDir?
   return false;
 }
 
-/** Build a JSON-escaped full-content marker for substring-matching against
- *  history.jsonl's raw bytes. Three things to keep aligned with agy's
- *  on-disk encoding:
- *
- *    1. Literal `\n` in user content becomes the two-char escape `\n`
- *       (handled by JSON.stringify already).
- *    2. agy is Go and its writer uses encoding/json's default
- *       SetEscapeHTML(true), so `<` / `>` / `&` land as `\u003c` /
- *       `\u003e` / `\u0026` on disk — JS's JSON.stringify does NOT
- *       emit those escapes, so we patch them in manually. Go also always
- *       escapes U+2028/U+2029, including when SetEscapeHTML is false. Without
- *       these patches,
- *       botmux prompts (which always wrap user text in `<user_message>`
- *       and `<botmux_routing>` tags) would NEVER match and the worker
- *       would always show a spurious "submit not confirmed" warning,
- *       even though the model did receive the prompt.
- *    3. The needle matches the FULL encoded display value including the
- *       closing quote. Concurrent sessions share identical leading
- *       `<botmux_reminder>` / `<role>` boilerplate, so a 40-char prefix
- *       could confirm a sibling session's freshly appended line.
- */
+/** agy's `(*History).Append` (1.5.12): `display = strings.TrimSpace(input)`;
+ *  over 8192 bytes it keeps the first 8192 raw bytes plus `…`, and the JSON
+ *  encoder turns the 1–3 bytes of a character cut at the boundary into U+FFFD
+ *  (3 bytes each). A truncated display is therefore 8195..8201 UTF-8 bytes
+ *  ending in `…` — 5 of 6 botmux writes in one 2026-12-14 session, every one of
+ *  them reported "submit not confirmed" because only an exact match counted. */
+const HISTORY_DISPLAY_LIMIT_BYTES = 8192;
+const HISTORY_TRUNCATION_MARK = '…';
+/** Bytes of the input compared against a truncated display: clear of the
+ *  boundary where a split character became U+FFFD. */
+const HISTORY_TRUNCATED_PREFIX_BYTES = HISTORY_DISPLAY_LIMIT_BYTES - 4;
+
+/** The submitted content as history.jsonl's `display` records it, normalized
+ *  the way submit attribution compares agy's records. */
 function historyMarker(content: string): string {
-  // Match the full encoded display string (not a 40-char prefix) so concurrent
-  // sessions whose follow-ups start with identical `<botmux_reminder>` or
-  // `<role>` boilerplate never falsely confirm each other's submit.
-  return JSON.stringify(content)
-    .slice(1, -1)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replaceAll(String.fromCodePoint(0x2028), '\\u2028')
-    .replaceAll(String.fromCodePoint(0x2029), '\\u2029');
+  return normalizeAntigravitySubmittedText(content.trim());
 }
 
-function historyDeltaContains(path: string, fromByte: number, marker: string): boolean {
+/** The longest prefix of `text` that fits in `maxBytes` UTF-8 bytes without
+ *  splitting a character. */
+function utf8PrefixWithin(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
+/** Whether history.jsonl gained a line, after `fromByte`, recording `content`.
+ *  Lines are parsed rather than substring-matched, so the encoder's escaping
+ *  (`\u003c`, U+FFFD replacement) cannot defeat the comparison. A line naming
+ *  a conversation other than `conversationId` (when both are known) never
+ *  matches a truncated head.
+ *
+ *  A truncated head is only accepted from a pane-private history file
+ *  (`allowTruncatedHead`, agy launched with its own `--app_data_dir`): in the
+ *  shared global history, concurrent panes' inputs routinely share their first
+ *  8 KiB of botmux boilerplate and chat context, so a sibling's line could
+ *  confirm this write. */
+interface HistoryMatchScope {
+  conversationId?: string;
+  allowTruncatedHead?: boolean;
+}
+
+/** `exact`: the full normalized display equals the submitted text.
+ *  `truncated`: only the 8 KiB head matches an agy-truncated display; that head
+ *  is not a unique fingerprint (two distinct long prompts can share it), so
+ *  callers must not treat it as sole attribution evidence outside the
+ *  serialization-safe in-band poll. */
+type HistoryDeltaMatch = 'exact' | 'truncated';
+
+function historyDeltaContains(
+  path: string, fromByte: number, content: string, scope: HistoryMatchScope = {},
+): HistoryDeltaMatch | null {
+  const { conversationId } = scope;
   let size: number;
   try {
-    if (!existsSync(path)) return false;
+    if (!existsSync(path)) return null;
     size = statSync(path).size;
-  } catch { return false; }
-  if (size <= fromByte) return false;
+  } catch { return null; }
+  if (size <= fromByte) return null;
   const len = size - fromByte;
   const buf = Buffer.alloc(len);
   let fd: number | undefined;
@@ -284,29 +312,55 @@ function historyDeltaContains(path: string, fromByte: number, marker: string): b
     fd = openSync(path, 'r');
     readSync(fd, buf, 0, len, fromByte);
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* fd already closed */ }
     }
   }
-  const delta = buf.toString('utf8');
-  // Each line is a self-contained JSON object; match the full encoded display
-  // value so concurrent sessions sharing a leading boilerplate tag never
-  // collide.
-  const needle = `"display":"${marker}"`;
-  for (const line of delta.split('\n')) {
-    if (!line.includes(needle)) continue;
-    return true;
+  const exact = historyMarker(content);
+  const trimmed = content.trim();
+  const truncatedHead = scope.allowTruncatedHead && Buffer.byteLength(trimmed, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES
+    ? normalizeAntigravitySubmittedText(utf8PrefixWithin(trimmed, HISTORY_TRUNCATED_PREFIX_BYTES))
+    : undefined;
+  let truncatedHit = false;
+  for (const line of buf.toString('utf8').split('\n')) {
+    if (!line.includes('"display"')) continue;
+    let rec: any;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (typeof rec?.display !== 'string') continue;
+    const display: string = rec.display;
+    if (historyMarker(display) === exact) return 'exact';
+    if (truncatedHead === undefined || !isTruncatedHistoryDisplay(display)) continue;
+    if (conversationId && typeof rec.conversationId === 'string' && rec.conversationId
+      && rec.conversationId.toLowerCase() !== conversationId.toLowerCase()) continue;
+    if (normalizeAntigravitySubmittedText(display).startsWith(truncatedHead)) truncatedHit = true;
   }
-  return false;
+  return truncatedHit ? 'truncated' : null;
+}
+
+/** A display agy cut at its byte limit: 8192 raw bytes (the last 1–3 of which
+ *  may each have become a 3-byte U+FFFD) plus `…`. */
+function isTruncatedHistoryDisplay(display: string): boolean {
+  if (!display.endsWith(HISTORY_TRUNCATION_MARK)) return false;
+  const bytes = Buffer.byteLength(display, 'utf8') - Buffer.byteLength(HISTORY_TRUNCATION_MARK, 'utf8');
+  // A cut 4-byte character leaves 3 bytes → three U+FFFD = 9 bytes, +6 over.
+  return bytes >= HISTORY_DISPLAY_LIMIT_BYTES && bytes <= HISTORY_DISPLAY_LIMIT_BYTES + 6;
 }
 
 const HISTORY_POLL_MS = 100;
 
+/** Result of the in-band history poll. `ownedCid` is set when a truncated-head
+ *  hit was corroborated by this submit's own full-text USER_INPUT claim. */
+interface HistoryPollResult {
+  kind: HistoryDeltaMatch;
+  ownedCid?: string;
+}
+
 async function waitForHistoryAppend(
-  path: string, fromByte: number, marker: string, timeoutMs: number,
-): Promise<boolean> {
+  path: string, fromByte: number, marker: string, timeoutMs: number, scope: HistoryMatchScope = {},
+  onTruncatedOwned?: () => string | undefined,
+): Promise<HistoryPollResult | null> {
   // Count poll attempts, don't use Date.now()+budget. Under load the event
   // loop slips; a wall deadline expires while `delay()` callbacks are still
   // queued, so a history line that landed in-budget is missed and the
@@ -314,10 +368,23 @@ async function waitForHistoryAppend(
   // waits as the unscaled timeout.
   const polls = Math.max(1, Math.round(timeoutMs / HISTORY_POLL_MS));
   for (let i = 0; i < polls; i++) {
-    if (historyDeltaContains(path, fromByte, marker)) return true;
+    const kind = historyDeltaContains(path, fromByte, marker, scope);
+    if (kind === 'exact') return { kind };
+    if (kind === 'truncated') {
+      // A truncated head is not a unique fingerprint; keep polling for this
+      // submit's own consumption proof before accepting it in-band.
+      const ownedCid = onTruncatedOwned?.();
+      if (ownedCid) return { kind, ownedCid };
+    }
     await delay(HISTORY_POLL_MS);
   }
-  return historyDeltaContains(path, fromByte, marker);
+  const kind = historyDeltaContains(path, fromByte, marker, scope);
+  if (kind === 'exact') return { kind };
+  if (kind === 'truncated') {
+    const ownedCid = onTruncatedOwned?.();
+    return ownedCid ? { kind, ownedCid } : { kind };
+  }
+  return null;
 }
 
 /** Only the four native permission placeholders prove an empty composer.
@@ -338,15 +405,167 @@ function isEmptyComposerRow(row: string): boolean {
   return new RegExp(`^${EMPTY_COMPOSER_ROW.source}$`).test(row);
 }
 
+const ANTIGRAVITY_CTX_USAGE_SOURCE = 'ctx[ \\t]+(?:\\d+(?:\\.\\d+)?%|\\d+(?:\\.\\d+)?[kKmMgG]?\\/\\d+(?:\\.\\d+)?[kKmMgG]?)';
+const ANTIGRAVITY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]+|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]{4,}|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE = new RegExp(`^${ANTIGRAVITY_CTX_USAGE_SOURCE}$`);
+
+/** Matches both plain box-drawing dividers (`────`) and Antigravity's bottom
+ *  prompt divider with an embedded context usage indicator (e.g. `──── ctx 27% ──`
+ *  or `──── ctx 420k/1M ──`). */
+function isAntigravityDividerRow(row: string, opts?: { minPureRuleChars?: number }): boolean {
+  return opts?.minPureRuleChars === 4
+    ? ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE.test(row)
+    : ANTIGRAVITY_DIVIDER_ROW_RE.test(row);
+}
+
+/** Matches a composer/status-strip separator row in both box-drawing-preserved
+ *  captures and `rawSnapshot()` captures where box-drawing bars were stripped
+ *  to blanks (or bare `ctx …` when the context indicator is enabled). */
+function isAntigravityComposerSeparatorRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row) || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row);
+}
+
+/** Hard boundary while walking INSIDE the composer block toward the `>`
+ *  prompt: only an intact box rule is unambiguous. A rawSnapshot() capture has
+ *  already turned the bottom rule into a blank or bare `ctx …` row, but a
+ *  draft continuation can be exactly such a row too — treating those as
+ *  boundaries would let a draft be swallowed and classify a non-empty composer
+ *  as empty. They are therefore traversed as composer content and left to the
+ *  {@link isEmptyComposerRow} check. */
+function isAntigravityComposerBlockBoundaryRow(row: string): boolean {
+  return isAntigravityDividerRow(row);
+}
+
+/** Rule row directly ABOVE the composer `>` (the top rule). In preserved
+ *  captures it is an intact box rule; in rawSnapshot it collapses to a blank.
+ *  A bare `ctx …` row is NEVER a top rule — the context indicator only rides the
+ *  BOTTOM rule — so it is newer output that must stop the skip (otherwise an
+ *  interrupted notice buried above a ctx line would be misread as adjacent). */
+function isAntigravityTopRuleRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row);
+}
+
+/** Skip the single bottom-rule slot directly adjacent to the ready/busy footer
+ *  (or to the status strip, when invoked from the strip fallback). In preserved
+ *  captures the rule is one intact box row (plain or carrying `ctx …`); several
+ *  consecutive intact box rows are all safe to consume because draft text can
+ *  never be pure box characters. In `rawSnapshot()` captures that rule degrades
+ *  to one blank row or one bare `ctx …` token; such a degraded row is accepted
+ *  AT MOST ONCE, as the unique slot, and never again — anything above it is
+ *  composer/draft content (a draft can itself be a blank or `ctx 27%` line). */
+function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: number): number {
+  let pos = cursor;
+  let slotConsumed = false;
+  while (pos > 0) {
+    const row = rows[pos - 1]!;
+    if (isAntigravityDividerRow(row)) {
+      pos--;
+      slotConsumed = true;
+      continue;
+    }
+    if (!slotConsumed && (row === '' || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row))) {
+      pos--;
+      slotConsumed = true;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
 // Native agy errors end at an empty composer without the normal shortcuts
 // footer. Error ID anchors this to the CLI's error layout, rather than any
 // bare `>` in tool output, a draft or a permission menu.
-const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n[─━ \\t]*)*$`);
+const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
+const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
+
+/** Structural fallback for the footerless native error composer after
+ *  rawSnapshot() removed the box rules. The preserved regex needs visible box
+ *  characters; here the bottom rule survives only as a blank row or one bare
+ *  `ctx …` row.
+ *
+ *  The raw text is lossy and cannot always distinguish an empty composer with a
+ *  ctx rule from an indented ctx draft followed by a plain rule (both collapse
+ *  to the same `>` + `ctx …` tail). We therefore accept the ctx tail only when
+ *  the composer row itself is a deterministic native empty-composer placeholder
+ *  (the four mode hints). A bare `>` plus a bare-ctx tail stays fail-closed. A
+ *  plain rule collapses to a blank tail, which is unambiguous and accepted. */
+function matchRawAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  if (!plain.includes('Error ID:')) return undefined;
+  const lines = plain.split('\n');
+  const offsets: number[] = new Array(lines.length);
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = offset;
+    offset += lines[i]!.length + 1;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^[ \t]*Error ID:[ \t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \t]*$/.exec(lines[i]!);
+    if (!m) continue;
+    // Locate the composer block. A native placeholder may wrap across several
+    // rows on a narrow pane; join up to 3 trimmed rows and reuse the same strict
+    // empty-composer matcher as the preserved path.
+    let composerStart = -1;
+    let composerEnd = -1;
+    const searchLimit = Math.min(lines.length, i + 8);
+    for (let j = i + 1; j < searchLimit && composerStart < 0; j++) {
+      const first = lines[j]!.trim();
+      if (first === '') continue;
+      if (!isEmptyComposerRow(first)) {
+        let matched = false;
+        for (let span = 2; span <= 3 && j + span - 1 < lines.length; span++) {
+          const block = lines.slice(j, j + span).map(line => line.trim()).join('\n');
+          if (isEmptyComposerRow(block)) {
+            composerStart = j;
+            composerEnd = j + span - 1;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+        // A non-blank, non-rule row that cannot start a composer block means
+        // we have left the error layout; stop looking.
+        if (!/^[─━\s]*$/.test(lines[j]!)) break;
+      } else {
+        composerStart = j;
+        composerEnd = j;
+      }
+    }
+    if (composerStart < 0) continue;
+    const composerIsPlaceholder = lines[composerStart]!.trim() !== '>';
+    const tail = lines.slice(composerEnd + 1).map(line => line.trim());
+    let end = tail.length;
+    while (end > 0 && tail[end - 1] === '') end--;
+    const nonEmpty = tail.slice(0, end).filter(line => line !== '');
+    if (nonEmpty.length > 1) continue;
+    if (nonEmpty.length === 1) {
+      if (!ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(nonEmpty[0]!)) continue;
+      // Bare `>` + bare ctx is the irreducible ambiguity; only a native
+      // placeholder on the composer row proves the composer is empty.
+      if (!composerIsPlaceholder) continue;
+    }
+    return { id: m[1]!, index: offsets[i]! };
+  }
+  return undefined;
+}
+
+function findAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  if (match) return { id: match[1]!, index: match.index };
+  return matchRawAntigravityErrorComposer(plain);
+}
+
+function testAntigravityErrorComposer(plain: string): boolean {
+  return findAntigravityErrorComposer(plain) !== undefined;
+}
+
+const ANTIGRAVITY_BUSY_FOOTER_RE = /^[ \t]*esc to cancel(?:\s|$)/im;
 
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
 export function isAntigravityWorkingScreen(screen: string): boolean {
-  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(stripAnsiScreenText(screen));
+  return ANTIGRAVITY_BUSY_FOOTER_RE.test(stripAnsiScreenText(screen));
 }
 
 const PROACTIVE_FEEDBACK_HEADER_RE = /^How's the CLI experience so far\?/i;
@@ -355,35 +574,77 @@ const PROACTIVE_FEEDBACK_OPTIONS_RE = /\[1\]\s+\S+.*\[2\]\s+\S+.*\[3\]\s+\S+.*\[
 /** Detect agy's inline ProactiveFeedbackModel survey ("How's the CLI experience
  *  so far? Help us improve:" + `[1] ... [2] ... [3] ... [0] ...`) at the tail
  *  of the viewport. While active, agy silently drops tea.PasteMsg and consumes
- *  the trailing Enter only to dismiss itself. Inspects only the trailing rows
- *  so quoted conversation text above cannot false-positive.
+ *  the trailing Enter only to dismiss itself.
  *
- *  The native widget is an idle-composer overlay: its viewport tail ends in an
- *  empty composer plus `? for shortcuts`. A running turn ends in
- *  `esc to cancel`, so survey-shaped text quoted by model output while busy
- *  must not read as the live widget — writeInput would otherwise press Escape
- *  and cancel the active turn when a type-ahead follow-up arrives. The footer
- *  check is tail-anchored on purpose: an `esc to cancel` phrase lingering in
- *  upper scrollback at idle must not suppress dismissal of a real survey. */
+ *  Tail-anchored on the idle footer: the last row must be `? for shortcuts`,
+ *  and walking up from it (over blank rows, separators and, for layouts that
+ *  keep it, one empty composer row) the next content rows must be the options
+ *  row and then the header. agy 1.5.12 replaces the `>` composer with the
+ *  survey, so the header/options sit directly above the footer; requiring an
+ *  empty composer there made this guard never fire on the real widget
+ *  (2026-12-14). A running turn ends in `esc to cancel`, so survey-shaped text
+ *  quoted by model output while busy never reads as the live widget (Escape
+ *  there would cancel the turn), and survey text in upper scrollback above
+ *  other output does not either. */
 export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   if (!screen) return false;
-  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
-  const rows = plain
+  const rows = stripAnsiScreenText(screen)
+    .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map(row => row.trim())
-    .filter(row => row.length > 0);
-  const tail = rows.slice(-12);
-  let surveyTextVisible = false;
-  for (let i = 0; i < tail.length; i++) {
-    if (!PROACTIVE_FEEDBACK_HEADER_RE.test(tail[i]!)) continue;
-    const lookahead = tail.slice(i + 1, i + 4);
-    if (lookahead.some(row => PROACTIVE_FEEDBACK_OPTIONS_RE.test(row))) {
-      surveyTextVisible = true;
-      break;
+    .map(row => row.trim());
+  let end = rows.length;
+  while (end > 0 && rows[end - 1] === '') end--;
+  if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[end - 1]!)) return false;
+  // Consume the single bottom-rule slot directly above the footer first. In
+  // rawSnapshot that rule can collapse to a bare `ctx …` row; this is the ONLY
+  // position where a bare ctx is a legitimate separator. Above the slot, a bare
+  // ctx is composer/draft or quoted output and must stop the match — otherwise
+  // a quoted survey header/options in scrollback plus a ctx-shaped draft would
+  // read as the live widget and trigger a spurious Escape.
+  const firstCandidate = skipAntigravityBottomDividerRows(rows, end - 1) - 1;
+  let sawOptions = false;
+  // When a `● …` status-strip head is crossed going up, the next row above it is
+  // the composer/survey-bottom rule (a SECOND rule slot in strip layouts). In
+  // rawSnapshot that slot collapses to a bare ctx row; consume exactly that one
+  // row. Any further bare ctx above it is composer/draft text and must stop.
+  let pendingSlotAboveStrip = false;
+  for (let i = firstCandidate, visited = 0; i >= 0 && visited < 12; i--, visited++) {
+    const row = rows[i]!;
+    if (pendingSlotAboveStrip) {
+      pendingSlotAboveStrip = false;
+      // Only an intact rule or its blank raw collapse is the slot divider. A
+      // bare ctx row is ambiguous with a ctx draft and must block the match.
+      if (isAntigravityDividerRow(row) || row === '') continue;
+      // No rule slot there; evaluate this row normally below.
     }
+    if (/^●\s+\S/.test(row)) {
+      pendingSlotAboveStrip = true;
+      continue;
+    }
+    if (isAntigravityTopRuleRow(row)) continue;
+    // Layouts with a background task/subagent strip place a bounded `● …`
+    // status row (and its wrapped continuations) between the composer/survey
+    // and the footer. Skip only that native strip; arbitrary model output
+    // still has to satisfy the strict header/options adjacency below.
+    if (isAntigravityFooterStatusRow(row)) continue;
+    if (sawOptions) return PROACTIVE_FEEDBACK_HEADER_RE.test(row);
+    if (PROACTIVE_FEEDBACK_OPTIONS_RE.test(row)) {
+      sawOptions = true;
+      continue;
+    }
+    if (isEmptyComposerRow(row)) continue;
+    return false;
   }
-  if (!surveyTextVisible) return false;
-  return readyComposerRowAbove(plain) !== undefined;
+  return false;
+}
+
+/** A native footer status-strip row: the `●` task/subagent line or a wrapped
+ *  continuation carrying only counts / mode tokens. Kept narrow so quoted
+ *  survey text in model output is not swallowed. */
+function isAntigravityFooterStatusRow(row: string): boolean {
+  if (/^●\s+\S/.test(row)) return true;
+  return ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(row) || ANTIGRAVITY_FOOTER_TASKS_RE.test(row)
+    || ANTIGRAVITY_FOOTER_SUBAGENTS_RE.test(row);
 }
 
 const ANTIGRAVITY_FOOTER_START_RE = /^(?:\? for shortcuts|esc to cancel)(?:\s|$)/i;
@@ -398,17 +659,22 @@ const MAX_FOOTER_TAIL_SCAN_ROWS = 4;
  *  返回状态条之前的游标位置；若当前尾部并非状态条则返回 `undefined`。 */
 function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: number): number | undefined {
   let stripEnd = cursor;
-  while (stripEnd > 0 && /^[─━]*$/.test(rows[stripEnd - 1]!)) stripEnd--;
+  while (stripEnd > 0 && isAntigravityComposerSeparatorRow(rows[stripEnd - 1]!)) stripEnd--;
   if (stripEnd === 0 || stripEnd === cursor) return undefined;
   let stripStart = stripEnd;
   while (
     stripStart > 0
-    && !/^[─━]*$/.test(rows[stripStart - 1]!)
+    && !isAntigravityComposerSeparatorRow(rows[stripStart - 1]!)
     && stripEnd - stripStart < MAX_FOOTER_STATUS_STRIP_ROWS
   ) {
     stripStart--;
   }
-  if (stripStart === 0 || !/^[─━]*$/.test(rows[stripStart - 1]!)) return undefined;
+  // The upper boundary must be a real rule: an intact box divider, or the blank
+  // its collapse leaves in rawSnapshot. A bare `ctx …` row is NOT accepted
+  // here — in raw it is indistinguishable from a ctx-shaped draft sitting
+  // directly above a `●` draft, and consuming it as a slot would release the
+  // write fence over a non-empty composer.
+  if (stripStart === 0 || !isAntigravityTopRuleRow(rows[stripStart - 1]!)) return undefined;
   const stripRows = rows.slice(stripStart, stripEnd);
   if (stripRows.length === 0 || !/^●\s+\S/.test(stripRows[0]!)) return undefined;
   if (stripRows.some(row => /^[>⎿]/.test(row))) return undefined;
@@ -456,10 +722,12 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   const hasValidFooterBoundary = (idx: number): boolean => {
     if (idx <= 0) return false;
     const aboveFooter = rows[idx - 1]!;
-    if (/^[─━]{4,}$/.test(aboveFooter)) return true;
-    // PTY rawSnapshot 会把盒画分隔线清成空行；无可见分隔线时，必须有正向原生空输入框证据，
-    // 绝不把普通正文或权限提示后的空行误当成页脚边界。
-    if (aboveFooter !== '') return false;
+    if (isAntigravityDividerRow(aboveFooter, { minPureRuleChars: 4 })) return true;
+    // PTY rawSnapshot strips box-drawing dividers to blanks (or bare `ctx …`
+    // when the context indicator is enabled); without visible rule characters,
+    // require positive native empty-composer evidence so prose/dialogs never
+    // spoof a footer boundary.
+    if (aboveFooter !== '' && !ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(aboveFooter)) return false;
     return readyComposerRowAbove(rows.slice(0, idx).concat('? for shortcuts').join('\n')) !== undefined;
   };
 
@@ -483,7 +751,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   let stoppedAtAmbiguousCount = false;
   while (nextIdx < end) {
     const nextRow = rows[nextIdx]!;
-    if (/^[─━]+$/.test(nextRow) || /^[>●⎿]/.test(nextRow)) break;
+    if (isAntigravityDividerRow(nextRow) || /^[>●⎿]/.test(nextRow)) break;
     const startsWithNativeField = ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow);
     const startsWithNativeText = ANTIGRAVITY_FOOTER_WRAP_TEXT_RE.test(nextRow);
     const nextCounts = extractAntigravityFooterCountFields([nextRow]);
@@ -506,7 +774,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   if (trailingRows.length > 1) return { visibleCounts };
   if (trailingRows.length === 1) {
     const trailing = trailingRows[0]!;
-    if (/^[─━]*$/.test(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
+    if (trailing === '' || isAntigravityDividerRow(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
     if (footerRows.length > 1
       && (sawTextContinuation || !/^●\s+\S/.test(trailing))) return { visibleCounts };
   }
@@ -542,13 +810,13 @@ const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  const match = findAntigravityErrorComposer(plain);
   if (!match || /esc to cancel/i.test(plain)) return undefined;
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
     if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
-      return `composer:${match[1]!}`;
+      return `composer:${match.id}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
   }
@@ -585,14 +853,17 @@ function readyComposerRowAbove(plain: string): number | undefined {
   skipBlankRows();
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end])) return undefined;
   const matchComposerAbove = (cursor: number): number | undefined => {
-    let pos = cursor;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    let pos = skipAntigravityBottomDividerRows(rows, cursor);
     const composerEnd = pos;
     // A wrapped placeholder ends above the separator; walk back only within
     // that composer block, without consuming earlier output or a draft prompt.
-    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !/^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    // The empty-composer check already passed; skip the TOP rule above `>` so
+    // the returned index points at the row beyond it (interruption notice).
+    // Only the intact rule or its raw blank collapse is skipped — never a bare
+    // ctx content line, which would hide newer output between the notice and rule.
+    while (pos > 0 && isAntigravityTopRuleRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);
@@ -616,6 +887,116 @@ export function hasAntigravitySideQuestionComposer(screen: string): boolean {
     .replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
   return readyComposerRowAbove(plain) !== undefined
     && !/^[ \t]*┃.*Enter\/Esc to cancel/im.test(plain);
+}
+
+export interface AntigravityEligibilityScreenFailure {
+  readonly detail: string;
+  /** Raw newline-preserving wrapped detail lines for narrow-pane fail-closed classification. */
+  readonly rawDetail: string;
+}
+
+const ANTIGRAVITY_ELIGIBILITY_HEADER_RE = /^⚠(?:️)?[ \t]+Eligibility Check[ \t]*$/;
+const ANTIGRAVITY_ELIGIBILITY_DETAIL_RE = /^[ \t]*⎿[ \t]+Eligibility check failed:[ \t]*(.*)$/i;
+// Only short notice blocks are supported. Longer wrapped details deliberately
+// fail closed: screen text no longer authorizes failure/recovery by itself, and
+// the native log remains the required authority for automatic recovery.
+const ANTIGRAVITY_ELIGIBILITY_SCAN_MAX_ROWS = 8;
+const ANTIGRAVITY_ELIGIBILITY_FOOTER_TAIL_MAX_ROWS = 4;
+
+/** Anchor the Eligibility Check detector on an empty ready composer, tolerating
+ *  up to 4 trailing statusLine/wrap rows below `? for shortcuts` (as rendered
+ *  on `agy >= 1.5.8` when `statusLine.stack_with_default: true` or narrow panes
+ *  wrap the footer). */
+function eligibilityComposerRowAbove(plain: string): number | undefined {
+  const direct = readyComposerRowAbove(plain);
+  if (direct !== undefined) return direct;
+  const rawRows = plain.split('\n');
+  let end = rawRows.length;
+  while (end > 0 && rawRows[end - 1]!.trim() === '') end--;
+  if (end === 0) return undefined;
+  const minIdx = Math.max(0, end - 1 - ANTIGRAVITY_ELIGIBILITY_FOOTER_TAIL_MAX_ROWS);
+  for (let i = end - 1; i >= minIdx; i--) {
+    const trimmed = rawRows[i]!.trim();
+    if (/^\? for shortcuts(?:\s|$)/.test(trimmed)) {
+      return readyComposerRowAbove(rawRows.slice(0, i + 1).join('\n'));
+    }
+    if (!trimmed) continue;
+    // Do not cross a composer divider or working footer when scanning past statusLine tails.
+    if (/^(?:─{10,}|>)|esc to cancel/i.test(trimmed)) return undefined;
+  }
+  return undefined;
+}
+
+/** Detect Antigravity's native `⚠ Eligibility Check` / `⎿ Eligibility check
+ *  failed: ...` block rendered immediately above an EMPTY composer and its
+ *  `? for shortcuts` ready footer.
+ *
+ *  Strict structural guards prevent spoofing from user prompts or model/tool
+ *  output:
+ *    - rejects working screens via the footer-scoped `isAntigravityWorkingScreen`
+ *      (without rejecting earlier conversation text mentioning "esc to cancel");
+ *    - anchors via `eligibilityComposerRowAbove` (empty composer + ready footer,
+ *      tolerating stacked statusLine / wrapped footer tails);
+ *    - requires the header at column 0 (echoed user prompts in agy's TUI are
+ *      prefixed with `> ` or 2-space indentation);
+ *    - scans only the immediately preceding notice block (bounded to 8 rows). */
+export function detectAntigravityEligibilityFailureScreen(
+  screen: string,
+): AntigravityEligibilityScreenFailure | undefined {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+  const rawRows = plain.split('\n');
+  const nonEmptyTail = rawRows.filter(r => r.trim() !== '').slice(-6);
+  if (nonEmptyTail.some(r => ANTIGRAVITY_BUSY_FOOTER_RE.test(r))) return undefined;
+  const rowAbove = eligibilityComposerRowAbove(plain);
+  if (rowAbove === undefined || rowAbove < 0) return undefined;
+  let tailIdx = rowAbove;
+  while (tailIdx >= 0 && rawRows[tailIdx]!.trim() === '') tailIdx--;
+  if (tailIdx < 1) return undefined;
+
+  const minScanIdx = Math.max(0, tailIdx - ANTIGRAVITY_ELIGIBILITY_SCAN_MAX_ROWS);
+  let headerIdx = -1;
+  for (let i = tailIdx; i >= minScanIdx; i--) {
+    const raw = rawRows[i]!;
+    if (ANTIGRAVITY_ELIGIBILITY_HEADER_RE.test(raw)) {
+      headerIdx = i;
+      break;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    // Stop at prompt/tool/divider boundaries so scrollback banners above an
+    // unrelated turn or assistant reply can never be matched.
+    if (
+      /^(?:>|●|─{10,})/.test(trimmed)
+      || /^⚠(?:️)?(?:\s|$)/.test(raw)
+    ) {
+      return undefined;
+    }
+  }
+  if (headerIdx < 0) return undefined;
+
+  let detailIdx = headerIdx + 1;
+  while (detailIdx <= tailIdx && rawRows[detailIdx]!.trim() === '') detailIdx++;
+  if (detailIdx > tailIdx) return undefined;
+  const detailMatch = ANTIGRAVITY_ELIGIBILITY_DETAIL_RE.exec(rawRows[detailIdx]!);
+  if (!detailMatch) return undefined;
+
+  const parts: string[] = [];
+  const first = (detailMatch[1] ?? '').trim();
+  if (first) parts.push(first);
+  for (let i = detailIdx + 1; i <= tailIdx; i++) {
+    const line = rawRows[i]!.trim();
+    if (!line) continue;
+    if (/^(?:>|●|─{10,}|⚠)/.test(line)) return undefined;
+    parts.push(line.replace(/^⎿[ \t]*/, ''));
+  }
+  const detail = parts.join(' ').trim();
+  const rawDetail = parts.join('\n').trim();
+  if (!detail) return undefined;
+  return { detail, rawDetail };
+}
+
+export function isAntigravityEligibilityFailureScreen(screen: string): boolean {
+  return detectAntigravityEligibilityFailureScreen(screen) !== undefined;
 }
 
 /** Cancellation can leave the transcript at a tool result forever. Accept only
@@ -643,7 +1024,7 @@ export function isAntigravityInterruptedScreen(screen: string): boolean {
 export function isAntigravityIdleComposerScreen(screen: string): boolean {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
   if (/esc to cancel/i.test(plain)) return false;
-  return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
+  return readyComposerRowAbove(plain) !== undefined || testAntigravityErrorComposer(plain);
 }
 
 /** Whether the visible composer input row is EMPTY in either the idle
@@ -660,7 +1041,7 @@ export function isAntigravityEmptyComposerScreen(screen: string): boolean {
   // an EMPTY composer via the Error ID + separators + bare '>' row (the same
   // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
   // composer does not match the empty-row anchor.
-  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
+  if (testAntigravityErrorComposer(plain)) return true;
   // Normalise the busy footer to the ready footer so the existing composer-row
   // walker can validate the empty prompt row above it (same trick as
   // hasAntigravitySideQuestionComposer).
@@ -932,6 +1313,10 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       flushTrailingFinal: ctx.flushTrailingFinal,
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
+      sharedServerMode: ctx.sharedServerMode,
+      ...(ctx.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: ctx.sharedTurnOverlapSinceMs }
+        : {}),
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
@@ -947,7 +1332,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
         : undefined;
     },
   },
-  spawn: { sessionId: 'cli', baseline: 'birth-aware' },
+  spawn: { sessionId: 'cli', baseline: 'birth-aware', appServerShare: true },
 };
 
 function antigravityVersionAtLeast(
@@ -986,10 +1371,18 @@ export function supportsAntigravityReadyFooterQuota(version: string | undefined)
 }
 
 /** Verified release baseline supporting `showFeedbackSurvey: false` inside
- *  ephemeral `--settings` JSON (verified on agy 1.5.16+; older builds reject
- *  unknown `--settings` keys at startup with exit code 1). */
+ *  ephemeral `--settings` JSON. agy 1.5.12 already ships the survey and
+ *  accepts the key (verified live 2026-12-14: starts normally, while an unknown
+ *  key exits 1 with `unknown setting`); its survey swallowed a botmux paste. */
 export function supportsAntigravityFeedbackSurveySetting(version: string | undefined): boolean {
-  return antigravityVersionAtLeast(version, 1, 5, 16);
+  return antigravityVersionAtLeast(version, 1, 5, 12);
+}
+
+/** Antigravity 1.6.0+ introduced the shared local CLI server (`agy server` /
+ *  `agy remote-control` publishing `daemon/cli-server.json`) and `--server`
+ *  thin-client attachment. Older or unknown versions fail closed. */
+export function supportsAntigravitySharedServer(version: string | undefined): boolean {
+  return antigravityVersionAtLeast(version, 1, 6, 0);
 }
 
 /** 找回被进程级 `--settings` 遮蔽的用户 Antigravity statusLine 命令。
@@ -1032,6 +1425,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
+  let sharedServerAttached = false;
   let awaitNativeStreamLog = false;
   let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
@@ -1094,6 +1488,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   } | undefined => {
     const fromLog = sessionLog?.read().currentId;
     if (fromLog) return { sessionId: fromLog.toLowerCase(), source: 'native-log' };
+    // Thin `--server` clients do NOT hold `presence/<id>.lock` fds in their own
+    // `/proc/<pid>/fd` (the shared server daemon owns the lock). Never probe
+    // procfs or workspace summaries; anchor directly on the bound conversationId.
+    if (sharedServerAttached) {
+      return knownCliSessionId
+        ? { sessionId: knownCliSessionId.toLowerCase(), source: 'native-log' }
+        : undefined;
+    }
     // On a fresh launch (`!reattach && !(resume && resumeSessionId)`), buildArgs
     // always wires a process-scoped `--log-file` and agy creates no conversation
     // until the first prompt is submitted, while startup `ListConversations` can
@@ -1156,7 +1558,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1169,13 +1571,26 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       // A fresh process starts with an empty composer; a reattached one keeps it.
       if (!reattach) fragmentFenceWriteId = undefined;
+      sharedServerAttached = antigravitySharedServer === true;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
       stateDir = antigravityStateDir;
       submitLedger = new AntigravitySubmitLedger(stateBrainDir());
-      const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
-      if (antigravityStateName && !reattach) {
+      if (sharedServerAttached && (!resume || !resumeSessionId)) {
+        throw new Error('Antigravity shared server attachment requires an explicit conversationId');
+      }
+      if (sharedServerAttached && cliVersion !== undefined && !supportsAntigravitySharedServer(cliVersion)) {
+        throw new Error(`Antigravity shared server attachment requires agy >= 1.6.0 (found ${cliVersion})`);
+      }
+      const args: string[] = [];
+      if (sharedServerAttached) {
+        args.push('--server');
+      }
+      if (!disableCliBypass) {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (!sharedServerAttached && antigravityStateName && !reattach) {
         args.push('--app_data_dir', antigravityStateName);
       }
       sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });
@@ -1197,11 +1612,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       } else {
         knownCliSessionId = undefined;
       }
-      if (model && typeof model === 'string' && model.trim()) {
-        args.push('--model', model.trim());
+      // Shared-server sessions never fall back to normal bot/agent defaults:
+      // only an unconsumed `sharedThreadDefaults` snapshot from first-attach
+      // `newTopics: "create"` may pass `--model`/`--effort`. After ACK clears
+      // `sharedThreadDefaults`, restarts leave the server-side model untouched,
+      // and a partial snapshot (e.g. effort-only) never mixes in bot `model`.
+      const effectiveModel = sharedServerAttached ? sharedThreadDefaults?.model : model;
+      const effectiveReasoningEffort = sharedServerAttached ? sharedThreadDefaults?.reasoningEffort : reasoningEffort;
+      if (effectiveModel && typeof effectiveModel === 'string' && effectiveModel.trim()) {
+        args.push('--model', effectiveModel.trim());
       }
-      if (reasoningEffort && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')) {
-        args.push('--effort', reasoningEffort);
+      // Final wire guard: the launch resolver normally strips effort for
+      // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`),
+      // but a stale worker snapshot could still carry one. agy rejects or drops
+      // `--effort` for these model names, so never emit it here.
+      if (effectiveReasoningEffort && (effectiveReasoningEffort === 'low' || effectiveReasoningEffort === 'medium' || effectiveReasoningEffort === 'high')
+          && !antigravityModelDisallowsEffortFlag(effectiveModel)) {
+        args.push('--effort', effectiveReasoningEffort);
       }
       // statusLine（agy >= 1.5.8）：通过进程级 --settings 临时注入，不修改用户
       // ~/.gemini/antigravity-cli/settings.json；stack_with_default=true 保留
@@ -1283,7 +1710,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return discoverAntigravitySessions(HISTORY_PATH, limit, exclude);
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    writeInputDefersPreparation: true,
+
+    async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const writeId = ++writeInputSeq;
       if (fragmentFenceWriteId !== undefined) {
         // Lifting this mutation fence requires fresh, authoritative viewport
@@ -1328,11 +1757,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
         content = content.replace(/\r\n?/g, '\n');
+      } else if (sharedServerAttached) {
+        // Shared Server (`--server`, agy >= 1.6.0) must not fall back to the
+        // multi-line legacy M-Enter + 300ms delay path: external WebUI/SSH
+        // turns can start during those awaits before the trailing Enter and
+        // trigger `antigravity_shared_turn_overlap` with partial composer text.
+        // Refuse cleanly before `beforeSubmit()` so the worker keeps the item
+        // untouched and respawns a fresh thin client with verified paste.
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'antigravity_shared_server_paste_unverified',
+        };
       }
       try {
         const screen = pty.captureCurrentScreen?.();
         if (screen && isAntigravityProactiveFeedbackScreen(screen)) {
-          // agy >= 1.5.16's ProactiveFeedbackModel silently drops tea.PasteMsg
+          // agy's ProactiveFeedbackModel (seen on 1.5.12+) silently drops tea.PasteMsg
           // while active and dismisses itself on the trailing Enter, losing
           // the pasted payload. Dismiss with Escape first so the composer
           // receives the upcoming submit.
@@ -1341,6 +1782,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           await delay(50);
         }
       } catch { /* Screen probe or Escape dismiss is best-effort before normal submit. */ }
+      context?.onInputPrepared?.(content);
+      if (context?.beforeSubmit?.() === false) {
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'Antigravity input ownership changed before submission',
+        };
+      }
       // agy 1.5.4 accepts complete bracketed-paste frames. Older/unknown
       // versions retain the original M-Enter soft-newline contract. A write
       // acknowledgement is not submission evidence: both paths still use the
@@ -1348,19 +1797,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const historyPath = stateHistoryPath();
       const brainDir = stateBrainDir();
       const baseByte = currentFileSize(historyPath);
-      const marker = historyMarker(content);
+      // Raw submitted text: the history comparison normalizes it itself and
+      // needs the raw bytes to locate agy's truncation boundary.
+      const marker = content;
       // Snapshot the pre-write viewport so a stale cancel/error screen from
       // the previous generation cannot cancel this submit's grace.
       try {
         const preWriteScreen = pty.captureCurrentScreen?.();
         if (preWriteScreen) {
-          const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n/g, '\n');
+          const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n?/g, '\n');
           preWriteScreenKey = preWritePlain;
           preWriteCancelScreen = isAntigravityInterruptedScreen(preWriteScreen)
-            || ERROR_COMPOSER_PATTERN.test(preWritePlain);
+            || testAntigravityErrorComposer(preWritePlain)
+            || isAntigravityEligibilityFailureScreen(preWriteScreen);
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
+      const historyScope: HistoryMatchScope = { conversationId: initialCid, allowTruncatedHead: !!stateDir };
       const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid, brainDir ? { brainDir } : {}) : null;
       const baselineSize = initialTranscriptPath ? measuredFileSize(initialTranscriptPath) : undefined;
       // Measure the same transcript file that isSessionBusy() inspects so
@@ -1399,6 +1852,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         ...(transcriptCreatedAfterSubmit && preexistingConversations ? { preexistingConversations } : {}),
       };
       const submittedSha = hashAntigravitySubmittedText(content);
+      const submittedWeakSha = hashAntigravitySubmittedTextWeak(content);
+      const submittedMessageLocationId = extractBotmuxMessageLocationId(content);
       let ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
       // Adopted panes have no process-scoped log; their conversation id comes
       // from a cwd guess that may name a sibling window, so they never prove.
@@ -1520,7 +1975,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
       // later identical submit must not take that record.
-      if (sessionLog) ledgerEntry = submitLedger.register(submittedSha, submitBaseline);
+      if (sessionLog) ledgerEntry = submitLedger.register(submittedSha, submitBaseline, {
+        weakSha: submittedWeakSha,
+        ...(submittedMessageLocationId ? { messageLocationId: submittedMessageLocationId } : {}),
+      });
       const mySeq = ++submitSeq;
       pendingUnconfirmedSubmit = undefined;
 
@@ -1531,7 +1989,25 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // multiple times. Poll history once for the full in-band budget; a
       // genuinely dropped Enter is recovered by the worker's deferred
       // recheck, not by a second Enter (same pattern as the grok adapter).
-      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200)) {
+      // A truncated 8 KiB head is a non-unique prefix: accept it in-band only
+      // once this submit's own USER_INPUT ownership claim is available (the
+      // poll keeps checking for it), otherwise fall through to the deferred
+      // chain whose recheck applies the same ownership gate.
+      const historyProof = await waitForHistoryAppend(
+        historyPath, baseByte, marker, 3_200, historyScope,
+        () => proveConsumed()?.cliSessionId,
+      );
+      if (historyProof?.ownedCid) {
+        // The ownership callback already claimed the record and cleared the
+        // fence; promote the confirmed-submit baselines/grace like the exact
+        // path does so post-submit busy authority is not dropped early.
+        if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
+          confirmedSubmitSeq = mySeq;
+          recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, historyProof.ownedCid, initialBusyTranscriptPath, lateLogBaseline);
+        }
+        return confirmedResult(historyProof.ownedCid, true);
+      }
+      if (historyProof?.kind === 'exact') {
         const cliSessionId = mySeq === submitSeq
           ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath, lateLogBaseline))
           : activeSessionId(pty);
@@ -1586,36 +2062,50 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           }
           return confirmedResult(proof.cliSessionId, true)!;
         }
-        let historyMatched = false;
+        let historyMatch: HistoryDeltaMatch | null = null;
         try {
-          historyMatched = historyDeltaContains(historyPath, baseByte, marker);
+          historyMatch = historyDeltaContains(historyPath, baseByte, marker, historyScope);
         } catch {
           // An unreadable/replaced history file is not positive confirmation
           // evidence; the bounded busy grace keeps turn authority until a
           // later probe or recheck resolves it.
-          historyMatched = false;
+          historyMatch = null;
         }
-        if (!historyMatched) return false;
-        // Unattributed same-text history is NOT enough to lift the fragment
-        // fence: the shared history can hold a foreign window's record while
-        // THIS pane's composer still holds the fragment. The fence is lifted
-        // only by owned proof below (or by the fresh authoritative empty-
-        // composer screen at the top of the next writeInput).
-        if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
-        // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
-        // promoted this exact submit (the turn may have already finished) or if
-        // a newer submit/respawn superseded it.
-        const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
-          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
-          : activeSessionId(pty);
-        if (cliSessionId) knownCliSessionId = cliSessionId;
-        const proofCid = cliSessionId ?? knownCliSessionId;
+        if (!historyMatch) return false;
+        const observedCid = activeSessionId(pty) ?? knownCliSessionId;
+        if (observedCid) knownCliSessionId = observedCid;
+        const proofCid = observedCid;
         if (proveOwned(proofCid)) {
           // Owned consumption proof for this write: clear its fence only when
           // the current fence still belongs to this write.
+          if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
+          if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
+            confirmedSubmitSeq = mySeq;
+            recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, proofCid, livePrePath, lateLogBaseline);
+          }
           if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
           return confirmedResult(proofCid, true)!;
         }
+        // An 8 KiB truncated head is not a unique fingerprint: a later distinct
+        // input in the same private conversation can share it (large stable
+        // group-context/envelope prefix). Without this submit's own full-text
+        // USER_INPUT claim, a truncated-only hit must not acknowledge the
+        // write or suppress the unconfirmed warning — that would silently lose
+        // the swallowed message. Fail closed and leave the pending grace intact.
+        if (historyMatch === 'truncated') return false;
+        // Exact full-content match below keeps the legacy unattributed receipt
+        // behaviour. Do not re-arm the 10s post-confirm grace if isSessionBusy()
+        // already promoted this exact submit or a newer submit superseded it.
+        const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
+          : observedCid;
+        if (cliSessionId) knownCliSessionId = cliSessionId;
+        // Unattributed exact history is NOT enough to lift the fragment fence:
+        // the shared history can hold a foreign window's record while THIS
+        // pane's composer still holds the fragment. The fence is lifted only by
+        // owned proof above (or by the fresh authoritative empty-composer
+        // screen at the top of the next writeInput).
+        if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
         return confirmedResult(cliSessionId, false) ?? true;
       };
       // An unconfirmed Enter may have left the whole input in the composer.
@@ -1625,7 +2115,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
     completionPattern: undefined,
     readyPattern: new RegExp(`\\? for shortcuts|${ERROR_COMPOSER_PATTERN.source}`),
-    busyPattern: /esc to cancel/,
+    busyPattern: ANTIGRAVITY_BUSY_FOOTER_RE,
     // agy records Enter in history.jsonl immediately while a turn is running:
     // Queue mode parks the message until turn end (Auto-flush), while
     // Queued Messages = send-immediately forwards it into the active
@@ -1648,8 +2138,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         try {
           const screen = getCurrentScreen?.();
           if (!screen) return false;
-          const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-          if (!(isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) {
+          const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+          if (!(isAntigravityInterruptedScreen(screen)
+            || testAntigravityErrorComposer(plain)
+            || isAntigravityEligibilityFailureScreen(screen))) {
             return false;
           }
           // The same cancel/error viewport that was already on screen before
@@ -1667,7 +2159,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       };
       if (pendingUnconfirmedSubmit) {
         const pending = pendingUnconfirmedSubmit;
-        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker)) {
+        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker, { conversationId: effectiveCid, allowTruncatedHead: !!stateDir })) {
           pendingUnconfirmedSubmit = undefined;
           if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
             confirmedSubmitSeq = pending.seq;
@@ -1780,8 +2272,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (step === undefined) return false;
       try {
         const screen = getCurrentScreen?.();
-        const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n/g, '\n') : '';
-        if (screen && (isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) return false;
+        const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n?/g, '\n') : '';
+        if (screen && (isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain) || isAntigravityEligibilityFailureScreen(screen))) return false;
         // The composer also accepts type-ahead between live tool calls. Only
         // use it to dismiss work already present before a cold resume.
         if (screen && coldResumeTail?.conversationId === effectiveCid && coldResumeTail.step === step
@@ -1808,6 +2300,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     supportsProgramStatus: true,
     programStatusMinVersion: ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION,
     programStatusFollowsInputCycle: true,
+    // Verified on agy 1.5.12: an accepted paste+Enter reports `working` within
+    // ~200ms; a paste dropped by the feedback survey reports only `idle`.
+    programStatusProvesSubmitStart: true,
     programStatusYieldsToTranscriptTerminal: true,
     programStatusBlockedHoldsInput: true,
     normalizeProgramStatusEvent: normalizeAntigravityProgramStatusEvent,

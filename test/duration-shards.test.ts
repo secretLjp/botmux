@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import {
   VITEST_ONLY_ALLOWLIST_ENV,
+  VITEST_RESOURCE_SPREAD_GROUPS,
   filterSpecsToAllowlist,
   isVitestAllowlistOnlyMode,
   loadShardTimings,
@@ -89,7 +90,9 @@ describe('duration-balanced unit shards', () => {
       for (const count of [3, 4]) {
         for (let index = 1; index <= count; index += 1) {
           const ctx = { config: { root: ROOT, shard: { index, count } } };
-          expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+          expect(await new Sequencer(ctx).shard(specs)).toEqual(
+            selectShard(specs, ctx.config, undefined, { spreadGroups: VITEST_RESOURCE_SPREAD_GROUPS }),
+          );
         }
       }
     } finally {
@@ -142,6 +145,23 @@ describe('duration-balanced unit shards', () => {
     expect(plan.map(shard => shard.load)).toEqual([602, 602]);
   });
 
+  it('balances the critical path when a file must run after the parallel groups', () => {
+    const serial = 'test/serial.test.ts';
+    const normal = Array.from({ length: 8 }, (_, index) => `test/normal-${index}.test.ts`);
+    const t = { files: Object.fromEntries([serial, ...normal].map(file => [file, 80])) };
+    const plan = planShards([serial, ...normal], t, 2, { serialAfterFiles: new Set([serial]), parallelism: 4 });
+    const serialShard = plan.find(shard => shard.files.includes(serial))!;
+    const otherShard = plan.find(shard => !shard.files.includes(serial))!;
+    // The serial file weighs 4 × 80 only for planning. Its shard therefore gets
+    // two normal files while the other gets six: 160/4 + 80 == 480/4 == 120.
+    expect(serialShard.files.filter(file => file !== serial)).toHaveLength(2);
+    expect(otherShard.files).toHaveLength(6);
+    expect(serialShard.load / 4).toBe(otherShard.load / 4);
+    expect(serialShard.load / 4).toBe(120);
+    expect(t.files[serial]).toBe(80);
+    expect(() => planShards([serial], t, 1, { serialAfterFiles: new Set([serial]), parallelism: 0 })).toThrow();
+  });
+
   it('weighs a file the table has never seen at the median recorded duration, plus start-up cost', () => {
     const t = { perFileOverhead: 0.5, files: { 'test/a.test.ts': 10, 'test/b.test.ts': 2, 'test/c.test.ts': 1, 'test/gone.test.ts': 1000 } };
     const plan = planShards(['test/a.test.ts', 'test/b.test.ts', 'test/c.test.ts', 'test/new.test.ts'], t, 1);
@@ -180,12 +200,40 @@ describe('duration-balanced unit shards', () => {
       expect(() => selectShard([spec('test/a.test.ts')], { root: ROOT, shard: { index, count: 4 } }, { files: {} })).toThrow();
     }
   });
+
+  it('spreads a correlated resource group evenly across shards', () => {
+    const group = Array.from({ length: 5 }, (_, i) => `test/race-${i}.test.ts`);
+    const fillers = Array.from({ length: 40 }, (_, i) => `test/normal-${i}.test.ts`);
+    const t = { files: Object.fromEntries([...group, ...fillers].map((file, i) => [file, i < 5 ? 80 - i * 5 : 1])) };
+    const plan = planShards([...group, ...fillers], t, 2, { spreadGroups: [group] });
+    const perShard = plan.map(shard => shard.files.filter(file => group.includes(file)));
+    // 5 members over 2 shards -> 3/2, never the 5/0 clustering the greedy
+    // duration balance produced for the real execution-capacity race group.
+    expect(perShard.map(members => members.length).sort()).toEqual([2, 3]);
+    expect(plan.flatMap(shard => shard.files)).toHaveLength(group.length + fillers.length);
+  });
+
+  it('keeps the spread plan independent of input order', () => {
+    const group = ['test/race-a.test.ts', 'test/race-b.test.ts', 'test/race-c.test.ts'];
+    const files = [...group, ...Array.from({ length: 20 }, (_, i) => `test/n-${i}.test.ts`)];
+    const t = { files: Object.fromEntries(files.map((file, i) => [file, i < 3 ? 50 : 2])) };
+    const reference = planShards(files, t, 2, { spreadGroups: [group] });
+    for (const seed of [1, 2, 3]) {
+      expect(planShards(shuffled(files, seed), t, 2, { spreadGroups: [group] })).toEqual(reference);
+    }
+  });
+
+  it('rejects a file listed in two spread groups', () => {
+    expect(() => planShards(['test/a.test.ts'], { files: {} }, 2, {
+      spreadGroups: [['test/a.test.ts'], ['test/a.test.ts']],
+    })).toThrow(/more than one spread group/);
+  });
+
 });
 
 describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   const files = unitTestFiles();
   const table = loadShardTimings();
-  const allowlist = loadVitestOnlyAllowlist();
   const tempDirs: string[] = [];
   afterEach(() => {
     delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
@@ -193,6 +241,7 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   });
 
   it('defaults to full-suite sharding when BOTMUX_VITEST_ALLOWLIST_ONLY is unset and filters strictly when set', async () => {
+    const allowlist = loadVitestOnlyAllowlist();
     expect(isVitestAllowlistOnlyMode({})).toBe(false);
     expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '0' })).toBe(false);
     expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '1' })).toBe(true);
@@ -219,15 +268,36 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
       }
       expectExactCover(slices, allowlist);
     }
+    // Keep positive allowlist-only coverage after the checked-in list reaches
+    // zero: every synthetic allowed spec is selected exactly once, and the
+    // Bun-only sibling never leaks into a Vitest shard.
+    const syntheticAllowlist = files.slice(0, 3);
+    const syntheticSpecs = files.slice(0, 4).map(file => spec(file));
+    expect(syntheticAllowlist).toHaveLength(3);
+    for (const count of [1, 2, 3]) {
+      const slices = [];
+      for (let index = 1; index <= count; index += 1) {
+        const picked = selectShard(syntheticSpecs, { root: ROOT, shard: { index, count } }, table, {
+          allowlistOnly: true,
+          allowlist: syntheticAllowlist,
+        });
+        slices.push(picked.map(s => s.moduleId));
+      }
+      expectExactCover(slices, syntheticAllowlist);
+    }
   });
 
-  it('fails closed when the allowlist file is missing, empty, malformed, or omits a collected spec', () => {
+  it('accepts a fully migrated empty allowlist but fails closed when the file is missing, malformed, or omits a collected spec', () => {
     const dir = mkdtempSync(join(tmpdir(), 'duration-allowlist-'));
     tempDirs.push(dir);
     expect(() => loadVitestOnlyAllowlist(join(dir, 'missing.json'))).toThrow(/failed to read/);
 
+    const emptyPath = join(dir, 'empty.json');
+    writeFileSync(emptyPath, '[]', 'utf8');
+    expect(loadVitestOnlyAllowlist(emptyPath)).toEqual([]);
+    expect(filterSpecsToAllowlist([spec('test/a.test.ts')], ROOT, [])).toEqual([]);
+
     for (const [name, content] of [
-      ['empty.json', '[]'],
       ['not-array.json', '{}'],
       ['bad-json.json', '{'],
       ['dup.json', '["test/a.test.ts","test/a.test.ts"]'],
@@ -243,6 +313,7 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   });
 
   it('sorts sharded specs heaviest-first by recorded duration while preserving project order', () => {
+    const allowlist = loadVitestOnlyAllowlist();
     const ordered = sortSpecsByRecordedDuration(
       [
         spec('test/fast.test.ts', 'unit'),
@@ -263,9 +334,22 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
       join(ROOT, 'test/fast.test.ts'),
     ]);
 
-    const allowSpecs = allowlist.map(file => spec(file));
+    // Once the real allowlist is empty, keep exercising the same non-empty
+    // duration-ordering behavior with recorded unit files instead of reducing
+    // these assertions to a vacuous empty-array check.
+    const sortingFiles = allowlist.length > 0
+      ? allowlist
+      : Object.keys(table.files).filter(file => files.includes(file)).slice(0, 10);
+    expect(sortingFiles.length).toBeGreaterThan(0);
+    const allowSpecs = sortingFiles.map(file => spec(file));
     const sortedAllow = sortSpecsByRecordedDuration(allowSpecs, ROOT, table);
-    expect(sortedAllow[0]!.moduleId).toBe(join(ROOT, 'test/retired-runtime-worker-exit.integration.test.ts'));
+    // Timings keys are POSIX-style; normalize `relative()` on Windows or every
+    // lookup misses and the monotonic assertion below degenerates to all-zero.
+    const durations = sortedAllow.map(item => table.files[relative(ROOT, item.moduleId).split(sep).join('/')] ?? 0);
+    expect(durations).toHaveLength(sortingFiles.length);
+    expect(durations.every(value => value > 0)).toBe(true);
+    expect(durations).toEqual([...durations].sort((a, b) => b - a));
+    expect(durations[0]).toBe(Math.max(...durations));
   });
 });
 

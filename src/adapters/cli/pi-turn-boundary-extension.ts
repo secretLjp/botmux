@@ -68,7 +68,12 @@ export const PI_SUBMIT_READY_NONCE_ENV = 'BOTMUX_PI_SUBMIT_READY_NONCE';
 /** `kind` of the transient OSC 7501 startup proof; never a turn-idle report. */
 export const PI_SUBMIT_READY_KIND = 'botmux-submit-ready';
 
+/** Env carrying the per-session path where Pi publishes its active session id/file
+ *  on `session_start` (startup, /new, /resume, /fork, /clone, /import, /reload). */
+export const PI_SESSION_STATE_FILE_ENV = 'BOTMUX_PI_SESSION_STATE_FILE';
+
 let submitReadyEmitted = false;
+let sessionStateSeq = 0;
 
 /** Emit the native session_start proof once per process (see the .mjs twin). */
 function emitSubmitReady(): void {
@@ -88,28 +93,179 @@ export interface PiInputQueuedEntryData {
   behavior: 'steer' | 'followUp';
 }
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+
+function writeSessionState(
+  event: { reason?: string } | undefined,
+  ctx?: { sessionManager?: {
+    getSessionId?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
+  } },
+): void {
+  const stateFile = process.env[PI_SESSION_STATE_FILE_ENV];
+  if (!stateFile) return;
+  try {
+    const manager = ctx?.sessionManager;
+    const sessionFile = typeof manager?.getSessionFile === 'function' ? manager.getSessionFile() : undefined;
+    let sessionId = typeof manager?.getSessionId === 'function' ? manager.getSessionId() : undefined;
+    if ((!sessionId || typeof sessionId !== 'string') && typeof sessionFile === 'string') {
+      const match = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(sessionFile);
+      if (match) sessionId = match[1];
+    }
+    if (!sessionId || typeof sessionId !== 'string') return;
+    const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    // Captured before our declaration marker and before any later user turn:
+    // an exact resumed-history boundary for a worker that attaches late.
+    let sessionFileOffset: number | undefined;
+    if (sessionFile) {
+      try { sessionFileOffset = statSync(sessionFile).size; } catch { /* lazy new session */ }
+    }
+    const payload = JSON.stringify({
+      sessionId,
+      ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
+      ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+      ...(reason ? { reason } : {}),
+      updatedAtMs: Date.now(),
+    });
+    const tmp = `${stateFile}.${process.pid}.${++sessionStateSeq}.tmp`;
+    writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      renameSync(tmp, stateFile);
+    } catch {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      writeFileSync(stateFile, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch { /* never break Pi session lifecycle */ }
+}
 
 export interface PiTurnBoundaryEntryData {
   /** Stop reason of the final assistant message in the settled turn, or null
    *  when the run produced no assistant message at all. */
   lastStopReason: string | null;
+  /** Opening user message entry id of the settled turn, when available from
+   *  Pi's session manager. Preserved across mid-turn retries, steer, and
+   *  follow-up continuations. */
+  nativeTurnId?: string;
+}
+
+interface PiStructuredSystemPromptOptions {
+  sections: Record<string, string>;
+  forceSystemPrompt?: unknown;
+  [key: string]: unknown;
+}
+
+interface PiBeforeAgentStartEvent {
+  systemPrompt?: string | string[];
+  systemPromptOptions?: unknown;
+}
+
+function hasStructuredSystemPromptSections(opts: unknown): opts is PiStructuredSystemPromptOptions {
+  if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) return false;
+  const sections = (opts as { sections?: unknown }).sections;
+  return sections !== null && typeof sections === 'object' && !Array.isArray(sections);
+}
+
+function appendPromptToForcedSystemPrompt(
+  forced: unknown,
+  prompt: string,
+): unknown {
+  if (typeof forced === 'string') {
+    if (forced.includes(prompt)) return forced;
+    return forced ? `${forced}\n\n${prompt}` : prompt;
+  }
+  if (Array.isArray(forced)) {
+    if (forced.some(item => typeof item === 'string' && item.includes(prompt))) return forced;
+    return [...forced, prompt];
+  }
+  return forced;
+}
+
+interface PiSessionEntryLike {
+  type?: string;
+  id?: unknown;
+  customType?: unknown;
+  message?: { role?: unknown };
+}
+
+interface PiSessionContextLike {
+  sessionManager?: {
+    getSessionId?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
+    getEntries?: () => readonly PiSessionEntryLike[];
+    getBranch?: () => readonly PiSessionEntryLike[];
+  };
 }
 
 interface PiTurnBoundaryExtensionApi {
   on(event: 'session_start', handler: (
     event: { reason?: string } | undefined,
-    ctx?: { sessionManager?: {
-      getSessionFile?: () => string | undefined;
-      getEntries?: () => readonly { type: string }[];
-    } },
+    ctx?: PiSessionContextLike,
   ) => void): void;
   setThinkingLevel?(level: string): void;
-  on(event: 'agent_end', handler: (event: unknown) => void): void;
-  on(event: 'agent_settled', handler: (event: unknown) => void): void;
-  on(event: 'before_agent_start', handler: (event: unknown) => { systemPrompt?: string | string[] } | void | Promise<{ systemPrompt?: string | string[] } | void>): void;
+  on(event: 'agent_end', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
+  on(event: 'agent_settled', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
+  on(event: 'before_agent_start', handler: (event: PiBeforeAgentStartEvent | undefined) => { systemPrompt?: string | string[] } | void | Promise<{ systemPrompt?: string | string[] } | void>): void;
   on(event: 'input', handler: (event: unknown) => void): void;
   appendEntry(customType: string, data?: unknown): void;
+}
+
+function readSessionEntries(ctx?: PiSessionContextLike): readonly PiSessionEntryLike[] | undefined {
+  try {
+    const manager = ctx?.sessionManager;
+    const branch = typeof manager?.getBranch === 'function' ? manager.getBranch() : undefined;
+    if (Array.isArray(branch)) return branch;
+    const entries = typeof manager?.getEntries === 'function' ? manager.getEntries() : undefined;
+    return Array.isArray(entries) ? entries : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotEntryBaseline(ctx?: PiSessionContextLike): { count: number; lastId?: string } {
+  const entries = readSessionEntries(ctx);
+  if (!entries) return { count: 0, lastId: undefined };
+  const last = entries[entries.length - 1];
+  const lastId = typeof last?.id === 'string' && last.id.trim() ? last.id.trim() : undefined;
+  return { count: entries.length, lastId };
+}
+
+function findTurnOpeningUserEntryId(
+  ctx: PiSessionContextLike | undefined,
+  baseline: { count: number; lastId?: string },
+): string | undefined {
+  const entries = readSessionEntries(ctx);
+  if (!entries || entries.length === 0) return undefined;
+  let lastBoundaryIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type === 'custom' && entry.customType === PI_TURN_BOUNDARY_CUSTOM_TYPE) {
+      lastBoundaryIdx = i;
+      break;
+    }
+  }
+  let baselineStart = 0;
+  if (baseline.lastId) {
+    let foundBaseline = false;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]?.id === baseline.lastId) {
+        baselineStart = i + 1;
+        foundBaseline = true;
+        break;
+      }
+    }
+    if (!foundBaseline) return undefined;
+  } else if (baseline.count > 0 && baseline.count <= entries.length) {
+    baselineStart = baseline.count;
+  } else if (baseline.count > entries.length) {
+    return undefined;
+  }
+  const startIdx = lastBoundaryIdx >= 0 ? Math.max(lastBoundaryIdx + 1, baselineStart) : baselineStart;
+  for (let i = startIdx; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry?.type !== 'message' || entry.message?.role !== 'user') continue;
+    if (typeof entry.id === 'string' && entry.id.trim()) return entry.id.trim();
+  }
+  return undefined;
 }
 
 /** Last assistant message's stopReason within one agent run, or undefined when
@@ -128,6 +284,15 @@ export function lastAssistantStopReason(event: unknown): string | undefined {
 }
 
 export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryExtensionApi): void {
+  // Tracks the most recent agent run. Pi emits one `agent_end` per ATTEMPT
+  // (retries included) and a single `agent_settled` once the turn is really
+  // over, so the value standing at settle time is the outcome that decides
+  // whether this turn failed. Reset after each settle so a later turn can
+  // never inherit a previous turn's verdict.
+  let lastStopReason: string | undefined;
+  let turnOpeningUserEntryId: string | undefined;
+  let entryBaseline: { count: number; lastId?: string } = { count: 0, lastId: undefined };
+
   // Announce presence before any turn can run. The reader uses the first
   // marker as proof that boundaries are coming, and until it sees one it must
   // fall back to weaker heuristics (releasing a held error on the next user
@@ -136,7 +301,10 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
   // a new turn. `lastStopReason: null` carries no verdict — it only says
   // "the extension is live here".
   pi.on('session_start', (event, ctx) => {
+    lastStopReason = undefined;
+    turnOpeningUserEntryId = undefined;
     emitSubmitReady();
+    writeSessionState(event, ctx);
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     delete process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     if (fallbackThinking && (event?.reason === undefined || event.reason === 'startup')) {
@@ -157,26 +325,31 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
       const data: PiTurnBoundaryEntryData = { lastStopReason: null };
       pi.appendEntry(PI_TURN_BOUNDARY_CUSTOM_TYPE, data);
     } catch { /* see the agent_settled handler */ }
+    entryBaseline = snapshotEntryBaseline(ctx);
   });
 
-  // Tracks the most recent agent run. Pi emits one `agent_end` per ATTEMPT
-  // (retries included) and a single `agent_settled` once the turn is really
-  // over, so the value standing at settle time is the outcome that decides
-  // whether this turn failed. Reset after each settle so a later turn can
-  // never inherit a previous turn's verdict.
-  let lastStopReason: string | undefined;
-
-  pi.on('agent_end', (event) => {
+  pi.on('agent_end', (event, ctx) => {
     const stopReason = lastAssistantStopReason(event);
     // An agent run with no assistant message leaves the previous attempt's
     // reason standing: that is the retry shape (attempt N errored, attempt N+1
     // produced nothing yet), and forgetting it would lose the failure.
     if (stopReason !== undefined) lastStopReason = stopReason;
+    if (turnOpeningUserEntryId === undefined) {
+      turnOpeningUserEntryId = findTurnOpeningUserEntryId(ctx, entryBaseline);
+    }
   });
 
-  pi.on('agent_settled', () => {
-    const data: PiTurnBoundaryEntryData = { lastStopReason: lastStopReason ?? null };
+  pi.on('agent_settled', (_event, ctx) => {
+    if (turnOpeningUserEntryId === undefined) {
+      turnOpeningUserEntryId = findTurnOpeningUserEntryId(ctx, entryBaseline);
+    }
+    const nativeTurnId = turnOpeningUserEntryId;
+    const data: PiTurnBoundaryEntryData = {
+      lastStopReason: lastStopReason ?? null,
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+    };
     lastStopReason = undefined;
+    turnOpeningUserEntryId = undefined;
     try {
       pi.appendEntry(PI_TURN_BOUNDARY_CUSTOM_TYPE, data);
     } catch {
@@ -184,6 +357,7 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
       // degrades to the reader's timeout backstop, which is the same state as
       // an extension that failed to load at all.
     }
+    entryBaseline = snapshotEntryBaseline(ctx);
   });
 
   // `streamingBehavior` is set only when Pi is busy and will hold the input;
@@ -207,7 +381,12 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
   // project/user APPEND_SYSTEM.md auto-discovery, respects interactive session
   // trust decisions and project_trust extensions, while injecting the session's
   // Botmux system prompt into every turn.
-  pi.on('before_agent_start', (event: unknown) => {
+  //
+  // Pi 1.10+ builds the system prompt from structured `systemPromptOptions.sections`.
+  // Returning `{ systemPrompt }` locks `forceSystemPrompt` and discards sections
+  // added by other extensions (e.g. built-in `codemode`). Older `pi-mono` also
+  // passes `systemPromptOptions` without `sections` and only honors the return value.
+  pi.on('before_agent_start', (event) => {
     let prompt = process.env.BOTMUX_APPEND_SYSTEM_PROMPT;
     const promptFile = process.env.BOTMUX_APPEND_SYSTEM_PROMPT_FILE;
     if (!prompt && promptFile && existsSync(promptFile)) {
@@ -218,7 +397,15 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
       }
     }
     if (!prompt) return;
-    const current = (event as { systemPrompt?: string | string[] } | undefined)?.systemPrompt;
+    const opts = event?.systemPromptOptions;
+    if (hasStructuredSystemPromptSections(opts)) {
+      opts.sections.botmux = prompt;
+      if (opts.forceSystemPrompt != null) {
+        opts.forceSystemPrompt = appendPromptToForcedSystemPrompt(opts.forceSystemPrompt, prompt);
+      }
+      return;
+    }
+    const current = event?.systemPrompt;
     if (Array.isArray(current)) {
       return {
         systemPrompt: [...current, prompt],

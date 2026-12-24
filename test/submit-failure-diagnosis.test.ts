@@ -6,6 +6,7 @@ import {
   diagnoseBackendSubmitFailure,
   SUBMIT_FAILURE_ACTIVE_WINDOW_MS,
   shouldWaitThroughBusyTurn,
+  programStatusRulesOutPtyActivity,
 } from '../src/services/submit-failure-diagnosis.js';
 import { messages as enMessages } from '../src/i18n/en.js';
 import { messages as zhMessages } from '../src/i18n/zh.js';
@@ -593,10 +594,11 @@ describe('shouldWaitThroughBusyTurn', () => {
     ].join('\n');
     expect(claudeComposerHoldsInput(scrolledScreen, fullHookOpening)).toBe(true);
 
-    // Plain single-line bare hook draft (no XML tags) + ZWJ/ZWSP sanitization match.
+    // Plain single-line bare hook draft (no XML tags) + the complete invisible
+    // character class Claude removes, including U+2060–U+2064.
     const zwsp = String.fromCharCode(0x200B);
     const zwj = String.fromCharCode(0x200D);
-    const bareHookInput = `${zwsp}👨${zwj}👩 排查登录接口超时`;
+    const bareHookInput = `${zwsp}👨${zwj}👩 排查\u2061登录\u2062接口\u2063超时\u2064`;
     const plainScreen = [
       rule,
       '❯ 👨👩 排查登录接口超时',
@@ -611,5 +613,38 @@ describe('shouldWaitThroughBusyTurn', () => {
     });
     expect(bareDiag.reason).toBe('draft_parked');
     expect(bareDiag.matched).toBe('draft_parked:claude_composer_input');
+  });
+});
+
+describe('programStatusRulesOutPtyActivity', () => {
+  const write = 1_000_000;
+  const base = {
+    provesSubmitStart: true,
+    reportedThisSpawn: true,
+    heldBusyNow: false,
+    lastBusyAtMs: write - 60_000,
+    sinceMs: write,
+  };
+
+  it('rules out repaint activity when no busy report followed the write (2026-12-14 swallowed paste)', () => {
+    expect(programStatusRulesOutPtyActivity(base)).toBe(true);
+    // The diagnosis then has no activity to report: the input is unconfirmed, not "still running".
+    expect(diagnoseSubmitFailure({
+      lastActivityAtMs: programStatusRulesOutPtyActivity(base) ? 0 : write + 30_000,
+      nowMs: write + 35_000,
+    }).reason).toBe('unknown');
+  });
+
+  it('keeps activity evidence once the CLI reported busy after the write', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, lastBusyAtMs: write + 200 })).toBe(false);
+  });
+
+  it('keeps activity evidence while a busy report from before the write is still held (type-ahead)', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, heldBusyNow: true })).toBe(false);
+  });
+
+  it('changes nothing for CLIs without the capability or before any report this spawn', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, provesSubmitStart: false })).toBe(false);
+    expect(programStatusRulesOutPtyActivity({ ...base, reportedThisSpawn: false, lastBusyAtMs: 0 })).toBe(false);
   });
 });

@@ -5,7 +5,7 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -438,6 +438,19 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.assistantGroupChat).not.toBe(true);
   });
 
+  it('sessionHistoryLinkInCard: the /botconfig catalog accepts the card workbench switch', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('sessionHistoryLinkInCard');
+    expect(spec).toMatchObject({ key: 'sessionHistoryLinkInCard', kind: 'boolean', effect: 'immediate' });
+    expect(spec?.clearable).toBe(false);
+    expect((await store.applyConfigField('app_default', spec!, true)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.sessionHistoryLinkInCard).toBe(true);
+    expect(readConfig().sessionHistoryLinkInCard).toBe(true);
+    expect((await store.applyConfigField('app_default', spec!, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.sessionHistoryLinkInCard).toBeUndefined();
+    expect(readConfig().sessionHistoryLinkInCard).toBeUndefined();
+  });
+
   it('publishes recap revocation to live config before a queued card settlement', async () => {
     const { registry, store, awaySummaryFocusRevocation } = await loaded({ replyCardRecap: true });
     const { noteRecapCard, noteRecapTurnStarted } = await import('../src/core/turn-recap-state.js');
@@ -469,6 +482,28 @@ describe('bot-config store', () => {
     } finally {
       dispose();
     }
+  });
+
+  it.each([
+    ['sandbox', { sandbox: 'oncall' }],
+    ['credential source', { credentialsSourceDir: '/accounts/b' }],
+    ['legacy credential source without cliId', { cliId: undefined, credentialsSourceDir: '/accounts/b' }],
+  ])('shows and persists the isolated recap opt-in through /config (%s)', async (_name, isolation) => {
+    const { registry, store } = await loaded(isolation);
+    const spec = store.findConfigField('replyCardRecap')!;
+    const shown = () => store.getConfigCardData('app_default', [])?.booleans
+      .find((row: { key: string; on: boolean }) => row.key === 'replyCardRecap')?.on;
+    expect(shown()).toBe(false);
+
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(true);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(true);
+    expect(shown()).toBe(true);
+
+    expect(await store.applyConfigField('app_default', spec, false)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(false);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(false);
+    expect(shown()).toBe(false);
   });
 
   it('checks a picker model snapshot inside the file lock before writing effort', async () => {
@@ -725,6 +760,35 @@ describe('bot-config store', () => {
     expect(() => registry.loadBotConfigs()).not.toThrow();
   });
 
+  it('publishes the complete CLI selection to a registry replaced during rename', async () => {
+    const runtime = { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' } as const;
+    const { registry, store } = await loaded({
+      cliId: 'codex', cliRuntime: { ...runtime, update: { provider: 'none' } }, cliPathOverride: runtime.executable,
+    });
+    const oldConfig = registry.getBot('app_default').config;
+    const actualRename = fsp.rename;
+    let replacedByReload = false;
+    const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (!replacedByReload && String(newPath) === configPath) {
+        registry.loadBotConfigs().forEach((cfg: any) => registry.registerBot(cfg));
+        replacedByReload = registry.getBot('app_default').config !== oldConfig;
+      }
+      return actualRename(oldPath, newPath);
+    });
+    try {
+      expect(await store.applyConfigField('app_default', store.findConfigField('cli')!, 'kimi'))
+        .toMatchObject({ ok: true });
+    } finally {
+      renameSpy.mockRestore();
+    }
+    expect(replacedByReload).toBe(true);
+    expect(readConfig()).toMatchObject({ cliId: 'kimi' });
+    const live = registry.getBot('app_default').config;
+    expect(live).toMatchObject({ cliId: 'kimi' });
+    expect(live.cliRuntime).toBeUndefined();
+    expect(live.cliPathOverride).toBeUndefined();
+  });
+
   it.each([
     ['codex', { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' }],
     ['kimi', { id: 'codem', displayName: 'CodeM', executable: '/opt/bin/codem-wrapper' }],
@@ -902,7 +966,7 @@ describe('bot-config store', () => {
   });
 
   it.each([undefined, 'reject', 'trusted-egress'])('network policy with proxyMode %s persists atomically; clear restores legacy network', async proxyMode => {
-    const { registry, store } = await loaded({ sandbox: true, backendType: 'pty', sandboxNetwork: false });
+    const { registry, store } = await loaded({ sandbox: true, backendType: 'tmux', sandboxNetwork: false });
     const spec = store.findConfigField('sandboxNetworkPolicy')!;
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, ...(proxyMode !== undefined ? { proxyMode } : {}) };
     expect(store.coerceConfigValue(spec, JSON.stringify(policy))).toMatchObject({ ok: true, value: policy });
@@ -916,8 +980,8 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, policy)).ok).toBe(true);
     expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     expect(registry.getBot('app_default').config.sandboxNetworkPolicy).toEqual(policy);
-    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'tmux')).toMatchObject({ ok: false });
-    expect(readConfig().backendType).toBe('pty');
+    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'riff')).toMatchObject({ ok: false });
+    expect(readConfig().backendType).toBe('tmux');
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     expect(readConfig().sandboxNetwork).toBe(false);
@@ -925,13 +989,12 @@ describe('bot-config store', () => {
 
   it.runIf(process.platform === 'linux')('judges a network policy on the backend new sessions launch on (daemon default when not overridden)', async () => {
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
-    // No override: new sessions run on the daemon default (tmux), where the
-    // worker refuses the policy. Saving must not report success.
+    // No override: new sessions run on the daemon default (tmux), which supports
+    // the controlled oncall launch wrapper just like hc.
     {
       const { store } = await loaded({ sandbox: true });
-      const result = await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy);
-      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('tmux 后端') });
-      expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
+      expect((await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy)).ok).toBe(true);
+      expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     }
     process.env.BACKEND_TYPE = 'pty';
     try {
@@ -954,7 +1017,7 @@ describe('bot-config store', () => {
       expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     }
     // A local CLI on a daemon whose default backend is remote is paired back
-    // onto pty, so the policy is valid and saving succeeds.
+    // onto the local tmux default, so the policy is valid and saving succeeds.
     process.env.BACKEND_TYPE = 'riff';
     try {
       const { store } = await loaded({ sandbox: true, cliId: 'claude-code' });
@@ -1169,6 +1232,28 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig().codexCapacityRecovery).toBeUndefined();
     expect(registry.getBot('app_default').config.codexCapacityRecovery).toBeUndefined();
+  });
+
+  it('exposes listener-only transient recovery to botconfig and configuration snapshots', async () => {
+    const { registry, store } = await loaded({ cliId: 'codex' });
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
+    const spec = store.findConfigField('codexListenerTransientRecovery')!;
+    expect(spec).toMatchObject({ kind: 'boolean', effect: 'immediate', clearable: true });
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'off', effect: 'immediate' }]) });
+    expect(store.coerceConfigValue(spec, 'on')).toEqual({ ok: true, value: true });
+    expect(store.coerceConfigValue(spec, 'off')).toEqual({ ok: true, value: false });
+    expect(store.coerceConfigValue(spec, 'sometimes').ok).toBe(false);
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBe(true);
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'on', effect: 'immediate' }]) });
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).not.toBe(true);
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBeUndefined();
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
   });
 
   it('defaults the delivered-final failure-notice opt-in off and round-trips only an explicit true', async () => {
@@ -1830,6 +1915,222 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.env).toBeUndefined();
   });
 
+  it('does not let a stale reasoningEffort post-lock write resurrect after a newer model cleanup', async () => {
+    // P2-1 overlap regression: an older reasoningEffort write whose post-lock
+    // continuation is delayed until after a newer model switch has cleared the
+    // disk effort must not assign the stale level back into live memory. The
+    // memory publication is owned by onCommitted in commit order.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'low' });
+    const appId = 'app_default';
+    const effortSpec = store.findConfigField('reasoningEffort')!;
+    const modelSpec = store.findConfigField('model')!;
+
+    // `node:fs` 的 promises 对象与 file-lock 使用的 node:fs/promises 是同一实现，
+    // 且作为 CJS 互操作对象其属性可被 spy 替换（ESM 命名空间本身不可配置）。
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseOldRelease: () => void = () => {};
+    const oldReleaseHeld = new Promise<void>(resolve => { releaseOldRelease = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest); // perform the real release so the newer write can acquire
+        await oldReleaseHeld;            // pause the older request's post-lock continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const oldWrite = store.applyConfigField(appId, effortSpec, 'medium');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+
+      const newWrite = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+      expect(newWrite.ok).toBe(true);
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+
+      releaseOldRelease();
+      await oldWrite;
+
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseOldRelease();
+    }
+  });
+
+  it('keeps a restorable legacy effort when rewriting the same Antigravity tier model', async () => {
+    // R2-P2-3: a same-value model/CLI rewrite is not a real switch; the verified
+    // low/medium/high legacy level on a tier id must survive so a later switch to
+    // a base model can restore it.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    const appId = 'app_default';
+    const modelSpec = store.findConfigField('model')!;
+    const cliSpec = store.findConfigField('cli')!;
+
+    const sameModel = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+    expect(sameModel.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+
+    // Re-selecting the same CLI via the cli field must also preserve it.
+    const sameCli = await store.applyConfigField(appId, cliSpec, 'antigravity');
+    expect(sameCli.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    // Runtime memory stays filtered (tier encodes the level), disk keeps it.
+    expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('treats a case-only Antigravity model rewrite as the same tier and keeps legacy effort', async () => {
+    // R4-P2-2: Antigravity ids match case-insensitively; Gemini-4-Neon-High and
+    // gemini-4-neon-high are the same tier, so the restorable effort must survive.
+    const { store } = await loaded({ cliId: 'antigravity', model: 'Gemini-4-Neon-High', reasoningEffort: 'high' });
+    const modelSpec = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', modelSpec, 'gemini-4-neon-high');
+    expect(r.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+
+  it('purges a permanently illegal Antigravity level on an unchanged base-model rewrite', async () => {
+    const { store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'ultra' });
+    const modelSpec = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', modelSpec, 'gemini-4-neon');
+    expect(r.ok).toBe(true);
+    expect(readConfig().reasoningEffort).toBeUndefined();
+  });
+
+  it('does not let a delayed tier-switch model/effort write overwrite a newer base+high commit', async () => {
+    // R2-P2-1 reverse interleaving: A switches base+high -> tier (clears effort)
+    // and its post-lock continuation is held after the real lock release. B then
+    // switches back to base and C writes high. Releasing A must not roll live
+    // memory back to tier+undefined even though disk is base+high.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' });
+    const appId = 'app_default';
+    const modelSpec = store.findConfigField('model')!;
+    const effortSpec = store.findConfigField('reasoningEffort')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aTier = store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high' });
+      expect(readConfig().reasoningEffort).toBeUndefined();
+
+      const bBase = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon');
+      expect(bBase.ok).toBe(true);
+      const cHigh = await store.applyConfigField(appId, effortSpec, 'high');
+      expect(cHigh.ok).toBe(true);
+
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(registry.getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+
+      releaseA();
+      await aTier;
+
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(registry.getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
+  it('does not let a delayed modelBackendVariant value write overwrite a newer value commit', async () => {
+    // R3-P2-1 value->value: A writes max and is held after its real lock release;
+    // B writes standard; releasing A must not roll live memory back to max.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aMax = store.applyConfigField(appId, variantSpec, 'max');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aMax;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
+  it('does not let a delayed modelBackendVariant clear overwrite a newer value commit', async () => {
+    // R3-P2-1 clear->value: A clears the variant and is held; B writes standard;
+    // releasing A must not clear the newer live value.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aClear = store.applyConfigField(appId, variantSpec, null);
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      expect(readConfig().modelBackendVariant).toBeUndefined();
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aClear;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
   it('rejects reserved env keys (BOTMUX_*/GROK_HOME/CODEX_HOME) instead of silent drop', async () => {
     const { store } = await loaded();
     const spec = store.findConfigField('env')!;
@@ -1971,6 +2272,21 @@ describe('bot-config store', () => {
     expect(r3.ok).toBe(true);
     if (r3.ok) expect(r3.newText).toBe('on');
     expect(readConfig().cotEnabled).toBeUndefined();
+  });
+
+  it('switches Codex App progress detail without changing existing tool visibility preferences', async () => {
+    const { registry, store } = await loaded({ thinkingCardToolResult: false, replyCardShowTools: false });
+    const spec = store.findConfigField('codexAppProgress')!;
+    expect(store.coerceConfigValue(spec, 'verbose').ok).toBe(false);
+    expect(store.coerceConfigValue(spec, 'compact')).toMatchObject({ ok: true, value: 'compact' });
+    expect(await store.applyConfigField('app_default', spec, 'detailed')).toMatchObject({ ok: true, oldText: 'compact' });
+    expect(readConfig()).toMatchObject({ codexAppProgress: 'detailed', thinkingCardToolResult: false, replyCardShowTools: false });
+    expect(registry.getBot('app_default').config.codexAppProgress).toBe('detailed');
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBe('detailed');
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true, newText: 'compact' });
+    expect(readConfig().codexAppProgress).toBeUndefined();
+    writeConfig({ codexAppProgress: 'invalid' });
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
   });
 
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {
@@ -2707,6 +3023,24 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', sandbox: 'oncall' });
   });
 
+  it('accepts scratch for a zero-injection Doubao Bot using global ACP', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    try {
+      const { registry } = await loaded({ cliId: 'doubao', promptInjection: 'none' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      expect(await sandboxStore.updateBotSandboxMode('app_default', 'scratch')).toMatchObject({ ok: true, sandbox: 'scratch' });
+      expect(readConfig().sandbox).toBe('scratch');
+      expect(registry.getBot('app_default').config.sandbox).toBe('scratch');
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
   it('repair exit: a stored zero-injection cursor+scratch entry can leave scratch', async () => {
     await loaded({ cliId: 'cursor', promptInjection: 'none', sandbox: 'scratch' });
     const sandboxStore = await import('../src/services/sandbox-store.js');
@@ -2743,6 +3077,14 @@ describe('bot-config store', () => {
     expect(readConfig().replyDelivery).toBeUndefined();
   });
 
+  it.each(['opencode', 'opencode2'])('rejects %s transcript under oncall when the bot moves XDG_DATA_HOME outside the host mount', async cliId => {
+    const { store } = await loaded({ cliId, sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
+    const spec = store.findConfigField('replyDelivery')!;
+    const r = await store.applyConfigField('app_default', spec, 'transcript');
+    expect(r).toMatchObject({ ok: false, reason: 'reply_delivery_unsupported' });
+    expect(readConfig().replyDelivery).toBeUndefined();
+  });
+
   it('accepts replyDelivery=transcript for doubao under oncall (authPaths directory bind keeps the host path readable)', async () => {
     const { store } = await loaded({ cliId: 'doubao', sandbox: 'oncall' });
     const spec = store.findConfigField('replyDelivery')!;
@@ -2752,24 +3094,24 @@ describe('bot-config store', () => {
   });
 
   it('#2828 P2: legacy entry with persisted transcript on a non-capture CLI (no scratch) is not locked — editing an unrelated field succeeds', async () => {
-    // 可达形状：claude-code+transcript 切 cliId 到 opencode（invariant master 历来放行，
-    // 运行时回落 send）。窄化前的判据会把该 bot 的任何字段编辑锁死在
-    // reply_delivery_unsupported；现在改 model/name 等无关字段必须成功。
-    const { store } = await loaded({ cliId: 'opencode', replyDelivery: 'transcript', model: 'old' });
+    // 可达形状：claude-code+transcript 切 cliId 到无普通转写采集的 antigravity
+    //（invariant master 历来放行，运行时回落 send）。窄化前的判据会把该 bot 的
+    // 任何字段编辑锁死在 reply_delivery_unsupported；现在改 model/name 等无关字段必须成功。
+    const { store } = await loaded({ cliId: 'antigravity', replyDelivery: 'transcript', model: 'old' });
     const r = await store.applyConfigField('app_default', store.findConfigField('model')!, 'new-model');
     expect(r.ok).toBe(true);
-    expect(readConfig()).toMatchObject({ cliId: 'opencode', replyDelivery: 'transcript', model: 'new-model' });
+    expect(readConfig()).toMatchObject({ cliId: 'antigravity', replyDelivery: 'transcript', model: 'new-model' });
 
     // 直接写 transcript 到不支持的 CLI 仍被写入门禁拒绝（master 既有行为，不在本次放宽面）。
     const reject = await store.applyConfigField('app_default', store.findConfigField('replyDelivery')!, 'transcript');
     expect(reject).toMatchObject({ ok: false, reason: 'reply_delivery_unsupported' });
 
-    // 该 entry 切 scratch 也不锁：opencode「从来没有」转写采集，scratch 下显式
-    // transcript 只是运行时回落 send（不静默）。锁它会误伤存量 bots.json。
+    // 该存量 entry 切 scratch 也不锁：普通 antigravity 的显式 transcript 只是
+    // 运行时回落 send。锁它会误伤存量 bots.json。
     const sandboxStore = await import('../src/services/sandbox-store.js');
     const sr = await sandboxStore.updateBotSandboxMode('app_default', 'scratch');
     expect(sr.ok).toBe(true);
-    expect(readConfig()).toMatchObject({ cliId: 'opencode', sandbox: 'scratch', replyDelivery: 'transcript' });
+    expect(readConfig()).toMatchObject({ cliId: 'antigravity', sandbox: 'scratch', replyDelivery: 'transcript' });
   });
 
   it('#2828 P3: codex+scratch+transcript switching cliId to a never-capture CLI stays allowed (master-reachable legacy shape), to doubao/cursor stays rejected', async () => {
@@ -2968,6 +3310,19 @@ describe('bot-config store', () => {
     expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
     expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBeUndefined();
     expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+  });
+
+  it('stores the sessionKeyProof opt-in, applies it at once, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('sessionkeyproof')!;
+    expect(spec.configKey).toBe('sessionKeyProof');
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'sessionKeyProof')?.on).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().sessionKeyProof).toBe(true);
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBe(true);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('sessionKeyProof');
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBeUndefined();
   });
 
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {

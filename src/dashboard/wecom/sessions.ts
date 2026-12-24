@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
+import { compactText } from '../../core/session-message-preview.js';
 import { fleetProcessIdentityRuntime, type FleetProcessIdentityRuntime } from '../../core/fleet-process-identity.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
@@ -10,7 +11,7 @@ import {
   type NativeGatewaySourceIdentity,
 } from '../../core/native-gateway-contract.js';
 import { openDatabaseSyncOrThrow } from '../../services/sqlite-compat.js';
-import { requestWecomSessionControl } from './gateway-control-client.js';
+import { requestWecomSchedule, requestWecomSessionControl } from './gateway-control-client.js';
 import { createDaemonClient } from '../daemon-internal-client.js';
 import type { NativeTerminalRequest, NativeTerminalTarget } from './terminal-access.js';
 import { parseWecomConfig, type WecomConfig } from '../../im/wecom/config/config.js';
@@ -18,6 +19,11 @@ import { readWecomConfigPaths, wecomConfigId, wecomRoot } from '../../im/wecom/c
 import { inspectWecomProcess, isFreshWecomRuntime, readWecomRuntime, wecomBotRoot } from '../../im/wecom/config/runtime.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  wecomScheduleConnectionId,
+  type WecomGatewayTarget,
+  type WecomScheduleBot,
+  type WecomScheduleRequest,
+  type WecomScheduleResult,
   type WecomSessionOperation,
   type WecomTerminalAuthorization,
 } from '../../im/wecom/contract/gateway-control.js';
@@ -121,35 +127,88 @@ export class WecomDashboardSessions {
     this.runtime = options.runtime ?? fleetProcessIdentityRuntime;
     this.now = options.now ?? Date.now;
   }
-  /** Read-only readiness proof; never opens another platform socket. */
-  async coreReady(id: string): Promise<boolean> {
-    try {
-      const file = readWecomConfigPaths(this.root).find(path => wecomConfigId(path) === id);
-      if (!file) {
-        return false;
+  /** A schedule does not need an active conversation or a persisted bridge task. */
+  private managedScopes(onlyId?: string): Scope[] {
+    return readWecomConfigPaths(this.root).flatMap(file => {
+      const id = wecomConfigId(file);
+      if (onlyId !== undefined && id !== onlyId) return [];
+      try {
+        const snapshot = readFileSync(file, 'utf8');
+        const config = parseWecomConfig(JSON.parse(snapshot));
+        if (!config.managedCore) return [];
+        return [{ file, id, config, coreIdentity: wecomCoreIdentity(config), tasks: [], locks: {}, snapshot }];
+      } catch {
+        return [];
       }
-      const snapshot = readFileSync(file, 'utf8');
-      const config = parseWecomConfig(JSON.parse(snapshot));
+    });
+  }
+
+  /** Return the exact gateway we proved ready, without opening another platform socket. */
+  async readyGateway(id: string): Promise<WecomGatewayTarget | undefined> {
+    const scope = this.managedScopes(id)[0];
+    const ready = scope && await this.readyTarget(scope);
+    if (!ready) return;
+    const { port, instanceId, coreIdentity } = ready;
+    return { port, instanceId, coreIdentity };
+  }
+
+  private async readyTarget(scope: Scope): Promise<(WecomGatewayTarget & { expectedCoreBootId: string }) | undefined> {
+    try {
+      const { file, id, config, snapshot } = scope;
       if (!config.managedCore) {
-        return false;
+        return;
       }
       const record = readWecomRuntime(config.botId, this.root);
-      if (record?.phase !== 'running' || record.connection !== 'connected' || !record.control) {
-        return false;
+      if (record?.phase !== 'running' || record.connection !== 'connected' || record.configId !== id
+        || !record.control || record.control.instanceId !== record.instanceId) {
+        return;
       }
-      const live = await this.live({ file, id, config, coreIdentity: wecomCoreIdentity(config), tasks: [], locks: {}, snapshot });
+      const live = await this.live(scope);
       const health = await this.fetch(config.managedCore.port, '/healthz', { headers: { [EXPECTED_CORE_BOOT_HEADER]: live.bootInstanceId } });
       if (!health.ok || (await health.json() as { ok?: boolean }).ok !== true
         || this.runtime.readIdentity(live.corePid) !== live.coreProcessStart) {
-        return false;
+        return;
       }
       const current = readWecomRuntime(config.botId, this.root);
-      return readFileSync(file, 'utf8') === snapshot && current?.phase === 'running' && current.connection === 'connected'
+      if (readWecomConfigPaths(this.root).includes(file) && readFileSync(file, 'utf8') === snapshot
+        && current?.phase === 'running' && current.connection === 'connected'
         && current.instanceId === record.instanceId && current.processStart === record.processStart && current.pid === record.pid
-        && current.control?.instanceId === record.control.instanceId && isFreshWecomRuntime(current, this.now());
+        && current.configId === id && current.control?.instanceId === record.control.instanceId
+        && current.control.port === record.control.port && isFreshWecomRuntime(current, this.now())) {
+        return { port: record.control.port, instanceId: record.instanceId, coreIdentity: live.coreIdentity, expectedCoreBootId: live.bootInstanceId };
+      }
     } catch {
-      return false;
+      return;
     }
+  }
+
+  async listSchedules(): Promise<{ bots: WecomScheduleBot[]; unavailableCount: number }> {
+    const sources = this.managedScopes();
+    const rows = await Promise.all(sources.map(async scope => {
+      const target = await this.readyTarget(scope);
+      if (!target) return;
+      const connectionId = wecomScheduleConnectionId(scope.id, scope.config.botId, scope.coreIdentity);
+      const result = await requestWecomSchedule({ ...target, connectionId, request: { action: 'list' } }, this.options.gatewaySecret);
+      if (!result.ok || !Array.isArray(result.groups) || !Array.isArray(result.tasks) || !result.timeZone) return;
+      return {
+        connectionId,
+        name: scope.config.displayName || `企业微信机器人 · ${connectionId.slice(0, 6)}`,
+        groups: result.groups,
+        tasks: result.tasks,
+        timeZone: result.timeZone,
+      };
+    }));
+    const bots = rows.filter(row => row !== undefined);
+    return { bots, unavailableCount: sources.length - bots.length };
+  }
+
+  async schedule(connectionId: string, request: WecomScheduleRequest): Promise<WecomScheduleResult> {
+    const scope = this.managedScopes().find(source =>
+      wecomScheduleConnectionId(source.id, source.config.botId, source.coreIdentity) === connectionId);
+    if (!scope) return { ok: false, error: 'wecom_schedule_connection_not_found' };
+    const target = await this.readyTarget(scope);
+    if (!target) return { ok: false, error: 'wecom_schedule_unavailable' };
+    return requestWecomSchedule({ ...target, connectionId, request }, this.options.gatewaySecret);
   }
   private scopes(): Scope[] {
     return readWecomConfigPaths(this.root).flatMap(file => this.readScope(file) ?? []);
@@ -279,6 +338,12 @@ export class WecomDashboardSessions {
     // Terminal and takeover need the same thing: a live worker this row's proxy belongs to (one identity read).
     const attachable = online && !closed && !lock && typeof row.workerPid === 'number' && Boolean(this.runtime.readIdentity(row.workerPid))
       && Number.isInteger(row.proxyPort);
+    // Match the Lark producer contract: `preview*Text` is the capped one-line
+    // summary (120 user / 220 bot); the raw text stays in `preview*FullText`
+    // for `view=single`/tooltip. Without this the list payload carries the
+    // full transcript twice and the packed size win collapses for WeCom.
+    const userPreviewFull = latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '';
+    const botPreviewFull = latest?.result ?? '';
     const result: WecomSessionRow = {
       sessionId: encodeWecomSessionId(scope.id, scope.coreIdentity, native),
       provider: 'wecom',
@@ -317,10 +382,10 @@ export class WecomDashboardSessions {
       },
       controlGeneration: generation ?? 'pending',
       ...(lock ? { managementState: lock } : {}),
-      previewUserText: latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '',
-      previewUserFullText: latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '',
-      previewBotText: latest?.result ?? '',
-      previewBotFullText: latest?.result ?? '',
+      previewUserText: compactText(userPreviewFull, 120),
+      previewUserFullText: userPreviewFull,
+      previewBotText: compactText(botPreviewFull, 220),
+      previewBotFullText: botPreviewFull,
       previewBotState: latest?.result ? 'replied' : 'pending',
     };
     for (const field of ['model', 'kanbanColumn', 'kanbanColumnAt', 'kanbanPosition', 'repoName', 'gitBranch', 'lastTurn', 'hasUnsettledTask']) {

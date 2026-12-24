@@ -135,6 +135,10 @@ export class CodexAppTurnDispatchQueue {
     return entry ? { ...entry } : undefined;
   }
 
+  head(): Readonly<CodexAppTurnDispatchReservation> | undefined {
+    return this.queue[0];
+  }
+
   /** Resolve a runner-owned reply id to its worker-owned delivery attempt. */
   findByTurnId(turnId: string): CodexAppTurnDispatchReservation | undefined {
     const matches = this.queue.filter(candidate => candidate.turnId === turnId);
@@ -205,6 +209,14 @@ export class CodexAppTurnDispatchQueue {
     if (this.queue[0]?.handle !== handle) return false;
     this.queue.shift();
     return true;
+  }
+
+  /** Older runners omit the reply id. Never guess across overlapping writes. */
+  noticeOwner(replyTurnId?: unknown): { turnId: string; dispatchAttempt?: number } | undefined {
+    const entry = replyTurnId === undefined
+      ? (this.queue.length === 1 ? this.queue[0] : undefined)
+      : typeof replyTurnId === 'string' ? this.findByTurnId(replyTurnId) : undefined;
+    if (entry) return { turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt };
   }
 
   size(): number {

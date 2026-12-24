@@ -34,26 +34,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import {
+  probe,
+  zmxSnapshot,
+  herdrProbe,
+  herdrListing,
+  zellijRestore,
+  bot,
+  wp,
+  transferState,
+} from './helpers/restore-zombie-close-state.js';
 
 let tempDir: string;
-
-// Mutable probe verdict the mocked TmuxBackend returns this test run.
-const probe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zmxSnapshot = vi.hoisted(() => ({
-  ok: true,
-  sessions: [] as string[],
-  unhealthySessions: [] as string[],
-}));
-const herdrProbe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zellijRestore = vi.hoisted(() => ({ resolution: { status: 'alive' } as any }));
-// Mutable bot-side wrapperCli for the wrapper-axis mismatch tests.
-const bot = vi.hoisted(() => ({
-  cliId: 'claude-code' as import('../src/adapters/cli/types.js').CliId,
-  cliRuntime: undefined as import('../src/adapters/cli/runtime.js').CliRuntimeConfig | undefined,
-  cliPathOverride: undefined as string | undefined,
-  wrapperCli: undefined as string | undefined,
-  cliLaunchMode: undefined as import('../src/core/cli-launch-mode.js').CliLaunchMode | undefined,
-}));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: vi.fn(() => true) }));
 
@@ -74,15 +66,6 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/services/frozen-card-store.js', () => ({
   deleteFrozenCards: vi.fn(),
-}));
-
-// Shared holder so the mocked worker-pool's closeSession evicts from the SAME
-// Map the test passes into restoreActiveSessions — production's closeSession
-// evicts from activeSessionsRegistry, which IS that Map.
-const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
-const transferState = vi.hoisted(() => ({
-  active: new WeakSet<object>(),
-  callbacks: new WeakMap<object, Set<() => void>>(),
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -250,6 +233,16 @@ vi.mock('../src/adapters/backend/herdr-backend.js', () => ({
     sessionName: vi.fn((id: string) => `bmx-${id.slice(0, 8)}`),
     probeSession: vi.fn(() => herdrProbe.result),
     probeAgent: vi.fn(() => herdrProbe.result),
+    // Copies, like a fresh subprocess parse: a snapshot must not follow later edits.
+    listAgents: vi.fn((host: string) => {
+      const agents = herdrListing.byHost?.[host];
+      return agents ? { ok: true, agents: agents.map(agent => ({ ...agent })) } : { ok: false };
+    }),
+    probeAgentInListing: vi.fn((_host: string, name: string, listing: { ok: boolean; agents?: Array<{ name: string; running?: boolean }> }) => {
+      if (!listing.ok) return herdrProbe.result;
+      const row = listing.agents!.find(agent => agent.name === name);
+      return row && row.running !== false ? 'exists' : 'missing';
+    }),
     killSession: vi.fn(),
     killAgent: vi.fn(),
   },
@@ -320,6 +313,9 @@ beforeEach(() => {
   zmxSnapshot.sessions = [];
   zmxSnapshot.unhealthySessions = [];
   herdrProbe.result = 'exists';
+  herdrListing.byHost = null;
+  vi.mocked(HerdrBackend.listAgents).mockClear();
+  vi.mocked(HerdrBackend.probeAgent).mockClear();
   zellijRestore.resolution = { status: 'alive' };
   bot.cliId = 'claude-code';
   bot.cliRuntime = undefined;
@@ -1101,13 +1097,100 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
 
     await restoreActiveSessions(map);
 
-    expect(HerdrBackend.probeAgent).toHaveBeenCalledWith(
+    expect(HerdrBackend.listAgents).toHaveBeenCalledWith('work');
+    expect(HerdrBackend.probeAgentInListing).toHaveBeenCalledWith(
       'work',
       `botmux-${s.sessionId.slice(0, 8)}`,
+      expect.anything(),
     );
     expect(HerdrBackend.probeSession).not.toHaveBeenCalled();
     expect(closeSession).not.toHaveBeenCalled();
     expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: s }), '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
+  });
+
+  function makeSharedHerdrSession(rootMessageId: string, host: string) {
+    const s = makeActivePersistentSession(rootMessageId);
+    s.backendType = 'herdr';
+    s.persistentBackendTarget = {
+      backendType: 'herdr',
+      sessionName: host,
+      agentName: `botmux-${s.sessionId.slice(0, 8)}`,
+    };
+    sessionStore.updateSession(s);
+    return s;
+  }
+
+  function listAgentsCallsFor(host: string) {
+    return vi.mocked(HerdrBackend.listAgents).mock.calls.filter(([name]) => name === host);
+  }
+
+  it('shared Herdr restore lists each host once and keeps the per-row verdicts', async () => {
+    const onBotmux = Array.from({ length: 5 }, (_, i) => makeSharedHerdrSession(`om_herdr_batch_${i}`, 'botmux'));
+    const onWork = [makeSharedHerdrSession('om_herdr_batch_w0', 'work'), makeSharedHerdrSession('om_herdr_batch_w1', 'work')];
+    const agent = (s: { sessionId: string }) => `botmux-${s.sessionId.slice(0, 8)}`;
+    herdrListing.byHost = {
+      botmux: [
+        { name: agent(onBotmux[0]!) },
+        { name: agent(onBotmux[1]!) },
+        { name: agent(onBotmux[2]!), running: false },
+        { name: 'user-sibling' },
+      ],
+      work: [{ name: agent(onWork[1]!) }],
+    };
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(listAgentsCallsFor('botmux')).toHaveLength(1);
+    expect(listAgentsCallsFor('work')).toHaveLength(1);
+    expect(HerdrBackend.probeAgent).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalled();
+    const reattached = vi.mocked(forkWorker).mock.calls
+      .filter(call => (call[3] as { reattachLiveBackend?: boolean } | undefined)?.reattachLiveBackend)
+      .map(call => (call[0] as DaemonSession).session.sessionId)
+      .sort();
+    expect(reattached).toEqual([onBotmux[0]!, onBotmux[1]!, onWork[1]!].map(s => s.sessionId).sort());
+    for (const kept of [onBotmux[2]!, onBotmux[3]!, onBotmux[4]!, onWork[0]!]) {
+      expect(sessionStore.getSession(kept.sessionId)?.status).toBe('active');
+    }
+  });
+
+  it.each(['returns', 'throws'] as const)('shared Herdr restore lists the host again after a mismatch close that %s', async outcome => {
+    const rows = Array.from({ length: 3 }, (_, i) => makeSharedHerdrSession(`om_herdr_relist_${i}`, 'botmux'));
+    herdrListing.byHost = { botmux: rows.map(s => ({ name: `botmux-${s.sessionId.slice(0, 8)}` })) };
+    // Every row registered under a matching bot; switching the bot's CLI after
+    // registration makes each row's reattach-path mismatch close really run.
+    vi.mocked(ensureOrdinaryTurnRecoveryAttached).mockImplementationOnce(() => { bot.cliId = 'codex'; });
+    if (outcome === 'throws') {
+      for (let i = 0; i < rows.length; i++) {
+        vi.mocked(closeSession).mockRejectedValueOnce(new Error('close interrupted'));
+      }
+    }
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledTimes(3);
+    expect(listAgentsCallsFor('botmux')).toHaveLength(3);
+    expect(HerdrBackend.probeAgent).not.toHaveBeenCalled();
+  });
+
+  it('shared Herdr restore keeps an inconclusive verdict when the host listing fails', async () => {
+    const rows = Array.from({ length: 3 }, (_, i) => makeSharedHerdrSession(`om_herdr_fallback_${i}`, 'botmux'));
+    herdrListing.byHost = {};
+    herdrProbe.result = 'unknown';
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    // A failed listing is not reused: every row tries again on its own.
+    expect(listAgentsCallsFor('botmux')).toHaveLength(3);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalled();
+    for (const s of rows) expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
   });
 
   it('isolates a collision-loser close refusal and continues restoring later rows', async () => {
@@ -1583,6 +1666,47 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(call).toBeDefined();
     expect(call![3]).toMatchObject({ memoryNoticeAudience: 'owner-only' });
     expect(call![3]?.reattachLiveBackend).toBeUndefined();
+  });
+
+  it('restores a deferred managed B import without re-attaching retained adopt A', async () => {
+    probe.result = 'exists';
+    const s = makeActivePersistentSession('om_deferred_import_restore');
+    s.title = 'Adopt: A';
+    s.cliSessionId = 'native-b';
+    s.workerGeneration = 4;
+    s.adoptedFrom = {
+      source: 'tmux', tmuxTarget: 'old:0.0', originalCliPid: 111,
+      cliId: 'traex', sessionId: 'native-a', cwd: '/tmp/proj',
+    } as any;
+    s.projectImportSource = 'resume_import';
+    s.pendingSharedResumeImport = 'native-b';
+    s.pendingSharedResumeImportPrevious = {
+      workingDir: '/tmp/proj', cliSessionId: 'native-a', adoptedFrom: s.adoptedFrom,
+      title: 'Adopt: A', hasHistory: true,
+    };
+    sessionStore.updateSession(s);
+    vi.mocked(forkWorker).mockReturnValue(true);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(forkAdoptWorker).not.toHaveBeenCalled();
+    expect(forkWorker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session: expect.objectContaining({ sessionId: s.sessionId, cliSessionId: 'native-b' }),
+      }),
+      '',
+      true,
+      expect.objectContaining({ memoryNoticeAudience: 'owner-only' }),
+    );
+    expect(vi.mocked(forkWorker).mock.calls[0]![3]?.reattachLiveBackend).not.toBe(true);
+    const persisted = sessionStore.getSession(s.sessionId)!;
+    expect(vi.mocked(forkWorker).mock.calls[0]![0].adoptedFrom).toBeUndefined();
+    expect(persisted.pendingSharedResumeImport).toBe('native-b');
+    expect(persisted.pendingSharedResumeImportPrevious).toBeDefined();
+    expect(persisted.adoptedFrom?.sessionId).toBe('native-a');
+    expect(map.get(sessionKey('om_deferred_import_restore', 'app_test'))).toBeDefined();
   });
 
   it('migrates a live legacy Zellij adopt pid to the current root and re-attaches', async () => {
@@ -2326,87 +2450,133 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
   });
 });
 
-describe('restoreActiveSessions — TMates interrupted close recovery', () => {
-  function seedTmatesClose(step: 'checking' | 'stop' | 'exit') {
-    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close
-    // the row before the TMates close-fence recovery under test.
-    bot.cliId = 'remote-runner';
-    bot.wrapperCli = 'botmux tmates-runner';
-    const s = sessionStore.createSession('oc_tmates_chat', `om_tmates_${step}`, 'TMates', 'group');
-    s.larkAppId = 'app_test';
-    s.workingDir = '/tmp/proj';
-    s.scope = 'thread';
+describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => {
+  function seedLegacyTMates(root: string, mode: 'provider' | 'wrapper' = 'provider') {
+    const s = makeActivePersistentSession(root);
+    s.backendType = 'remote-runner';
     s.cliId = 'remote-runner';
     s.wrapperCli = 'botmux tmates-runner';
-    s.backendType = 'remote-runner';
-    sessionStore.updateSession(s);
-    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
-      row.remoteBackendState = {
-        version: 1,
-        provider: 'tmates',
-        generation: 3,
-        remoteSessionId: 'rs-1',
-        agentThreadId: '123',
-        providerState: { binding: 'bind', closingStep: step, pending: { turnId: 'om_one' } },
+    if (mode === 'provider') {
+      // remoteSessionId is the runner UUID; agentThreadId is the real run id.
+      s.remoteBackendState = {
+        version: 1, provider: 'tmates', generation: 2,
+        remoteSessionId: 'runner-uuid', agentThreadId: '123456',
       };
-    });
+    } else {
+      s.remoteBackendState = undefined;
+      s.cliLaunchSnapshot = { wrapperCli: 'botmux tmates-runner' } as never;
+    }
+    sessionStore.updateSession(s);
     sessionStore.init('app_test');
-    return sessionStore.getSessionFresh(s.sessionId)!;
+    return s;
   }
 
-  it.each(['checking', 'stop', 'exit'] as const)('completes the durable %s close before reattach', async step => {
-    const s = seedTmatesClose(step);
+  // Simulate the production close: close the row AND atomically park the durable
+  // retirement outbox marker (the real worker-pool close passes this option).
+  function mockRetireClose(remoteTaskId?: string) {
+    vi.mocked(closeSession).mockImplementationOnce(async (sid: string) => {
+      sessionStore.closeSession(sid, remoteTaskId
+        ? { parkLegacyTMatesRetirement: { remoteTaskIds: [remoteTaskId] } }
+        : { parkLegacyTMatesRetirement: {} });
+      return {
+        ok: true, outcome: 'closed_with_residual', alreadyClosed: false, known: true,
+        residual: { reason: 'legacy_tmates_integration_removed', ...(remoteTaskId ? { taskId: remoteTaskId } : {}) },
+      } as never;
+    });
+  }
+
+  it('retires a provider=tmates row, closes it, skips registration and returns a durable notice', async () => {
+    const s = seedLegacyTMates('om_tmates_provider');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    expect(vi.mocked(closeSession)).toHaveBeenCalledWith(s.sessionId);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
-    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(false);
-    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+    mockRetireClose('123456');
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledWith(s.sessionId);
+    expect(map.size).toBe(0);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+    expect(sessionStore.getSession(s.sessionId)?.legacyTMatesRetirementNotice).toMatchObject({
+      noticePending: true, remoteTaskIds: ['123456'],
+    });
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, chatId: 'oc_chat1', remoteTaskIds: ['123456'] });
   });
 
-  it('keeps the owner reachable for an explicit close retry when recovery fails', async () => {
-    const s = seedTmatesClose('stop');
-    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_not_ready' } as any);
+  it('retires a wrapper-only legacy row and reports no remote id', async () => {
+    const s = seedLegacyTMates('om_tmates_wrapper', 'wrapper');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    const row = sessionStore.getSessionFresh(s.sessionId)!;
-    expect(row.status).toBe('active');
-    expect((row.remoteBackendState as any).providerState.closingStep).toBe('stop');
-    expect(row.restoreQuarantinedAt).toBeTruthy();
-    // The runtime owner stays registered so a later explicit closeSession() can
-    // resolve it and wake a close-control worker (not remote_runner_worker_missing).
-    const registered = [...map.values()].find(ds => ds.session.sessionId === s.sessionId);
-    expect(registered).toBeTruthy();
-    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
-    // A second, explicit close uses the faithful mock close and converges.
-    const retry = await closeSession(s.sessionId);
-    expect(retry.ok).toBe(true);
-    expect(vi.mocked(closeSession)).toHaveBeenCalledTimes(2);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+    mockRetireClose();
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId });
+    expect((legacy[0] as { remoteTaskIds?: string[] }).remoteTaskIds).toBeUndefined();
   });
 
-  it('does not run TMates close recovery for a tmates row without a close fence', async () => {
-    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close it.
+  it('still retires when a live runtime registered the row first (winner race)', async () => {
+    const s = seedLegacyTMates('om_tmates_race');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    // A live runtime owner already occupies the anchor; the old ordering would
+    // `continue` before the legacy block and skip retirement.
+    map.set('live', { session: { sessionId: s.sessionId }, larkAppId: 'app_test' } as unknown as DaemonSession);
+    mockRetireClose('123456');
+
+    await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+  });
+
+  it('re-delivers a pending marker left by a prior crash/IM failure on a closed row', async () => {
+    const s = seedLegacyTMates('om_tmates_leftover');
+    // Close + park the outbox exactly like the atomic retirement transaction.
+    sessionStore.closeSession(s.sessionId, { parkLegacyTMatesRetirement: { remoteTaskIds: ['4242'] } });
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+
+    const notices = await restoreActiveSessions(new Map());
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, remoteTaskIds: ['4242'] });
+    // No new close attempt for an already-closed row.
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('does not retire a non-TMates provider merely because its row retains the old wrapper', async () => {
+    const s = seedLegacyTMates('om_custom_provider_stale_wrapper');
+    // Keep the ordinary CLI/wrapper mismatch gates neutral: this test isolates
+    // legacy identification, not the independent "config changed" close policy.
     bot.cliId = 'remote-runner';
     bot.wrapperCli = 'botmux tmates-runner';
-    const s = sessionStore.createSession('oc_rr_chat', 'om_rr_plain', 'RR', 'group');
-    s.larkAppId = 'app_test';
-    s.scope = 'thread';
-    s.cliId = 'remote-runner';
-    s.wrapperCli = 'botmux tmates-runner';
-    s.backendType = 'remote-runner';
+    s.remoteBackendState!.provider = 'test-provider';
+    // No cliLaunchSnapshot: the durable provider alone must suppress the wrapper fallback.
+    delete s.cliLaunchSnapshot;
     sessionStore.updateSession(s);
-    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
-      row.remoteBackendState = { version: 1, provider: 'tmates', generation: 1, providerState: { binding: 'b' } };
-    });
     sessionStore.init('app_test');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    expect(vi.mocked(closeSession)).not.toHaveBeenCalledWith(s.sessionId);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('active');
-    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(true);
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).not.toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+    expect((notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement')).toEqual([]);
+  });
+
+  it('quarantines instead of notifying when the retirement close is refused', async () => {
+    const s = seedLegacyTMates('om_tmates_refused');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_missing' } as never);
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(0);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
   });
 });

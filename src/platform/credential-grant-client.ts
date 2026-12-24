@@ -23,13 +23,6 @@ import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 
 export type { BytedcliGrantRegion } from './bytedcli-grant-regions.js';
 
-export interface HostedTurnGrantSource {
-  /** Omit an expired short proof on later grant-only retries. */
-  turnProof?: string;
-  turnGrantId: string;
-  requestDigest: string;
-}
-
 export interface HostedTurnConsent {
   turnGrantId: string;
   authorizeUrl: string;
@@ -44,9 +37,11 @@ export interface CredentialGrantRequest {
   appId: string;
   sessionId: string;
   turnId?: string;
+  /** Exact incremental scopes this turn needs. Lark only; never silently
+   * substituted by the platform's default OAuth bucket. */
+  requiredScopes?: readonly string[];
   /** Exact hosted platform origin; never inferred from the primary binding. */
   platformUrl?: string;
-  hostedTurn?: HostedTurnGrantSource;
   /** bytedcli only. Defaults to all supported partitions. */
   cloudJwtRegions?: readonly BytedcliGrantRegion[];
 }
@@ -69,6 +64,8 @@ export interface CredentialGrant {
    */
   cloudJwtRegions?: BytedcliGrantRegion[];
   cloudJwtRegionStates?: BytedcliRegionStates;
+  /** Who the platform issued for, from its directory. Absent when it could not tell. */
+  person?: { name?: string; email?: string };
 }
 
 export type CredentialGrantFailure =
@@ -160,13 +157,6 @@ function resolveBinding(opts: CredentialGrantClientOptions, platformUrl?: string
   return b ? { platformUrl: b.platformUrl, machineToken: b.machineToken, machineId: b.machineId } : null;
 }
 
-export function validHostedTurnGrantSource(source: HostedTurnGrantSource | undefined): boolean {
-  if (source === undefined) return true;
-  return /^[A-Za-z0-9_-]{1,200}$/.test(source.turnGrantId)
-    && /^[A-Za-z0-9._:-]{16,200}$/.test(source.requestDigest)
-    && (source.turnProof === undefined || (source.turnProof.length > 0 && source.turnProof.length <= 16 * 1024));
-}
-
 /** Where to send a person to authorize on the platform (null when unbound). */
 export function platformCredentialsUrl(opts: CredentialGrantClientOptions = {}): string | null {
   const binding = resolveBinding(opts);
@@ -216,23 +206,18 @@ function sameOriginUrl(platformUrl: string, candidate: unknown): string | undefi
   }
 }
 
-export function parseHostedTurnConsent(
-  platformUrl: string,
-  raw: unknown,
-  expectedTurnGrantId?: string,
-): HostedTurnConsent | null | undefined {
+export function parseHostedTurnConsent(platformUrl: string, raw: unknown): HostedTurnConsent | null | undefined {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const authorizeUrl = sameOriginUrl(platformUrl, rec.authorizeUrl);
   if (typeof rec.turnGrantId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(rec.turnGrantId)
     || !authorizeUrl || typeof rec.expiresAt !== 'number'
-    || !Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= 0
-    || (expectedTurnGrantId !== undefined && rec.turnGrantId !== expectedTurnGrantId)) return null;
+    || !Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= 0) return null;
   return { turnGrantId: rec.turnGrantId, authorizeUrl, expiresAt: rec.expiresAt };
 }
 
-function classify(status: number, json: unknown, platformUrl: string, expectedTurnGrantId?: string): CredentialGrantFailure {
+function classify(status: number, json: unknown, platformUrl: string): CredentialGrantFailure {
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   const error = typeof rec.error === 'string' ? rec.error : '';
   const authorizeUrl = sameOriginUrl(platformUrl, rec.authorizeUrl);
@@ -250,7 +235,7 @@ function classify(status: number, json: unknown, platformUrl: string, expectedTu
     return { ok: false, reason: 'not_authorized', error, ...(authorizeUrl ? { authorizeUrl } : {}) };
   }
   if (status === 403 && error === 'consent_missing') {
-    const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn, expectedTurnGrantId);
+    const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn);
     if (hostedTurn === null) return { ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' };
     return {
       ok: false,
@@ -337,14 +322,16 @@ async function requestCredentialGrantInner(
   if (opts.signal?.aborted) return { ok: false, reason: 'network', error: '请求已中止' };
   const binding = resolveBinding(opts, req.platformUrl);
   if (!binding) return { ok: false, reason: 'unbound' };
-  if (!validHostedTurnGrantSource(req.hostedTurn)) {
-    return { ok: false, reason: 'client', status: 0, error: 'invalid_hosted_turn' };
-  }
   if (!UNION_ID_RE.test(req.unionId)) {
     return { ok: false, reason: 'client', status: 0, error: 'invalid_union_id' };
   }
   if (!GRANT_VARIABLE_KEYS[req.tool]) {
     return { ok: false, reason: 'client', status: 0, error: 'unsupported_tool' };
+  }
+  const requiredScopes = req.requiredScopes === undefined ? undefined : [...new Set(req.requiredScopes)];
+  if (requiredScopes && (req.tool !== 'lark-cli' || requiredScopes.length === 0 || requiredScopes.length > 32
+      || requiredScopes.some(scope => !/^[A-Za-z0-9_.:-]{1,256}$/.test(scope)))) {
+    return { ok: false, reason: 'client', status: 0, error: 'invalid_required_scopes' };
   }
   const http = opts.http ?? { post: postJson };
   const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_GRANT_PATH}`;
@@ -354,15 +341,11 @@ async function requestCredentialGrantInner(
     appId: req.appId,
     sessionId: req.sessionId,
     ...(req.turnId ? { turnId: req.turnId } : {}),
-    ...(req.hostedTurn ? {
-      ...(req.hostedTurn.turnProof !== undefined ? { turnProof: req.hostedTurn.turnProof } : {}),
-      turnGrantId: req.hostedTurn.turnGrantId,
-      requestDigest: req.hostedTurn.requestDigest,
-    } : {}),
     machineId: binding.machineId,
     // A platform that predates machine consent ignores the field and keeps
     // answering `not_teammate` for a sender outside the owner's teams.
     machineConsent: true,
+    ...(requiredScopes ? { requiredScopes } : {}),
     // A platform that predates regional tokens ignores the field (it reads
     // only the fields it knows) and answers with the default token alone.
     ...(req.tool === 'bytedcli' ? { [CLOUD_JWT_REGIONS_FIELD]: req.cloudJwtRegions ?? BYTEDCLI_GRANT_REGIONS } : {}),
@@ -401,7 +384,7 @@ async function requestCredentialGrantInner(
       return { ok: false, reason: 'network', error: attempt > 0 ? `${error} (after retry)` : error };
     }
   }
-  if (status < 200 || status >= 300) return classify(status, json, binding.platformUrl, req.hostedTurn?.turnGrantId);
+  if (status < 200 || status >= 300) return classify(status, json, binding.platformUrl);
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   if (rec.ok !== true) return { ok: false, reason: 'invalid_response', error: 'ok flag missing' };
   if (rec.tool !== req.tool) return { ok: false, reason: 'invalid_response', error: 'tool mismatch' };
@@ -419,8 +402,18 @@ async function requestCredentialGrantInner(
     if(!Array.isArray(rec.grantedScopes)||rec.grantedScopes.length>1024||rec.grantedScopes.some(s=>typeof s!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(s)))return{ok:false,reason:'invalid_response',error:'invalid grantedScopes'};
     grantedScopes=[...new Set(rec.grantedScopes as string[])].sort();
   }
+  if (requiredScopes && (!grantedScopes || requiredScopes.some(scope => !grantedScopes!.includes(scope)))) {
+    const authorizeUrl = sameOriginUrl(binding.platformUrl, rec.authorizeUrl);
+    return {
+      ok: false,
+      reason: 'not_authorized',
+      error: 'required_scopes_not_granted',
+      ...(authorizeUrl ? { authorizeUrl } : {}),
+    };
+  }
   const cloudJwtRegions = req.tool === 'bytedcli' ? pickRegions(rec[CLOUD_JWT_REGIONS_FIELD]) : undefined;
   const cloudJwtRegionStates = req.tool === 'bytedcli' ? pickRegionStates(rec.cloudJwtRegionStates) : undefined;
+  const person = pickPerson(rec.person);
   return {
     ok: true,
     value: {
@@ -428,8 +421,19 @@ async function requestCredentialGrantInner(
       ...(grantedScopes!==undefined?{grantedScopes}:{}),
       ...(cloudJwtRegions ? { cloudJwtRegions } : {}),
       ...(cloudJwtRegionStates ? { cloudJwtRegionStates } : {}),
+      ...(person ? { person } : {}),
     },
   };
+}
+
+/** The grant's person block. It only names who the credential is for, so an unreadable one is dropped. */
+function pickPerson(raw: unknown): CredentialGrant['person'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const text = (value: unknown) => typeof value === 'string' && value.trim() && value.length <= 256 ? value.trim() : undefined;
+  const name = text(rec.name);
+  const email = text(rec.email);
+  return name || email ? { ...(name ? { name } : {}), ...(email ? { email } : {}) } : undefined;
 }
 
 /** The platform's list of partitions it tried. It only words the refusal for a

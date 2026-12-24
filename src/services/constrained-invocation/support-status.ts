@@ -39,6 +39,7 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   reasonix: { group: 'native-print', status: 'verification_required', reason: 'native_runtime_unavailable', detail: '仓库目前接入 TUI 和本地 transcript；缺少原生程序及已验证的非交互零工具入口。' },
   dsh: { group: 'agent-profile', status: 'verification_required', reason: 'native_profile_unverified', detail: '现有 runner 使用 profile 认证和 ACP session/prompt；缺少 dsh 程序，profile 的空工具和无定制加载未验证。' },
   'dsh-tui': { group: 'agent-profile', status: 'verification_required', reason: 'native_profile_unverified', detail: '这是独立 TUI 入口，配置和登录关联 dsh；未验证可复用的原生 model-only 协议，不能退回 PTY 提示词限制。' },
+  'dsh-web': { group: 'remote-agent', status: 'interface_gap', reason: 'web_host_owns_tools', detail: '工具与模型执行由 DSH Web Host 管理，没有独立的无工具执行保障。' },
   mojo: { group: 'remote-agent', status: 'interface_gap', reason: 'remote_loop_control_unproven', detail: '现有 CLI 管理后台远端 Agent session；session cancel 能控制任务生命周期，但没有已核实的禁用远端工具和 loop 参数。' },
   minimax: { group: 'native-exec', status: 'verification_required', reason: 'mcode_model_only_isolation_unverified', detail: '已升级为 MiniMax Code mcode exec；原生 exec 保留 Agent 工具与插件，尚未验证完全零工具和独立认证的 model-only 契约，不回退 mmx。' },
   zcode: { group: 'native-tui', status: 'verification_required', reason: 'model_only_unverified', detail: '本地接入保留完整 ZCode Agent；未验证纯模型零工具协议，不宣称该能力。' },
@@ -49,4 +50,6 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   doubao: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 Doubao CLI TUI；原生 -p 仍运行完整 Agent 工具，未验证空工具与独立认证的 model-only 契约。' },
   codem: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 CodeM TUI；原生 -p/--sse 仍运行 Agent 工具，尚未验证空工具及独立认证的 model-only 契约。' },
   codebuddy: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 CodeBuddy Code TUI；原生 -p 有 --tools ""（关闭全部内置工具）、--strict-mcp-config 与 --setting-sources，但插件、技能与登录态隔离尚未验证。' },
+  onlyloops: { group: 'native-acp', status: 'verification_required', reason: 'onlyloops_model_only_isolation_unverified', detail: '本地适配器通过 ACP v1（onlyloops acp）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
+  linbo: { group: 'native-print', status: 'verification_required', reason: 'linbo_model_only_isolation_unverified', detail: '本地适配器通过 print/json（linbo -p - --json）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
 };

@@ -26,17 +26,23 @@ import {
   readPosixFleetProcessSnapshot,
   readProcessStartIdentity,
 } from '../src/utils/process-identity.js';
+import { __setDarwinLibprocProviderForTest } from '../src/utils/darwin-libproc.js';
 
 const raw = 'Fri Nov 27 19:32:34 2026';
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.mocked(execFileSync).mockClear();
+  __setDarwinLibprocProviderForTest(null);
 });
 
 describe('fleet durable POSIX process identity', () => {
   it('versions fresh fleet identities and pins only their ps rendering to UTC', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // libproc may only prove an unchanged birth; every rendering still comes from ps.
+    __setDarwinLibprocProviderForTest({
+      readProcessBsdInfo: () => { throw new Error('libproc unavailable'); },
+    } as any);
 
     expect(readProcessStartIdentity(61)).toBe(raw);
     expect(readDurableProcessIdentity(61)).toBe(raw);

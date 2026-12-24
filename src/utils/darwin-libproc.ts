@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, readlinkSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -10,6 +10,14 @@ export const DARWIN_PROC_PIDLISTFDS = 1;
 export const DARWIN_PROC_PIDTBSDINFO = 3;
 export const DARWIN_PROC_PIDT_SHORTBSDINFO = 13;
 export const DARWIN_PROC_PIDFDSOCKETINFO = 3;
+// XNU `PROC_PIDFDPIPEINFO` (bsd/sys/proc_info.h) is flavor 6 on every supported
+// release (macOS 10.15–15). Its payload is `struct pipe_fdinfo`:
+//   proc_fileinfo(24) + pipe_info { vinfo_stat(136); pipe_handle@136; ... }
+// so the kernel writes 184 bytes and `pipe_handle` (a hash of the kernel
+// `struct pipe`, identical for fds inheriting the same endpoint) is at abs 160.
+export const DARWIN_PROC_PIDFDPIPEINFO = 6;
+export const DARWIN_PIPE_FDINFO_SIZE = 184;
+export const DARWIN_PIPE_HANDLE_OFFSET = 160;
 export const DARWIN_PROX_FDTYPE_SOCKET = 2;
 export const DARWIN_PROC_FP_SHARED = 1;
 export const DARWIN_SOCKINFO_TCP = 2;
@@ -27,9 +35,11 @@ export const DARWIN_PROC_REGIONWITHPATHINFO_SIZE = 1272;
 export const DARWIN_CTL_KERN = 1;
 export const DARWIN_KERN_PROCARGS2 = 49;
 
-// A nonzero proc_pidinfo argument includes zombies, so strict parent enumeration
-// can distinguish SZOMB from an unreadable live process.
-const SHORTBSD_INCLUDE_ZOMBIES = 1n;
+// A nonzero proc_pidinfo argument makes XNU look up zombies for
+// PROC_PIDTBSDINFO / PROC_PIDT_SHORTBSDINFO (bsd/kern/proc_info.c:
+// `if (arg) findzomb = 1` then `proc_find_zombref`). With arg 0 a zombie fails
+// `proc_find` and the call returns ESRCH, so exit proofs must pass this flag.
+const PROC_PIDINFO_INCLUDE_ZOMBIES = 1n;
 const LIBSYSTEM_DYLIB_PATH = '/usr/lib/libSystem.B.dylib';
 export const DARWIN_MAX_PID_BUFFER_BYTES = 4 * 1024 * 1024;
 export const DARWIN_MAX_FD_BUFFER_BYTES = 8 * 1024 * 1024;
@@ -73,11 +83,20 @@ export interface DarwinProcArgs {
   env: Record<string, string>;
 }
 
+/** Same inherited pipe endpoint, not its peer endpoint. */
+export function parseDarwinPipeFdIdentity(buf: Uint8Array): string | undefined {
+  if (buf.byteLength < DARWIN_PIPE_FDINFO_SIZE) return undefined;
+  const handle = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    .getBigUint64(DARWIN_PIPE_HANDLE_OFFSET, true);
+  return handle === 0n ? undefined : 'pipe:' + handle;
+}
+
 /** File identity from the mapped vnode, NOT stat(proc_pidpath(pid)). */
 export interface DarwinExecutableVnode {
   path: string;
   dev: string;
   ino: string;
+  unlinked?: true;
 }
 
 export interface DarwinExecutableImage extends DarwinExecutableVnode {
@@ -89,7 +108,9 @@ export interface DarwinLibprocProvider {
   listAllPids(): number[] | undefined;
   listUserPids?(uid: number): number[] | undefined;
   readExecutableVnode?(pid: number): DarwinExecutableVnode | undefined;
-  readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined;
+  /** `includeZombie` forwards the nonzero proc_pidinfo arg the kernel needs to
+   *  resolve SZOMB processes; the default arg 0 makes a zombie return ESRCH. */
+  readProcessBsdInfo(pid: number, includeZombie?: boolean): DarwinProcessBsdInfo | undefined;
   /**
    * PROC_PIDT_SHORTBSDINFO is readable across UIDs and used for complete parent enumeration.
    * Returns `'gone'` only when the kernel confirms `ESRCH` (process exited and was reaped);
@@ -98,6 +119,7 @@ export interface DarwinLibprocProvider {
   readProcessParentInfo?(pid: number): DarwinProcessParentInfo | 'gone' | undefined;
   listProcessSocketFds(pid: number): number[] | 'overflow' | undefined;
   readProcessSocketFdInfo(pid: number, fd: number): DarwinSocketFdEntry | undefined;
+  readProcessPipeFdIdentity?(pid: number, fd: number): string | undefined;
   readProcessPath(pid: number): string | undefined;
   readProcessArgsAndEnv(pid: number): DarwinProcArgs | undefined;
 }
@@ -105,7 +127,7 @@ export interface DarwinLibprocProvider {
 /**
  * Public LP64 XNU proc_regionwithpathinfo: region=96, vnode_info=152,
  * path=1024. Only a regular, file-backed first mapping supplies evidence.
- * The caller must also match its path to proc_pidpath and bracket PID birth.
+ * The caller must bracket PID birth and check the path or a proven unlink.
  */
 export function parseDarwinExecutableVnode(buf: Uint8Array): DarwinExecutableVnode | undefined {
   if (buf.byteLength !== DARWIN_PROC_REGIONWITHPATHINFO_SIZE) return undefined;
@@ -117,7 +139,9 @@ export function parseDarwinExecutableVnode(buf: Uint8Array): DarwinExecutableVno
   const path = utf8Decoder.decode(buf.subarray(248, end));
   const ino = view.getBigUint64(104, true);
   if (!path.startsWith('/') || ino === 0n) return undefined;
-  return { path, dev: String(view.getUint32(96, true)), ino: String(ino) };
+  // vinfo_stat.vst_nlink follows vst_mode, before the 64-bit inode.
+  return { path, dev: String(view.getUint32(96, true)), ino: String(ino),
+    ...(view.getUint16(102, true) === 0 ? { unlinked: true } : {}) };
 }
 
 /** One same-user mapped executable, bracketed against PID reuse and exec.
@@ -127,6 +151,7 @@ export function collectDarwinExecutableImage(
   provider: DarwinLibprocProvider,
   pid: number,
   uid: number,
+  options: { allowUnlinked?: boolean } = {},
 ): DarwinExecutableImage | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(uid) || uid < 0
     || !provider.readExecutableVnode) return undefined;
@@ -139,7 +164,8 @@ export function collectDarwinExecutableImage(
   const after = provider.readProcessBsdInfo(pid);
   if (!after || after.uid !== uid || after.status === DARWIN_SZOMB
     || before.startTvsec !== after.startTvsec || before.startTvusec !== after.startTvusec
-    || !path || !vnode || !recheckedVnode || vnode.path !== path || recheckedPath !== path
+    || !vnode || !recheckedVnode || recheckedPath !== path
+    || (path ? vnode.path !== path : !options.allowUnlinked || !vnode.unlinked || !recheckedVnode.unlinked)
     || vnode.path !== recheckedVnode.path || vnode.dev !== recheckedVnode.dev
     || vnode.ino !== recheckedVnode.ino) return undefined;
   return { ...vnode, pid, procStart: formatDarwinProcessStartIdentity(before) };
@@ -203,6 +229,60 @@ export function collectDarwinUserExecutableImages(
  * Canonical microsecond process-birth identity on Darwin derived directly from
  * XNU `proc_bsdinfo` `(pbi_start_tvsec, pbi_start_tvusec)`.
  */
+const LSTART_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const LSTART_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/** Resolve the host zone used by ps when its scrubbed child environment omits TZ. */
+export function readPosixSystemTimeZone(): string | undefined {
+  try {
+    // On macOS /etc/localtime links to /var/db/timezone/zoneinfo/<Area>/<Location>.
+    // Linux test hosts use the same conventional zoneinfo suffix.
+    const match = /(?:^|\/)zoneinfo\/([A-Za-z0-9_./+-]+)$/.exec(readlinkSync('/etc/localtime', 'utf8'));
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function formatDarwinProcessLstartInZone(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    year: 'numeric',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const day = String(Number(values.day)).padStart(2, ' ');
+  return `${values.weekday} ${values.month} ${day} ${values.hour}:${values.minute}:${values.second} ${values.year}`;
+}
+
+/**
+ * Format XNU `proc_bsdinfo.pbi_start_tvsec` to match POSIX `LANG=C ps -o lstart=`
+ * (`ctime(3)` layout: `Day Mon DD HH:MM:SS YYYY`, space-padding single-digit days).
+ * `timeZone` accepts UTC0 or an IANA zone; omitted uses the runtime's local zone.
+ */
+export function formatDarwinProcessLstart(
+  startTvsec: bigint,
+  timeZone?: string,
+): string {
+  const date = new Date(Number(startTvsec) * 1000);
+  if (timeZone && timeZone !== 'UTC0') return formatDarwinProcessLstartInZone(date, timeZone);
+  const utc = timeZone === 'UTC0';
+  const dow = LSTART_DAYS[utc ? date.getUTCDay() : date.getDay()];
+  const mon = LSTART_MONTHS[utc ? date.getUTCMonth() : date.getMonth()];
+  const day = String(utc ? date.getUTCDate() : date.getDate()).padStart(2, ' ');
+  const hh = String(utc ? date.getUTCHours() : date.getHours()).padStart(2, '0');
+  const mm = String(utc ? date.getUTCMinutes() : date.getMinutes()).padStart(2, '0');
+  const ss = String(utc ? date.getUTCSeconds() : date.getSeconds()).padStart(2, '0');
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return `${dow} ${mon} ${day} ${hh}:${mm}:${ss} ${year}`;
+}
+
 export function formatDarwinProcessStartIdentity(
   info: Pick<DarwinProcessBsdInfo, 'startTvsec' | 'startTvusec'>,
 ): string {
@@ -519,13 +599,13 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       return got === regionScratch.length ? parseDarwinExecutableVnode(regionScratch) : undefined;
     },
 
-    readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined {
+    readProcessBsdInfo(pid: number, includeZombie = false): DarwinProcessBsdInfo | undefined {
       if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
       bsdScratch.fill(0);
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDTBSDINFO,
-        0n,
+        includeZombie ? PROC_PIDINFO_INCLUDE_ZOMBIES : 0n,
         ffi.ptr(bsdScratch),
         DARWIN_PROC_BSDINFO_SIZE,
       );
@@ -540,7 +620,7 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDT_SHORTBSDINFO,
-        SHORTBSD_INCLUDE_ZOMBIES,
+        PROC_PIDINFO_INCLUDE_ZOMBIES,
         ffi.ptr(shortBsdScratch),
         DARWIN_PROC_BSDSHORTINFO_SIZE,
       );
@@ -576,6 +656,13 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       );
       if (got !== DARWIN_SOCKET_FDINFO_SIZE) return undefined;
       return parseDarwinSocketFdInfo(fd, sockScratch);
+    },
+
+    readProcessPipeFdIdentity(pid: number, fd: number): string | undefined {
+      if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(fd) || fd < 0) return undefined;
+      const buf = new Uint8Array(DARWIN_PIPE_FDINFO_SIZE);
+      const got = ffi.proc_pidfdinfo(pid, fd, DARWIN_PROC_PIDFDPIPEINFO, ffi.ptr(buf), buf.length);
+      return got === DARWIN_PIPE_FDINFO_SIZE ? parseDarwinPipeFdIdentity(buf) : undefined;
     },
 
     readProcessPath(pid: number): string | undefined {
@@ -694,9 +781,12 @@ const listPids = (type = 1, typeinfo = 0) => {
   }
 };
 const bsdBuf = new Uint8Array(136);
-const readBsd = (pid) => {
+const readBsd = (pid, includeZombie) => {
   bsdBuf.fill(0);
-  if (lib.symbols.proc_pidinfo(pid, 3, 0n, ptr(bsdBuf), 136) !== 136) return null;
+  // Nonzero arg makes the kernel resolve zombies (proc_find_zombref); arg 0
+  // returns ESRCH for a zombie and this read yields null.
+  const zarg = includeZombie ? ${PROC_PIDINFO_INCLUDE_ZOMBIES}n : 0n;
+  if (lib.symbols.proc_pidinfo(pid, 3, zarg, ptr(bsdBuf), 136) !== 136) return null;
   const dv = new DataView(bsdBuf.buffer);
   return {
     pid,
@@ -713,7 +803,7 @@ const shortBsdBuf = new Uint8Array(64);
 const readParent = (pid) => {
   shortBsdBuf.fill(0);
   if (errnoView) errnoView[0] = 0;
-  const got = lib.symbols.proc_pidinfo(pid, 13, ${SHORTBSD_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64);
+  const got = lib.symbols.proc_pidinfo(pid, 13, ${PROC_PIDINFO_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64);
   const err = got <= 0 && errnoView ? errnoView[0] : 0;
   if (got !== 64) return got <= 0 && err === ${DARWIN_ESRCH} ? { status: 'gone' } : { status: 'error' };
   const dv = new DataView(shortBsdBuf.buffer);
@@ -724,8 +814,25 @@ const addChild = (map, ppid, pid) => {
   if (arr) arr.push(pid); else map.set(ppid, [pid]);
 };
 const op = process.argv[1];
-if (op === 'bsd') {
-  console.log(JSON.stringify(readBsd(Number(process.argv[2]))));
+if (op === 'stdio') {
+  const pid = Number(process.argv[2]), fd = Number(process.argv[3]);
+  // PROC_PIDFDPIPEINFO=6 -> struct pipe_fdinfo, 184 bytes; pipe_handle @160.
+  const pipe = new Uint8Array(184);
+  let identity = null;
+  if (lib.symbols.proc_pidfdinfo(pid, fd, 6, ptr(pipe), pipe.length) === pipe.length) {
+    const handle = new DataView(pipe.buffer).getBigUint64(160, true);
+    if (handle !== 0n) identity = 'pipe:' + handle;
+  }
+  if (!identity) {
+    const socket = new Uint8Array(792);
+    if (lib.symbols.proc_pidfdinfo(pid, fd, 3, ptr(socket), socket.length) === socket.length) {
+      const v = new DataView(socket.buffer), pcb = v.getBigUint64(168, true);
+      if (pcb !== 0n) identity = 'socket:' + v.getBigUint64(32, true) + ':' + pcb;
+    }
+  }
+  console.log(JSON.stringify(identity));
+} else if (op === 'bsd') {
+  console.log(JSON.stringify(readBsd(Number(process.argv[2]), process.argv[3] === '1')));
 } else if (op === 'path') {
   const pid = Number(process.argv[2]);
   const pb = new Uint8Array(4096);
@@ -754,7 +861,8 @@ if (op === 'bsd') {
       || (v.getUint16(100, true) & 0xf000) !== 0x8000 || ino === 0n
       || end <= 248 || end >= region.length) return null;
     const path = cstr(region, 248, end - 248);
-    return path.startsWith('/') ? { path, dev: String(v.getUint32(96, true)), ino: String(ino) } : null;
+    return path.startsWith('/') ? { path, dev: String(v.getUint32(96, true)), ino: String(ino),
+      ...(v.getUint16(102, true) === 0 ? { unlinked: true } : {}) } : null;
   };
   if (op === 'image') {
     const pid = excludePid, before = readBsd(pid);
@@ -763,7 +871,8 @@ if (op === 'bsd') {
     const valid = pid > 1 && before && after && before.uid === uid && after.uid === uid
       && before.status !== 5 && after.status !== 5
       && before.startTvsec === after.startTvsec && before.startTvusec === after.startTvusec
-      && path && vnode && recheckedVnode && vnode.path === path && recheckedPath === path
+      && vnode && recheckedVnode && recheckedPath === path
+      && (path ? vnode.path === path : process.argv[4] === 'allow-unlinked' && vnode.unlinked && recheckedVnode.unlinked)
       && vnode.path === recheckedVnode.path && vnode.dev === recheckedVnode.dev && vnode.ino === recheckedVnode.ino;
     console.log(JSON.stringify(valid
       ? { ...vnode, pid, procStart: before.startTvsec + '.' + before.startTvusec.padStart(6, '0') } : null));
@@ -1047,15 +1156,21 @@ export function __setForceNodeBunBridgeForTest(force: boolean): void {
   cachedBunExecutable = undefined;
 }
 
-/** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`. */
-export function darwinReadLiveProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined {
+/** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`.
+ * Pass `includeZombie` to retain SZOMB rows so exit proofs can classify an
+ * unreaped zombie as exited (the kernel keeps its birth token readable). */
+export function darwinReadLiveProcessBsdInfo(
+  pid: number,
+  options?: { allowNodeBridge?: boolean; includeZombie?: boolean },
+): DarwinProcessBsdInfo | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
-    const info = provider.readProcessBsdInfo(pid);
-    return info && info.status !== DARWIN_SZOMB ? info : undefined;
+    const info = provider.readProcessBsdInfo(pid, options?.includeZombie === true);
+    return info && (options?.includeZombie || info.status !== DARWIN_SZOMB) ? info : undefined;
   }
-  const raw = runNodeBunBridgeSync(['bsd', String(pid)]) as {
+  if (options?.allowNodeBridge === false) return undefined;
+  const raw = runNodeBunBridgeSync(['bsd', String(pid), options?.includeZombie ? '1' : '0']) as {
     pid: number;
     ppid: number;
     uid: number;
@@ -1065,7 +1180,7 @@ export function darwinReadLiveProcessBsdInfo(pid: number): DarwinProcessBsdInfo 
     startTvsec: string;
     startTvusec: string;
   } | null;
-  if (!raw || raw.status === DARWIN_SZOMB) return undefined;
+  if (!raw || (!options?.includeZombie && raw.status === DARWIN_SZOMB)) return undefined;
   return {
     pid: raw.pid,
     ppid: raw.ppid,
@@ -1078,6 +1193,20 @@ export function darwinReadLiveProcessBsdInfo(pid: number): DarwinProcessBsdInfo 
   };
 }
 
+/** Kernel identity for a pipe/socket endpoint used by an inherited RPC fd. */
+export function darwinReadProcessStdioIdentity(pid: number, fd: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(fd) || fd < 0) return undefined;
+  const provider = getInProcessDarwinProvider();
+  if (provider) {
+    const pipe = provider.readProcessPipeFdIdentity?.(pid, fd);
+    if (pipe) return pipe;
+    const socket = provider.readProcessSocketFdInfo(pid, fd);
+    return socket && socket.pcb !== 0n ? 'socket:' + socket.inode + ':' + socket.pcb : undefined;
+  }
+  const raw = runNodeBunBridgeSync(['stdio', String(pid), String(fd)]);
+  return typeof raw === 'string' && /^(pipe:[1-9][0-9]*|socket:[0-9]+:[1-9][0-9]*)$/.test(raw) ? raw : undefined;
+}
+
 /** Read executable path on Darwin via `proc_pidpath`. */
 export function darwinReadProcessPath(pid: number): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
@@ -1088,14 +1217,17 @@ export function darwinReadProcessPath(pid: number): string | undefined {
 }
 
 /** Kernel image evidence for one current-user native process (Bun or Node).
- * This is not a cleanup inventory and cannot prove that a directory is empty. */
-export function darwinReadExecutableImage(pid: number): DarwinExecutableImage | undefined {
+ * An updater can unlink a running image, leaving only its mapped vnode.
+ * Opt in only for observation, never for cleanup or execution authority. */
+export function darwinReadExecutableImage(pid: number, options: { allowUnlinked?: boolean } = {}): DarwinExecutableImage | undefined {
   if (process.platform !== 'darwin' || !process.geteuid || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const uid = process.geteuid();
   try {
     const provider = getInProcessDarwinProvider();
-    if (provider) return collectDarwinExecutableImage(provider, pid, uid);
-    const raw = runNodeBunBridgeSync(['image', String(uid), String(pid)]) as DarwinExecutableImage | null;
+    if (provider) return collectDarwinExecutableImage(provider, pid, uid, options);
+    const args = ['image', String(uid), String(pid)];
+    if (options.allowUnlinked) args.push('allow-unlinked');
+    const raw = runNodeBunBridgeSync(args) as DarwinExecutableImage | null;
     if (!raw || raw.pid !== pid || typeof raw.path !== 'string' || !raw.path.startsWith('/')
       || typeof raw.dev !== 'string' || !/^\d+$/.test(raw.dev)
       || typeof raw.ino !== 'string' || !/^[1-9]\d*$/.test(raw.ino)
@@ -1311,6 +1443,48 @@ export function darwinReadProcessStartIdentity(pid: number): string | undefined 
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const info = darwinReadLiveProcessBsdInfo(pid);
   return info ? formatDarwinProcessStartIdentity(info) : undefined;
+}
+
+/**
+ * Return the `ps -o lstart=` compatible birth timestamp on Darwin via
+ * `proc_pidinfo(PROC_PIDTBSDINFO)` without spawning setuid `/bin/ps`
+ * (which fails with EPERM inside macOS `sandbox-exec`).
+ */
+export function darwinReadProcessLstart(
+  pid: number,
+  timeZone?: 'UTC0',
+  options?: { allowNodeBridge?: boolean },
+): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    const info = darwinReadLiveProcessBsdInfo(pid, options);
+    if (!info) return undefined;
+    // Legacy ps identities deliberately ignore the caller's TZ: the worker and
+    // a per-bot CLI may have different business environments. Use the host zone
+    // explicitly so the libproc fallback matches that ps contract in both places.
+    const systemTimeZone = timeZone === undefined ? readPosixSystemTimeZone() : undefined;
+    if (timeZone === undefined && !systemTimeZone && process.env.TZ !== undefined) return undefined;
+    return formatDarwinProcessLstart(info.startTvsec, timeZone ?? systemTimeZone);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Return the parent PID on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`
+ * without spawning setuid `/bin/ps`.
+ */
+export function darwinReadParentPid(
+  pid: number,
+  options?: { allowNodeBridge?: boolean },
+): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    const info = darwinReadLiveProcessBsdInfo(pid, options);
+    return info && Number.isSafeInteger(info.ppid) && info.ppid > 0 ? info.ppid : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface DarwinPeerHolderCandidate {

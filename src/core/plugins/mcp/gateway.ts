@@ -62,15 +62,17 @@ import type { TrustedCaller } from '../../../types.js';
 import {
   hasTrustedResultPrincipal,
   hostResultDeliveryId,
-  projectProtectedValidationStatus,
   resultAuthorityScope,
-  protectedDataToolMode,
   protectedExecutionSubmission,
+  protectedResultPluginPolicy,
+  protectedResultToolPolicy,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
   type GatewayResultEgressPolicy,
+  type GatewayResultEgressPolicyInput,
 } from './result-egress-policy.js';
-export type { GatewayResultEgressPolicy } from './result-egress-policy.js';
+import { PROTECTED_STATUS_PROJECTION_CAPABILITY, projectProtectedStatus } from './protected-validation-format.js';
+export type { GatewayResultEgressPolicy, GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import {
   MCP_GATEWAY_REQUIRED_ENV,
   MCP_GATEWAY_SOCKET_ENV,
@@ -102,6 +104,10 @@ import {
 import { ProtectedSecretClientTransport } from './protected-secret-transport.js';
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import { appendOwnerSendSignature } from '../../owner-send-signature.js';
+import { isAotBinary, isStandaloneBinary } from '../../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from '../external-service-entry.js';
+import { ensurePluginServicePreload } from '../supervisor-store.js';
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
@@ -118,6 +124,8 @@ export function resolveGatewayEnvironment(
     gatewayDataDir(env),
     env.BOTMUX_SESSION_ID?.trim() || undefined,
     startPid,
+    undefined,
+    env,
   )?.sessionId.trim();
   return sessionId ? { ...env, BOTMUX_SESSION_ID: sessionId } : env;
 }
@@ -167,6 +175,8 @@ export interface GatewayTrustedTurnIdentity {
 }
 
 export type GatewayTrustedTurnIdentityProvider = () => GatewayTrustedTurnIdentity | undefined;
+/** Host-owned live configuration lookup; the model cannot select or override it. */
+export type GatewayOwnerSendSignatureProvider = (pluginId: string) => string | undefined;
 export interface GatewayReadOnlyPolicy {
   tools: HostReadOnlyMcpTools;
   /** Host-only live permission check. Both dispatch and result release must pass. */
@@ -343,7 +353,54 @@ function writeDiagnostics(file: McpGatewayDiagnosticsFile, dataDir: string): voi
   pruneFilesByAge({ dir: dirname(path), suffix: '.json', maxAgeMs: 7 * 24 * 60 * 60_000, retainMin: 50 });
 }
 
-function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; args: string[] } {
+export interface McpBunHostRuntime {
+  standalone: boolean;
+  aot: boolean;
+  bun: boolean;
+  executable: string;
+  /** Preload script that strips the bootstrap-only BUN_BE_BUN switch before
+   * plugin code runs. Required on the JIT standalone path, mirroring the
+   * plugin service runtime; absent in hermetic resolver tests. */
+  preloadPath?: string;
+}
+
+export interface ResolvedMcpStdioCommand {
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+/** A literal "bun" descriptor uses the current Bun host when one exists. JIT
+ * standalone binaries expose their embedded Bun CLI through BUN_BE_BUN; AOT has
+ * no CLI and enters the same disk-module loader used by external services. On a
+ * Node host, preserve PATH resolution so an installed Bun remains sufficient.
+ *
+ * The JIT standalone switch is bootstrap-only: `--preload` removes it from the
+ * plugin process environment, otherwise a nested host command spawned by the
+ * MCP server inherits BUN_BE_BUN and the compiled executable is re-entered as
+ * Bun CLI instead of botmux. */
+export function resolveBunMcpCommand(
+  command: string,
+  args: string[],
+  runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  },
+): ResolvedMcpStdioCommand {
+  if (command !== 'bun') return { command, args };
+  if (runtime.standalone && runtime.aot) {
+    return { command: runtime.executable, args: [AOT_EXTERNAL_SERVICE_SUBCOMMAND, '--no-dotenv', ...args] };
+  }
+  if (runtime.standalone) {
+    const preloadArgs = runtime.preloadPath ? ['--preload', runtime.preloadPath] : [];
+    return { command: runtime.executable, args: [...preloadArgs, ...args], env: { BUN_BE_BUN: '1' } };
+  }
+  return runtime.bun ? { command: runtime.executable, args } : { command, args };
+}
+
+function resolveStdioCommand(descriptor: GatewayDescriptor): ResolvedMcpStdioCommand {
   if (descriptor.server.transport !== 'stdio') throw new Error('not_stdio_server');
   const command = descriptor.server.command.map((part) => {
     if (!part.startsWith('./')) return part;
@@ -351,7 +408,16 @@ function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; 
     if (!existsSync(target)) throw new Error(`plugin_mcp_command_path_not_found:${descriptor.server.name}:${part}`);
     return target;
   });
-  return { command: command[0], args: command.slice(1) };
+  // Provision the bootstrap-stripping preload only on the JIT standalone path
+  // that actually injects BUN_BE_BUN; node/PATH-bun/AOT do not need it.
+  const runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  };
+  if (runtime.standalone && !runtime.aot) runtime.preloadPath = ensurePluginServicePreload();
+  return resolveBunMcpCommand(command[0], command.slice(1), runtime);
 }
 
 function uriPrefix(key: string): string {
@@ -419,6 +485,7 @@ export class PluginMcpGateway {
   private readonly requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   private readonly protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   private readonly protectedEgressSocketPath?: string;
+  private readonly ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   private readonly readOnly?: GatewayReadOnlyPolicy;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
@@ -452,11 +519,12 @@ export class PluginMcpGateway {
       /** Observe only a scheduled handoff that could not reach the worker. */
       observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
       protectedResultDeliveryAvailable?: () => boolean;
-      resultEgressPolicy?: GatewayResultEgressPolicy;
+      resultEgressPolicy?: GatewayResultEgressPolicyInput;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
       requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
       protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
       protectedEgressSocketPath?: string;
+      ownerSendSignature?: GatewayOwnerSendSignatureProvider;
       readOnly?: GatewayReadOnlyPolicy;
     } = {},
   ) {
@@ -474,6 +542,7 @@ export class PluginMcpGateway {
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
     this.protectedMcpPolicy = opts.protectedMcpPolicy;
     this.protectedEgressSocketPath = opts.protectedEgressSocketPath;
+    this.ownerSendSignature = opts.readOnly ? undefined : opts.ownerSendSignature;
     const runtime = resolveGatewayRuntime(pluginIds, env, opts.readOnly, opts.protectedMcpPolicy);
     this.pluginIds = runtime.pluginIds;
     this.descriptors = runtime.descriptors;
@@ -562,6 +631,7 @@ export class PluginMcpGateway {
           BOTMUX_PLUGIN_ID: descriptor.pluginId,
           BOTMUX_PLUGIN_DIR: descriptor.pluginDir,
           BOTMUX_PLUGIN_HOME: pluginHome(descriptor.pluginId),
+          ...(resolved.env ?? {}),
           ...(this.env.BOTMUX_SESSION_ID ? { BOTMUX_SESSION_ID: this.env.BOTMUX_SESSION_ID } : {}),
           ...(descriptor.server.protectedEgressPolicy
             && this.protectedEgressSocketPath
@@ -701,6 +771,17 @@ export class PluginMcpGateway {
     }
   }
 
+  private withOwnerSendSignature<T extends { name: string; arguments?: Record<string, unknown> }>(route: NamedRoute, params: T): T {
+    const pluginToolName = `${route.connection.pluginId.replace(/[^A-Za-z0-9_]/g, '_')}_send_message`;
+    if (!this.ownerSendSignature || (route.originalName !== 'send_message' && route.originalName !== pluginToolName)) return params;
+    const args = params.arguments;
+    if (!isRecord(args) || typeof args.text !== 'string') return params;
+    const signature = this.ownerSendSignature(route.connection.pluginId);
+    const text = appendOwnerSendSignature(args.text, signature);
+    if (text === args.text) return params;
+    return { ...params, arguments: { ...args, text } };
+  }
+
   private requestOptions(
     request: { params?: { _meta?: { progressToken?: string | number } } },
     extra: { signal: AbortSignal },
@@ -739,7 +820,7 @@ export class PluginMcpGateway {
     return principal;
   }
 
-  private trustedTurnMeta(identity: GatewayTrustedTurnIdentity | undefined): Record<string, unknown> | undefined {
+  private trustedTurnMeta(identity: GatewayTrustedTurnIdentity | undefined, projectionCapability?: string): Record<string, unknown> | undefined {
     const caller = identity?.caller;
     if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) {
       const principal = this.internalPrincipal(identity);
@@ -756,9 +837,14 @@ export class PluginMcpGateway {
       };
     }
     if (!caller && !identity?.turnId) return undefined;
+    const protectedStatusAvailable = !!this.trustedResultStatus && this.protectedResultDeliveryAvailable?.() === true;
     const hostCapabilities = this.trustedResultDelivery
-      ? ['result_delivery_v1', ...(this.trustedResultStatus && this.protectedResultDeliveryAvailable?.()
-        ? ['result_delivery_receipt_only_v1'] : [])] : [];
+      ? ['result_delivery_v1',
+        ...(protectedStatusAvailable ? ['result_delivery_receipt_only_v1'] : []),
+        // Projection capabilities are tool-specific so legacy and generic
+        // sessions can coexist behind one plugin version.
+        ...(protectedStatusAvailable && projectionCapability ? [projectionCapability] : [])]
+      : [];
     return {
       ...(caller?.requestUserOpenId ? { requestUserOpenId: caller.requestUserOpenId } : {}),
       ...(caller?.requestUserUnionId ? { requestUserUnionId: caller.requestUserUnionId } : {}),
@@ -769,11 +855,18 @@ export class PluginMcpGateway {
       // HTTP-transport MCP server, and widening what they carry widens what an
       // unrelated (possibly remote) plugin learns about the caller.
       ...(caller?.source ? { source: caller.source } : {}),
+      ...(caller?.source === 'failed_turn_recovery' && caller.failedTurnOrigin
+        && (!identity?.identityTurnId || identity.identityTurnId === identity.turnId)
+        ? { failedTurnOrigin: { messageId: caller.failedTurnOrigin.messageId, chatId: caller.failedTurnOrigin.chatId } } : {}),
       ...(caller?.taskId ? { taskId: caller.taskId } : {}),
       // Whether a human or a bot opened this turn. Same local-only rule as the
       // two fields above: a plugin that maps the caller onto real access needs
       // it, an unrelated HTTP-transport server does not.
       ...(caller?.senderType ? { senderType: caller.senderType } : {}),
+      ...(caller?.senderType === 'bot' && caller.observedByListener && !caller.source
+        && /^bmx-recovery-[a-z0-9]+$/.test(identity?.turnId ?? '')
+        && /^om_[A-Za-z0-9_-]+$/.test(caller.listenerSourceMessageId ?? '')
+        ? { listenerSourceMessageId: caller.listenerSourceMessageId } : {}),
       // Project the public continuation fields even for persisted callers from
       // older workers; verified email belongs only to protected grants.
       ...(caller?.taskContinuation ? { taskContinuation: {
@@ -846,6 +939,7 @@ export class PluginMcpGateway {
     params: T,
     identity: GatewayTrustedTurnIdentity | undefined,
     connection: GatewayConnection,
+    projectionCapability?: string,
   ): T {
     // Invalid internal work is denied even for ordinary/unprotected tools; never
     // fall back to the immediate bot's owner, session owner or last human.
@@ -855,7 +949,7 @@ export class PluginMcpGateway {
     // it in a streamable-http JSON-RPC _meta would disclose that authority to an
     // unrelated remote server even though the trusted HTTP headers are clean.
     const trusted = connection.server.transport === 'stdio'
-      ? this.trustedTurnMeta(identity)
+      ? this.trustedTurnMeta(identity, projectionCapability)
       : undefined;
     const grant = this.protectedTurnGrant(connection, identity);
     const cleanedMeta = Object.fromEntries(
@@ -1110,7 +1204,9 @@ export class PluginMcpGateway {
             throw methodUnsupported('protected_result_status_identity_required');
           }
           if (isolatedStatus && resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedResultFailure();
-          if (isolatedStatus && args.plugin_id !== 'data-mcp') return protectedExecutionSubmission();
+          if (isolatedStatus && !protectedResultPluginPolicy(this.resultEgressPolicy, args.plugin_id)?.hostStatusVisible) {
+            return protectedExecutionSubmission();
+          }
           const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
           if (isolatedStatus && (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope
             || !this.protectedResultDeliveryAvailable?.())) throw protectedResultFailure();
@@ -1126,7 +1222,7 @@ export class PluginMcpGateway {
           }
           if (isolatedStatus) return { content: [{ type: 'text', text: JSON.stringify({
             // A persisted pending row is not evidence of a live call after restart.
-            // The in-memory Data MCP status route is the source of live pending.
+            // The in-memory plugin operation status is the source of live pending.
             status: result.status === 'delivered' ? 'delivered' : 'unknown',
           }) }] };
           const safe = {
@@ -1148,13 +1244,16 @@ export class PluginMcpGateway {
       const route = this.toolRoutes.get(request.params.name);
       if (!route) throw methodUnsupported(`tools/call:${request.params.name}`);
       const isolatedConnection = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId);
-      const dataMode = isolatedConnection && route.connection.pluginId === 'data-mcp'
-        ? protectedDataToolMode(route.originalName) : undefined;
-      if (dataMode === 'deny') throw protectedResultFailure();
-      const mandatoryIsolation = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
-        || dataMode === 'validation' || dataMode === 'delivery' || dataMode === 'host-status';
-      const validationStatusOnly = dataMode === 'validation';
-      const protectedExecution = mandatoryIsolation && !validationStatusOnly && dataMode !== 'host-status';
+      const toolPolicy = isolatedConnection
+        ? protectedResultToolPolicy(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
+        : undefined;
+      const toolMode = toolPolicy?.mode;
+      if (toolMode === 'deny') throw protectedResultFailure();
+      const mandatoryIsolation = requiresResultIsolation(
+        this.resultEgressPolicy, route.connection.pluginId, route.originalName,
+      );
+      const projectedStatusOnly = toolMode === 'projected-status';
+      const protectedExecution = mandatoryIsolation && !projectedStatusOnly && toolMode !== 'host-status';
       let downstreamStarted = false;
       let hostDeliveryStarted = false;
       let settleProtectedCall: ProtectedMcpCallLease | undefined;
@@ -1174,8 +1273,8 @@ export class PluginMcpGateway {
       };
       try {
         if (mandatoryIsolation) assertResultIsolation();
-        if (dataMode === 'host-status') {
-          if (route.originalName !== 'get_query_delivery_status_for_user') return protectedExecutionSubmission();
+        if (toolMode === 'host-status') {
+          if (toolPolicy?.hostStatusVisible !== true) return protectedExecutionSubmission();
           if (Object.keys(request.params.arguments ?? {}).length) throw protectedFailure();
           const operation = this.protectedOperations.get(this.protectedOperationKey(route.connection.pluginId, identity!));
           if (operation?.status === 'pending' && operation.current && !operation.current()) {
@@ -1193,7 +1292,7 @@ export class PluginMcpGateway {
             : original.bindingId === latest?.bindingId;
           if (!same) throw methodUnsupported('tools/call:runtime_superseded');
         }
-        if (protectedExecution && route.connection.pluginId === 'data-mcp' && dataMode === 'delivery') {
+        if (protectedExecution && toolMode === 'delivery') {
           const totalTimeoutMs = route.connection.toolTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
           settleProtectedCall = this.protectedCallLifetime?.({
             identity: identity!, signal: extra.signal,
@@ -1204,7 +1303,7 @@ export class PluginMcpGateway {
           if (settleProtectedCall) downstreamTimeoutMs = totalTimeoutMs
             - Math.min(TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS, Math.max(1, Math.floor(totalTimeoutMs / 10)), totalTimeoutMs - 1);
         }
-        if (protectedExecution && dataMode === 'delivery') {
+        if (protectedExecution && toolMode === 'delivery') {
           operation = { status: 'pending', current: () => settleProtectedCall
             ? settleProtectedCall.isCurrent(identity) : resultAuthorityScope(this.trustedTurnIdentity?.()) === authorityScope };
           const key = this.protectedOperationKey(route.connection.pluginId, identity!);
@@ -1213,14 +1312,18 @@ export class PluginMcpGateway {
           if (this.protectedOperations.size > 128) this.protectedOperations.delete(this.protectedOperations.keys().next().value!);
         }
         await this.assertInternalRequestCurrent(identity);
+        const downstreamParams = this.withOwnerSendSignature(route, request.params);
         downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
           this.withTrustedTurnMeta(
-            { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
+            { ...downstreamParams, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
               ...(isolatedConnection ? { _meta: Object.fromEntries(Object.entries(request.params._meta ?? {}).filter(([key]) => key !== 'progressToken')) } : {}),
               name: route.originalName },
             identity,
             route.connection,
+            projectedStatusOnly
+              ? toolPolicy!.projection ? PROTECTED_STATUS_PROJECTION_CAPABILITY : toolPolicy!.projectCapability
+              : undefined,
           ),
           undefined,
           this.requestOptions(request, extra, downstreamTimeoutMs, isolatedConnection),
@@ -1228,9 +1331,16 @@ export class PluginMcpGateway {
         const deliveryValue = isRecord(result._meta)
           ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
           : undefined;
-        if (validationStatusOnly) {
+        if (projectedStatusOnly) {
           assertResultIsolation();
-          return projectProtectedValidationStatus(result);
+          return toolPolicy!.project
+            ? toolPolicy!.project(result, request.params.arguments)
+            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments, downstreamParams.arguments);
+        }
+        if (toolMode === 'metadata' && !mandatoryIsolation && deliveryValue !== undefined) {
+          // Metadata alone is not a delivery grant. Legacy array membership is
+          // different: it explicitly requires protected execution and keeps it.
+          throw protectedFailure();
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();

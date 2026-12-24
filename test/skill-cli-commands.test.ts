@@ -1,3 +1,8 @@
+import { setSkillOverrideBody, setSkillDisabled } from '../src/services/customization-store.js';
+import { runCustomizeCommand } from '../src/core/skills/customize-command.js';
+import { parseAskQuestionsFile } from '../src/core/ask-args.js';
+import { parseAskFormValues } from '../src/core/ask-form.js';
+import { SEND_SKILL } from '../src/skills/definitions.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -113,25 +118,125 @@ describe('botmux skill session command', () => {
     expect(result.stdout).toContain('--layout result');
   });
 
+  it('loads the advertised send references without a manifest and rejects non-resource paths', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    const list = runSkillSessionCommand(['resources', 'botmux-send'], {});
+    expect(list.code).toBe(0);
+    expect(guide.length).toBeLessThan(SEND_SKILL.length / 2);
+    for (const file of list.stdout.trim().split('\n')) {
+      expect(guide).toContain(file);
+      const ref = runSkillSessionCommand(['read', 'botmux-send', file], {});
+      expect(ref.code).toBe(0);
+      expect(ref.stdout.trim()).not.toBe('');
+      expect(guide).not.toContain(ref.stdout.trim());
+    }
+    for (const path of ['../media.md', '/etc/passwd', 'constructor', '__proto__']) {
+      expect(runSkillSessionCommand(['read', 'botmux-send', path], {})).toMatchObject({ code: 1, stdout: '' });
+    }
+  });
+
+  it('applies the same layout snapshot to the guide and flag reference', () => {
+    const read = (env: Record<string, string>) =>
+      runSkillSessionCommand(['read', 'botmux-send', 'flags.md'], env).stdout;
+    const stale = { BOTMUX_REPLY_STYLE: '{"layout":false}' };
+    expect(read(stale)).toContain('--layout');
+    expect(read({ ...stale, BOTMUX_SESSION_ID: 's', BOTMUX_LARK_APP_ID: 'app' })).not.toContain('--layout');
+  });
+
+  it.each(['BOTMUX_CODEX_COMMENTARY_SUPPORTED', 'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED'])(
+    'selects card-aware guidance only for enabled %s', key => {
+      const show = (value: string) => runSkillSessionCommand(['show', 'botmux-send'], { [key]: value }).stdout;
+      expect(show('1')).not.toEqual(show('0'));
+      expect(show('0')).toEqual(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout);
+    });
+
+  it('exports a self-contained template that survives override round-trip and respects disable', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.code).toBe(0);
+    const template = exported.stdout;
+    // The export is the complete inlined template, not the compact guide and
+    // not the raw fragment table: it carries the dynamic layout chapter/row
+    // and the when-to-send list, but no virtual resource index.
+    expect(template).toContain('可选语义卡头');
+    const layoutRow = '| `--layout <result\\|progress\\|risk\\|blocked\\|handoff>` | 可选语义卡头；只用于关键节点 |';
+    expect(template.split(layoutRow).length - 1).toBe(1);
+    const flagsStart = template.indexOf('\n## 参数');
+    expect(flagsStart).toBeGreaterThan(0);
+    expect(template.indexOf(layoutRow)).toBeGreaterThan(flagsStart);
+    expect(template.slice(0, flagsStart)).not.toContain(layoutRow);
+    expect(template).toContain('## 什么时候不用');
+    expect(template).not.toContain('## 按需查阅');
+    // XPI is off by default in this env: the experimental --as section is
+    // gated out of the export so an override cannot bypass the gating.
+    expect(template).not.toContain('对方正在执行任务时');
+    expect(template).not.toContain('--as independent');
+
+    // Export → save as override → session show must preserve the same
+    // self-contained body (override bypasses the factory renderer).
+    setSkillOverrideBody('botmux-send', template);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(template.trim());
+    expect(shown).toContain('可选语义卡头');
+    expect(shown).toContain('--layout <result');
+    expect(shown).not.toContain('对方正在执行任务时');
+    expect(runSkillSessionCommand(['resources', 'botmux-send'], {}).stdout.trim()).toBe('');
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+
+    setSkillOverrideBody('botmux-send', '# Local guide');
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout.trim()).toBe('# Local guide');
+    setSkillDisabled('botmux-send', true);
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).code).not.toBe(0);
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+  });
+
+  it('carries recipe style through export → override → show instead of resurrecting factory recipes', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    vi.stubEnv('BOTMUX_REPLY_STYLE', JSON.stringify({ recipes: false }));
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.stdout).not.toContain('可选排版配方');
+    expect(exported.stdout).not.toContain('结果摘要');
+    // Save the exported body as an override; the override path bypasses the
+    // factory renderer, so the exported recipe decision must be self-contained.
+    setSkillOverrideBody('botmux-send', exported.stdout);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(exported.stdout.trim());
+    expect(shown).not.toContain('可选排版配方');
+    expect(shown).not.toContain('结果摘要');
+  });
+
+  it('accepts skip, custom text, defaults and multiple choices in the shipped ask form', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-ask'], {}).stdout;
+    const json = guide.match(/```json\n(\[[\s\S]*?\])\n```/)![1];
+    const questions = parseAskQuestionsFile(json);
+    const [first, , multi] = questions;
+    const selected = multi.options.slice(0, 2).map(o => o.key);
+    expect(parseAskFormValues(questions, { q0: 'skip', q1: 'custom', q2: selected }))
+      .toEqual({ answers: [['skip'], [], selected, []], inputs: [null, 'custom', null, null] });
+    expect(parseAskFormValues(questions, { q0: first.defaultSelectedKeys, q2: ['skip'] })?.answers)
+      .toEqual([first.defaultSelectedKeys, [], ['skip'], []]);
+    expect(parseAskFormValues(questions, {})).toBeNull();
+  });
+
   it('reads relative resources', () => {
     expect(runSkillSessionCommand(['read', 'deploy', 'references/release.md'], { BOTMUX_SESSION_ID: 's1' }).stdout).toContain('# Release');
   });
 
   it('enumerates an empty resource set for an in-memory built-in without a session manifest', () => {
-    const result = runSkillSessionCommand(['resources', 'botmux-send'], {
+    const result = runSkillSessionCommand(['resources', 'botmux-history'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({ code: 0, stdout: '\n', stderr: '' });
   });
 
   it('reports that in-memory built-ins have no readable sidecar resources', () => {
-    const result = runSkillSessionCommand(['read', 'botmux-send', 'references/demo.md'], {
+    const result = runSkillSessionCommand(['read', 'botmux-history', 'references/demo.md'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({
       code: 1,
       stdout: '',
-      stderr: 'built-in skill botmux-send has no resources\n',
+      stderr: 'built-in skill botmux-history has no resources\n',
     });
   });
 
@@ -1063,6 +1168,53 @@ describe('botmux skill under the doubao sbox shell (no BOTMUX_SESSION_ID)', () =
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('# Deploy');
   });
+
+  it('does not reopen stale opencode2 env after native loss, conflict, or store failure', () => {
+    const nativeId = 'ses_currentBBBBBBBBBBBBBBBB';
+    const env = { BOTMUX_SESSION_ID: 's1', OPENCODE_SESSION_ID: nativeId };
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s1: { sessionId: 's1', status: 'active', cliId: 'opencode2', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA' },
+      s2: { sessionId: 's2', status: 'closed', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const missing = runSkillSessionCommand(['list', '--json'], env);
+    expect(missing.code).toBe(2);
+    expect(missing.stdout).toBe('');
+    expect(missing.stderr).toContain('missing BOTMUX_SESSION_ID');
+
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s2: { sessionId: 's2', status: 'active', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    seedPersistedSessionRows(dataDir, 'cli_capture_b', {
+      s3: { sessionId: 's3', status: 'active', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const duplicated = runSkillSessionCommand(['list', '--json'], env);
+    expect(duplicated.code).toBe(2);
+    expect(duplicated.stdout).toBe('');
+
+    seedPersistedSessionRows(dataDir, 'cli_capture_b', {
+      s3: { sessionId: 's3', status: 'closed', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const corrupt = join(dataDir, 'session-stores', 'cli_z_corrupt');
+    mkdirSync(corrupt, { recursive: true });
+    writeFileSync(join(corrupt, 'sessions.db'), 'not a sqlite database');
+    const unreadable = runSkillSessionCommand(['list', '--json'], env);
+    expect(unreadable.code).toBe(2);
+    expect(unreadable.stdout).toBe('');
+    expect(unreadable.stderr).toContain('missing BOTMUX_SESSION_ID');
+  });
+
+  it('preserves explicit OpenCode v1 env when no active opencode2 binding exists', () => {
+    const nativeId = 'ses_currentBBBBBBBBBBBBBBBB';
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s1: { sessionId: 's1', status: 'active', cliId: 'opencode', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA' },
+      s2: { sessionId: 's2', status: 'closed', cliId: 'opencode', cliSessionId: nativeId },
+    });
+    const result = runSkillSessionCommand(['show', 'deploy'], {
+      BOTMUX_SESSION_ID: 's1', OPENCODE_SESSION_ID: nativeId,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('# Deploy');
+  });
 });
 
 describe('resolveSessionId gating (recording lookup, no store)', () => {
@@ -1101,5 +1253,131 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
   it('fails closed to undefined when the lookup throws', () => {
     const lookup = vi.fn(() => { throw new Error('store unreadable'); });
     expect(resolveSessionId({ MCP_VM_CONVERSATION_ID: '38450000000000001' }, lookup)).toBeUndefined();
+  });
+
+  it('resolves Antigravity shared-server sessions via ANTIGRAVITY_ROOT_CONVERSATION_ID / ANTIGRAVITY_CONVERSATION_ID', () => {
+    const rootUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const childUuid = 'f7425129-8cdf-4cd2-952a-abed5ec354fe';
+    const lookup = vi.fn(() => 's-agy');
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: rootUuid,
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookup)).toBe('s-agy');
+    expect(lookup).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: rootUuid,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const lookupChild = vi.fn(() => 's-agy-2');
+    expect(resolveSessionId({ ANTIGRAVITY_CONVERSATION_ID: childUuid }, lookupChild)).toBe('s-agy-2');
+    expect(lookupChild).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: childUuid,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const lookupBad = vi.fn(() => 's-never');
+    expect(resolveSessionId({ ANTIGRAVITY_CONVERSATION_ID: 'not-a-uuid' }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: '',
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: '   ',
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookupBad)).toBeUndefined();
+    expect(lookupBad).not.toHaveBeenCalled();
+
+    const lookupUpper = vi.fn(() => 's-agy-upper');
+    expect(resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: rootUuid.toUpperCase(),
+    }, lookupUpper)).toBe('s-agy-upper');
+    expect(lookupUpper).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: rootUuid.toLowerCase(),
+      requireSharedServerTransport: 'agy-connect',
+    });
+  });
+
+  it('resolves mixed Doubao/Antigravity identities without letting variable order select another session', () => {
+    const env = {
+      MCP_VM_CONVERSATION_ID: '38450000000000001',
+      ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74',
+    };
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'doubao' ? 's-doubao' : 's-agy');
+    expect(resolveSessionId(env, conflict)).toBeUndefined();
+    expect(conflict).toHaveBeenCalledWith({ cliId: 'doubao', cliSessionId: env.MCP_VM_CONVERSATION_ID });
+    expect(conflict).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: env.ANTIGRAVITY_CONVERSATION_ID,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const onlyAgy = vi.fn((opts: { cliId: string }) => opts.cliId === 'antigravity' ? 's-agy' : undefined);
+    expect(resolveSessionId(env, onlyAgy)).toBe('s-agy');
+    expect(onlyAgy).toHaveBeenCalledTimes(2);
+
+    const sameOwner = vi.fn(() => 's-shared');
+    expect(resolveSessionId(env, sameOwner)).toBe('s-shared');
+    expect(sameOwner).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolves OpenCode 2 shared-service sessions via OPENCODE_SESSION_ID and fails closed on conflicts', () => {
+    const ocSid = 'ses_0123456789abcdef0123456789';
+    const agyUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const lookup = vi.fn(() => 's-oc2');
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: `  ${ocSid}  ` }, lookup)).toBe('s-oc2');
+    expect(lookup).toHaveBeenCalledWith({ cliId: 'opencode2', cliSessionId: ocSid });
+
+    const lookupBad = vi.fn(() => 's-never');
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: 'bad-id' }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: 'ses_' }, lookupBad)).toBeUndefined();
+    expect(lookupBad).not.toHaveBeenCalled();
+
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-oc2' : 's-agy');
+    expect(resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: agyUuid,
+      OPENCODE_SESSION_ID: ocSid,
+    }, conflict)).toBeUndefined();
+  });
+
+  it('lets a unique OpenCode 2 native binding outrank stale explicit env but preserves v1 fallback', () => {
+    const ocSid = 'ses_0123456789abcdef0123456789';
+    const agyUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const native = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-current' : undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, native)).toBe('s-current');
+    expect(native).toHaveBeenCalledWith({ cliId: 'opencode2', cliSessionId: ocSid });
+
+    // No opencode2 hit: this may be OpenCode v1, so explicit env remains valid.
+    const v1 = vi.fn(() => undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 's-v1', OPENCODE_SESSION_ID: ocSid,
+    }, v1)).toBe('s-v1');
+
+    const vanished = vi.fn(() => undefined);
+    const opencode2Ambient = vi.fn(() => ({ cliId: 'opencode2' as const, conflicted: false }));
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, vanished, opencode2Ambient)).toBeUndefined();
+
+    const ambiguous = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? ['s-a', 's-b'] : undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, ambiguous)).toBeUndefined();
+
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-current' : 's-agy');
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient',
+      ANTIGRAVITY_CONVERSATION_ID: agyUuid,
+      OPENCODE_SESSION_ID: ocSid,
+    }, conflict)).toBeUndefined();
+
+    const unreadable = vi.fn(() => { throw new Error('store unreadable'); });
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, unreadable)).toBeUndefined();
   });
 });

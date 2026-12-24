@@ -41,7 +41,7 @@ import {
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { IdleDetector, stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
@@ -87,7 +87,7 @@ function createIsolatedAgySandbox(queuedMessages: 'queue' | 'send-immediately' =
   const isoAgyDir = join(homeDir, '.gemini', 'antigravity-cli');
   const isoCacheDir = join(isoAgyDir, 'cache');
   mkdirSync(isoCacheDir, { recursive: true });
-  for (const name of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt']) {
+  for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session', 'installation_id', 'jetski_state.pbtxt']) {
     const src = join(realAgyDir, name);
     if (existsSync(src)) copyFileSync(src, join(isoAgyDir, name));
   }

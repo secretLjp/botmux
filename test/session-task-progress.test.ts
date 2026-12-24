@@ -395,6 +395,132 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
   });
 
+  it("keeps completed Codex children on their own turn while allowing a later follow-up", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "14");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abce00";
+    const review = "01234567-89ab-4def-8123-456789abce01";
+    const waiting = "01234567-89ab-4def-8123-456789abce02";
+    const rollout = join(day, `rollout-2026-12-14T12-00-00-${cliSessionId}.jsonl`);
+    const first = Date.parse("2026-12-14T12:00:00Z");
+    const second = first + 60_000;
+    const event = (timestamp: number, payload: unknown) => ({
+      timestamp: new Date(timestamp).toISOString(), type: "event_msg", payload,
+    });
+    const call = (name: string, id: string) => ({
+      type: "response_item",
+      payload: { type: "function_call", name, call_id: id, arguments: JSON.stringify({ task_name: id }) },
+    });
+    const agent = (timestamp: number, thread: string, kind: string, id: string) => event(timestamp, {
+      type: "item_completed", item: { type: "SubAgentActivity", kind, id, agent_thread_id: thread },
+    });
+    const append = (...entries: unknown[]) =>
+      writeFileSync(rollout, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      event(first, { type: "task_started", turn_id: "first" }),
+      call("spawn_agent", "independent_review"),
+      agent(first + 1_000, review, "started", "independent_review"),
+      agent(first + 2_000, review, "completed", "review-complete"),
+      call("spawn_agent", "background"),
+      agent(first + 3_000, waiting, "started", "background"),
+    );
+    const session = { sessionId: "botmux-turn-scope", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, title: "independent_review", state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+
+    // The live card can render before the provider appends a new native turn.
+    expect(readSessionTaskProgress({ ...session, turnReceivedAtMs: second }).children)
+      .toMatchObject([{ id: waiting, state: "running" }]);
+    append(
+      event(second + 1_000, { type: "task_started", turn_id: "second" }),
+      agent(second + 2_000, review, "completed", "review-complete"),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: waiting, state: "running" }]);
+
+    append(
+      call("followup_task", "review-followup"),
+      agent(second + 3_000, review, "interacted", "review-followup"),
+      agent(second + 4_000, review, "completed", "review-second-complete"),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+    __resetTaskProgressCacheForTest();
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+    append(
+      agent(second + 5_000, waiting, "completed", "background-complete"),
+      event(second + 60_000, { type: "task_started", turn_id: "third" }),
+    );
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+    expect(shouldRenderTaskProgress(readSessionTaskProgress(session))).toBe(false);
+  });
+
+  it("does not re-stamp an already-settled Codex child from a repeated status map in a later turn", () => {
+    // The wait/status tool result can be delivered again for the same agent in a
+    // later turn. Settlement turn/time must stay bound to the first transition,
+    // otherwise the repeated terminal map reopens the previous turn's row.
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "14");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abce10";
+    const oldAgent = "01234567-89ab-4def-8123-456789abce11";
+    const newAgent = "01234567-89ab-4def-8123-456789abce12";
+    const rollout = join(day, `rollout-2026-12-14T13-00-00-${cliSessionId}.jsonl`);
+    const first = Date.parse("2026-12-14T13:00:00Z");
+    const second = first + 60_000;
+    const event = (timestamp: number, payload: unknown) => ({
+      timestamp: new Date(timestamp).toISOString(), type: "event_msg", payload,
+    });
+    const item = (payload: unknown) => ({ type: "response_item", payload });
+    const spawn = (callId: string, agentId: string) => [
+      item({ type: "function_call", name: "spawn_agent", call_id: callId, arguments: JSON.stringify({ task_name: callId }) }),
+      item({ type: "function_call_output", call_id: callId, output: JSON.stringify({ agent_id: agentId }) }),
+    ];
+    const statusMap = (callId: string, status: Record<string, unknown>) => item({
+      type: "function_call_output", call_id: callId, output: JSON.stringify({ status }),
+    });
+    const append = (...entries: unknown[]) =>
+      writeFileSync(rollout, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      event(first, { type: "task_started", turn_id: "first" }),
+      ...spawn("sp-old", oldAgent),
+      statusMap("wait-1", { [oldAgent]: { completed: "done" } }),
+    );
+    const session = { sessionId: "botmux-turn-scope-status", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: oldAgent, state: "done" },
+    ]);
+
+    append(
+      event(second, { type: "task_started", turn_id: "second" }),
+      // Re-delivered terminal map for the OLD agent after the turn boundary.
+      statusMap("wait-2", { [oldAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+    __resetTaskProgressCacheForTest();
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+
+    // Positive control: a genuinely new child settled in the current turn shows.
+    append(
+      ...spawn("sp-new", newAgent),
+      statusMap("wait-3", { [newAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: newAgent, state: "done" },
+    ]);
+  });
+
   it("reopens a completed Codex row across incremental appends for a followup second turn", () => {
     process.env.SESSION_DATA_DIR = join(root, "data");
     process.env.CODEX_HOME = join(root, "codex-home");
@@ -579,6 +705,41 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(isTaskProgressSettled(finished)).toBe(true);
   });
 
+  it("scopes Antigravity reports to user turns while carrying live children through cached reads", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-turns", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce00" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (...entries: unknown[]) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+      const ids = ["11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"];
+      const report = (sender: string, created_at: string) => ({
+        type: "USER_INPUT", source: "SYSTEM", created_at,
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${sender} content=Done\n</SYSTEM_MESSAGE>`,
+      });
+      append(
+        { type: "PLANNER_RESPONSE", tool_calls: ids.map(Role => ({ name: "invoke_subagent", args: { Role } })) },
+        ...ids.map(conversationId => ({ type: "GENERIC", content: JSON.stringify({ conversationId }) })),
+        report(ids[0], "2026-12-16T07:11:13Z"),
+      );
+      expect(readSessionTaskProgress(session).children).toMatchObject([{ state: "reported" }, { state: "running" }]);
+      const next = { ...session, turnReceivedAtMs: Date.parse("2026-12-16T07:36:14.500Z") };
+      // The first card can precede the native USER_INPUT.
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "running" }]);
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" }, report(ids[1], "2026-12-16T07:36:14Z"));
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "reported" }]);
+      expect(readSessionTaskProgress(session).children).toEqual(readSessionTaskProgress(next).children);
+      append({ type: "USER_INPUT" });
+      expect(readSessionTaskProgress(session).children).toEqual([]);
+      expect(readSessionTaskProgress({ ...session, fresh: true }).children).toEqual([]);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -620,6 +781,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
       { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "reported" },
       { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
     ]);
+    expect(parseNativeSubagents([...entries, { type: "USER_INPUT", source: "USER_EXPLICIT" }], "antigravity")).toEqual([]);
   });
 
   it("tracks Antigravity child reports from system messages without treating the reported result as success", () => {
@@ -725,6 +887,105 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
   });
   const claudeState = (entries: any[], id = "tu-agent") =>
     parseNativeSubagents(entries, "claude").find(child => child.id === id)?.state;
+
+  it("drops Claude children that settled before this turn and keeps the ones still running", () => {
+    const previous = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const sessionId = "01234567-89ab-4def-8123-456789abcdef";
+      const dir = join(root, ".claude", "projects", "-repo");
+      mkdirSync(dir, { recursive: true });
+      const at = (time: string) => `2026-12-04T${time}Z`;
+      const result = (id: string, time: string, extra: object = {}) => ({
+        type: "user", timestamp: at(time),
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok", ...extra }] },
+      });
+      const append = (...entries: unknown[]) =>
+        writeFileSync(join(dir, `${sessionId}.jsonl`), entries.map(entry => `${JSON.stringify(entry)}\n`).join(""), { flag: "a" });
+      append(
+        claudeLaunch("tu-sync", "Task", at("00:00:00.000")), result("tu-sync", "00:00:05.000"),
+        claudeLaunch("tu-failed", "Task", at("00:00:00.000")), result("tu-failed", "00:00:05.000", { is_error: true }),
+        claudeLaunch("tu-agent", "Agent", at("00:00:00.000")), claudeAsyncAck("tu-agent", "ag-1", at("00:00:01.000")),
+      );
+      const session = { cliId: "claude-code" as const, sessionId, cwd: "/repo" };
+      const states = (turnStartedAtMs?: number) =>
+        readSessionTaskProgress({ ...session, turnStartedAtMs }).children.map(child => `${child.id}:${child.state}`);
+      const second = Date.parse(at("00:01:00.000"));
+      expect(states()).toEqual(["tu-sync:done", "tu-failed:failed", "tu-agent:running"]);
+      expect(states(second)).toEqual(["tu-agent:running"]);
+      append(claudeNotice({ timestamp: at("00:02:00.000") }));
+      // It finished during the second turn, and belongs to the past for a third one.
+      expect(states(second)).toEqual(["tu-agent:done"]);
+      expect(states(Date.parse(at("00:03:00.000")))).toEqual([]);
+      __resetTaskProgressCacheForTest();
+      expect(states(second)).toEqual(["tu-agent:done"]);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it("keeps a resumed Agent whose new completion notice has no timestamp (fail-open)", () => {
+    // 第一代在本轮边界之前完成；本轮内 Agent 被恢复，随后收到一条没有时间戳的新完成通知。
+    // 恢复清掉上一代 lastSettledAtMs 后，新结算没有可靠时间，按 fail-open 保留：
+    // 既不能沿用旧时刻把本轮完成误隐藏，也不能把 resume 下界冒充完成时刻去过滤。
+    const previous = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const sessionId = "01234567-89ab-4def-8123-456789abcdef";
+      const dir = join(root, ".claude", "projects", "-repo");
+      mkdirSync(dir, { recursive: true });
+      const at = (time: string) => `2026-12-04T${time}Z`;
+      const append = (...entries: unknown[]) =>
+        writeFileSync(join(dir, `${sessionId}.jsonl`), entries.map(entry => `${JSON.stringify(entry)}\n`).join(""), { flag: "a" });
+      append(
+        claudeLaunch("tu-agent", "Agent", at("00:00:00.000")),
+        claudeAsyncAck("tu-agent", "ag-1", at("00:00:01.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: at("00:04:00.000"), result: "gen1" }),
+        claudeResume(at("00:05:00.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: null, result: "gen2-new-result" }),
+      );
+      const readAt = (boundary: number) => readSessionTaskProgress({
+        cliId: "claude-code" as const, sessionId, cwd: "/repo", turnStartedAtMs: boundary,
+      }).children.map(child => `${child.id}:${child.state}`);
+      // 本轮边界（恢复发生在轮内）：保留。
+      expect(readAt(Date.parse(at("00:04:30.000")))).toContain("tu-agent:done");
+      // 无时间戳 => 无法可靠归属到某一轮，后续边界也 fail-open 保留（不做猜测性过滤）。
+      expect(readAt(Date.parse(at("00:10:00.000")))).toContain("tu-agent:done");
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it("filters a resumed Agent whose new completion carries a timestamp before a later turn", () => {
+    // 与上一例对照：新完成有真实时间戳时，跨轮过滤仍然准确，不依赖 resume 下界。
+    const previous = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const sessionId = "01234567-89ab-4def-8123-456789abcdef";
+      const dir = join(root, ".claude", "projects", "-repo");
+      mkdirSync(dir, { recursive: true });
+      const at = (time: string) => `2026-12-04T${time}Z`;
+      const append = (...entries: unknown[]) =>
+        writeFileSync(join(dir, `${sessionId}.jsonl`), entries.map(entry => `${JSON.stringify(entry)}\n`).join(""), { flag: "a" });
+      append(
+        claudeLaunch("tu-agent", "Agent", at("00:00:00.000")),
+        claudeAsyncAck("tu-agent", "ag-1", at("00:00:01.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: at("00:04:00.000"), result: "gen1" }),
+        claudeResume(at("00:05:00.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: at("00:06:00.000"), result: "gen2" }),
+      );
+      const readAt = (boundary: number) => readSessionTaskProgress({
+        cliId: "claude-code" as const, sessionId, cwd: "/repo", turnStartedAtMs: boundary,
+      }).children.map(child => `${child.id}:${child.state}`);
+      expect(readAt(Date.parse(at("00:05:30.000")))).toContain("tu-agent:done");
+      expect(readAt(Date.parse(at("00:10:00.000")))).not.toContain("tu-agent:done");
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
 
   it("ignores api-request-blob copies in both the notification and async-ack directions", () => {
     const copiedLaunch = { ...claudeLaunch(), type: "api-request-blob" };

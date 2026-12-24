@@ -187,6 +187,11 @@ export interface AntigravityQuietFlushIdleInput {
   hasPendingTasks: boolean;
   /** A started turn with no terminal yet is still live in the bridge queue. */
   hasActiveStartedTurn: boolean;
+  /** A queued head was parked specifically behind an unresolved shared-Server
+   *  transcript predecessor whose early OSC idle was already consumed by the
+   *  blocked write cycle. The candidate final now settles that predecessor, so
+   *  the release no longer needs a live `heldWorking` record. */
+  sharedPredecessorRedrive?: boolean;
 }
 
 /** Decide whether a quiet-tick trailing-final flush may release a stale OSC
@@ -198,14 +203,67 @@ export interface AntigravityQuietFlushIdleInput {
  *  candidate and this tick a concurrent tool call or follow-up USER_INPUT can
  *  clear `provisionalFinal`, so the ingest may emit no matching `assistant_final`
  *  (or a `turn_aborted` with a different uuid). Releasing the hold then would
- *  end a still-active turn. A newly started successor turn likewise vetoes. */
+ *  end a still-active turn. A newly started successor turn likewise vetoes.
+ *
+ *  `sharedPredecessorRedrive` is the one explicit exception to the
+ *  `heldWorking` requirement: when the OSC idle arrived before the transcript
+ *  final and the parked flush consumed that edge, the transcript terminal is
+ *  the only remaining release signal and must still re-drive the queue. */
 export function shouldFireIdleAfterAntigravityQuietFlush(
   input: AntigravityQuietFlushIdleInput,
 ): boolean {
   return input.flushedCandidateFinal
-    && input.heldWorking
     && !input.hasPendingTasks
-    && !input.hasActiveStartedTurn;
+    && !input.hasActiveStartedTurn
+    && (input.heldWorking || input.sharedPredecessorRedrive === true);
+}
+
+export interface AntigravityInterruptedSettleIdleInput {
+  /** The interrupted owner was precisely closed by this settle (its abort
+   *  ingest set `finalText`). A mismatched/unmatched abort must not release. */
+  ownerSettled: boolean;
+  /** OSC 7501 still holds a non-blocked `working` record. A `blocked` record
+   *  makes `programStatusHeldWorking()` false, so a human gate is covered. */
+  heldWorking: boolean;
+  /** Live footer/transcript background tasks or subagents still running. */
+  hasPendingBackgroundWork: boolean;
+  /** Any bridge queue turn other than the settled owner is still unresolved:
+   *  started or not, type-ahead queued or merely admitted, unless passed by a
+   *  successor. The OSC 7501 stream is global and unattributed, so while such
+   *  a turn exists the held `working` may belong to the successor's fresh
+   *  report (the early-OSC window this PR fixes) rather than the cancelled
+   *  owner. Releasing it would drop the successor's turn identity. */
+  hasUnresolvedBridgeTurn: boolean;
+  /** A current-generation raw passthrough command (e.g. `/clear`) is still
+   *  armed in `LocalPassthroughTurnTracker` and is not represented in the
+   *  bridge queue. It is a live successor that `markPromptReady` would settle
+   *  early as `nothing_to_send`. */
+  hasPendingLocalPassthrough: boolean;
+  /** The current botmux/capture/authority turn identity has advanced past the
+   *  settled owner to a different turn, i.e. a newer input cycle owns the
+   *  global OSC hold. */
+  hasSuccessorIdentity: boolean;
+  /** A queued head is parked behind a shared-Server transcript predecessor
+   *  whose early OSC idle was consumed/lost. The interrupted settle cleared
+   *  that predecessor, so the release need not still see `heldWorking`; all
+   *  the successor/background/passthrough vetoes above still apply. */
+  sharedPredecessorRedrive?: boolean;
+}
+
+/** Decide whether the explicit `antigravity_interrupted` settle may release a
+ *  lingering OSC 7501 `working` hold via `fireIdle()`. The interrupted screen
+ *  is authoritative terminal evidence for the owner, but the release stays
+ *  fail-closed against live background work and any successor that owns a
+ *  newer cycle (bridge queue, raw passthrough tracker, or turn identity). */
+export function shouldReleaseHeldWorkingAfterAntigravityInterrupted(
+  input: AntigravityInterruptedSettleIdleInput,
+): boolean {
+  return input.ownerSettled
+    && !input.hasPendingBackgroundWork
+    && !input.hasUnresolvedBridgeTurn
+    && !input.hasPendingLocalPassthrough
+    && !input.hasSuccessorIdentity
+    && (input.heldWorking || input.sharedPredecessorRedrive === true);
 }
 
 export interface ProgramStatusLeaseRefreshInput {
@@ -350,4 +408,81 @@ export function decideFirstPromptTimeoutProgramStatus(
     return { action: 'hold-hard-timeout', state, reason: 'composer-unverified' };
   }
   return { action: 'fallback-ready', state };
+}
+
+export interface BusyProbeProgramStatusHoldInput {
+  cliId?: string;
+  programStatusActive: boolean;
+  programStatusBlock: ProgramStatusBlock | null;
+  programStatusHeldWorking: boolean;
+}
+
+/**
+ * Whether an active OSC 7501 status must hold a screen-based busy probe (and
+ * its bounded stale-busy fallback) back from declaring `prompt_ready`.
+ *
+ * - `blocked` holds every CLI: a permission / question / auth gate must never
+ *   be overruled by an absent busy marker or a static screen.
+ * - `working` holds Antigravity (`cliId === 'antigravity'`): Antigravity
+ *   declares `programStatusFollowsInputCycle` and
+ *   `programStatusYieldsToTranscriptTerminal`, and emits `working` before its
+ *   log / transcript / busy footer catch up (e.g. first turn after `/clear`).
+ *   Other CLIs (notably Pi / oh-my-pi) keep their existing probe fallback when
+ *   an OSC `idle` report is lost.
+ */
+export function programStatusHoldReasonForBusyProbe(
+  input: BusyProbeProgramStatusHoldInput,
+): 'blocked' | 'working' | undefined {
+  if (!input.programStatusActive) return undefined;
+  if (input.programStatusBlock !== null) return 'blocked';
+  if (input.cliId === 'antigravity' && input.programStatusHeldWorking) return 'working';
+  return undefined;
+}
+
+export interface StaleAntigravityWorkingProbeInput {
+  cliId?: string;
+  programStatusActive: boolean;
+  programStatusBlock: ProgramStatusBlock | null;
+  programStatusHeldWorking: boolean;
+  /** Structured adapter session-state busy (submit grace / open transcript step). */
+  sessionStateBusy: boolean;
+  /** Authoritative live screen positively shows `readyPattern` and no `busyPattern`. */
+  idleComposerVerified: boolean;
+  /** Antigravity transcript holds a provisional final awaiting its quiet flush. */
+  hasProvisionalFinal: boolean;
+  /** Antigravity transcript or footer still reports pending background work. */
+  hasPendingBackgroundWork: boolean;
+  /** Bridge queue holds a started turn that has not reached a terminal final yet. */
+  hasActiveStartedTurn: boolean;
+  /** Milliseconds since the last accepted OSC 7501 status report. */
+  programStatusQuietMs: number;
+  /** Milliseconds since the last PTY output or Web terminal input. */
+  ptyQuietMs: number;
+  /** Minimum OSC + PTY silence required before treating a missing closing
+   *  `idle` / `done` / `error` frame as lost (matches `STALE_PROGRAM_STATUS_QUIET_MS`). */
+  staleQuietMs: number;
+}
+
+/**
+ * Bounded lost-`idle` backstop for Antigravity when an OSC 7501 `working` hold
+ * outlives a turn that has no `provisionalFinal` and no open started turn in
+ * the bridge queue (e.g. a silent command, pre-transcript cancel, or error
+ * screen whose closing OSC report was lost).
+ *
+ * When a `provisionalFinal` or an open started turn is present, the transcript
+ * quiet-flush / terminal path owns turn completion so long silent thinking or
+ * pending answers are never bypassed. Never overrides a `blocked` human gate,
+ * live transcript/footer work, or an actively outputting / non-idle viewport.
+ */
+export function shouldReleaseStaleAntigravityWorkingForBusyProbe(
+  input: StaleAntigravityWorkingProbeInput,
+): boolean {
+  if (input.cliId !== 'antigravity') return false;
+  if (!input.programStatusActive || input.programStatusBlock !== null || !input.programStatusHeldWorking) {
+    return false;
+  }
+  if (input.sessionStateBusy || !input.idleComposerVerified) return false;
+  if (input.hasProvisionalFinal || input.hasPendingBackgroundWork || input.hasActiveStartedTurn) return false;
+  return input.programStatusQuietMs >= input.staleQuietMs
+    && input.ptyQuietMs >= input.staleQuietMs;
 }

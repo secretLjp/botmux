@@ -27,7 +27,8 @@ import * as scheduler from './scheduler.js';
 import { publishTurnCliIdentity } from './turn-cli-identity.js';
 import { clearRestoredLapses } from './capability-authorization.js';
 import { releaseActiveIdentityTurn } from './active-identity-turns.js';
-import { larkTransportEnabled, type DaemonSession } from './types.js';
+import { type DaemonSession } from './types.js';
+import { larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { findActiveBySessionId, identityStorageModelForDaemonSession } from './worker-pool.js';
 
 export type DetachedIdentityRouteTool = IdentityRouteTool;
@@ -59,7 +60,7 @@ export function resolveAuthorizedScheduledSession(
   if (!larkAppId || !chatId) return null;
   let botConfig: BotConfig;
   try { botConfig = getBot(larkAppId).config; } catch { return null; }
-  if (!larkTransportEnabled({ chatId, apiOnly: botConfig.apiOnly })) return null;
+  if (!larkToolIdentityEnabled({ chatId, apiOnly: botConfig.apiOnly })) return null;
   const taskId = parseScheduledTurnId(scheduledTurnId);
   if (!taskId) return null;
   const authority = scheduler.getScheduleAuthorityRecord(taskId, larkAppId);
@@ -171,9 +172,9 @@ function unquoteEnvAssignment(body: string, key: string): string | undefined {
   return undefined;
 }
 
-function cachedIdentityNeedsRefresh(env: string | undefined, job: BackgroundExecutionRegistration): boolean {
+export function cachedIdentityNeedsRefresh(env: string | undefined, openId: string): boolean {
   if (!env || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_MODE') === 'denied'
-    || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_OPEN_ID') !== job.openId) return true;
+    || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_OPEN_ID') !== openId) return true;
   // Inspect every actual regional field, including i18nbd and tx.
   for (const line of env.split('\n')) {
     const key = line.slice(0, line.indexOf('='));
@@ -207,7 +208,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   const current = () => recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, input.tool);
   // Legacy Lark UATs are opaque (no exp claim); ask the provider each time.
   if (referenceTool === 'lark-cli' || !current() || cachedIdentityNeedsRefresh(
-    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, referenceTool), ctx.job)) {
+    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, referenceTool), ctx.job.openId)) {
     const flightKey = JSON.stringify([input.sessionDataDir, ctx.job.id]);
     let pending = inFlightPublishes.get(flightKey);
     if (!pending) {

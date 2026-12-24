@@ -62,22 +62,16 @@ describe('requestCredentialGrant', () => {
     expect(platformCredentialsUrl({ binding: BINDING })).toBe('https://platform.example.test/credentials');
   });
 
-  it('carries hosted proof fields and preserves the complete consent_missing hostedTurn', async () => {
+  it('preserves the complete consent_missing hostedTurn', async () => {
     const hostedTurn = {
       turnGrantId: 'grant-hosted-0001',
       authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
       expiresAt: 2_000_000,
     };
-    const { calls, http } = fakeHttp([{ status: 403, json: {
+    const { http } = fakeHttp([{ status: 403, json: {
       error: 'consent_missing', authorizeUrl: 'https://platform.example.test/credentials', hostedTurn,
     } }]);
-    const result = await requestCredentialGrant({
-      ...REQ,
-      hostedTurn: { turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
-    }, { binding: BINDING, http });
-    expect(calls[0]!.body).toMatchObject({
-      turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001',
-    });
+    const result = await requestCredentialGrant(REQ, { binding: BINDING, http });
     expect(result).toEqual({
       ok: false, reason: 'consent_missing', error: 'consent_missing',
       authorizeUrl: hostedTurn.authorizeUrl, hostedTurn,
@@ -91,20 +85,6 @@ describe('requestCredentialGrant', () => {
     } }]);
     expect(await requestCredentialGrant(REQ, { binding: BINDING, http }))
       .toEqual({ ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' });
-  });
-
-  it('rejects a consent response whose grant differs from the requested source', async () => {
-    const { http } = fakeHttp([{ status: 403, json: {
-      error: 'consent_missing',
-      hostedTurn: {
-        turnGrantId: 'grant-other',
-        authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-other', expiresAt: 2_000_000,
-      },
-    } }]);
-    const result = await requestCredentialGrant({
-      ...REQ, hostedTurn: { turnGrantId: 'grant-requested', requestDigest: 'digest-hosted-0001' },
-    }, { binding: BINDING, http });
-    expect(result).toEqual({ ok: false, reason: 'invalid_response', error: 'invalid hostedTurn' });
   });
 
   it('requests one regional partition and ignores unknown region names and states', async () => {
@@ -597,4 +577,44 @@ describe('optional actual Lark grant scope metadata',()=>{
    variables:{LARKSUITE_CLI_APP_ID:'cli_platform',LARKSUITE_CLI_USER_ACCESS_TOKEN:'u-at'}}}]);
   expect(await requestCredentialGrant(REQ,{binding:BINDING,http})).toMatchObject({ok:false,reason:'invalid_response'});
  });
+});
+
+describe('explicit high-sensitivity scope grants', () => {
+  const scopedRequest = { ...REQ, requiredScopes: ['im:message.send_as_user'] };
+  it('sends the exact required scope and accepts only a token whose actual grant covers it', async () => {
+    const { calls, http } = fakeHttp([{ status: 200, json: {
+      ok: true, tool: 'lark-cli', unionId: 'on_alice', expiresAt: future(),
+      grantedScopes: ['im:message.send_as_user'],
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-scoped' },
+    } }]);
+    const result = await requestCredentialGrant(scopedRequest, { binding: BINDING, http });
+    expect(result).toMatchObject({ ok: true, value: { grantedScopes: ['im:message.send_as_user'] } });
+    expect(calls[0]!.body).toMatchObject({ requiredScopes: ['im:message.send_as_user'] });
+    expect(calls[0]!.body).not.toHaveProperty('cloudJwtRegions');
+  });
+
+  it.each([
+    [undefined],
+    [[]],
+    [['im:message:readonly']],
+  ])('withholds a default or narrower token when actual scopes are %j', async grantedScopes => {
+    const { calls, http } = fakeHttp([{ status: 200, json: {
+      ok: true, tool: 'lark-cli', unionId: 'on_alice', expiresAt: future(),
+      ...(grantedScopes !== undefined ? { grantedScopes } : {}),
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'must-not-be-used' },
+    } }]);
+    const result = await requestCredentialGrant(scopedRequest, { binding: BINDING, http });
+    expect(result).toEqual({ ok: false, reason: 'not_authorized', error: 'required_scopes_not_granted' });
+    expect(JSON.stringify(result)).not.toContain('must-not-be-used');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('rejects malformed or non-Lark required scope requests before any HTTP call', async () => {
+    const { calls, http } = fakeHttp([]);
+    expect(await requestCredentialGrant({ ...REQ, requiredScopes: ['bad scope'] }, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'client', error: 'invalid_required_scopes' });
+    expect(await requestCredentialGrant({ tool: 'bytedcli', unionId: 'on_alice', appId: 'cli_bot', sessionId: 'sess-1', requiredScopes: ['im:message.send_as_user'] }, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'client', error: 'invalid_required_scopes' });
+    expect(calls).toHaveLength(0);
+  });
 });

@@ -1,3 +1,6 @@
+import { SEND_REFERENCES } from '../../skills/definitions.js';
+import { isBuiltinSkillBodyOverridden } from '../../skills/effective-builtins.js';
+import { readSendReference } from '../../skills/reply-style-guide.js';
 import { readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
 import { listSkillResources, readSkillEntrypoint, readSkillResource } from './resource-reader.js';
 import { extractLegacySourcePathCandidates, isSafeRedactionCandidate, mergeRedactionCandidates } from './source-health.js';
@@ -5,7 +8,12 @@ import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSes
 import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 import { workflowSessionKind } from '../../workflows/session-kind.js';
-import { findActiveSessionIdByCliSessionId } from '../../services/session-store.js';
+import { findActiveSessionIdsByCliSessionId } from '../../services/session-store.js';
+import {
+  extractOpencodeSessionIdFromEnv,
+  resolveAmbientSessionCliId,
+  resolveSharedServerActiveSessionId,
+} from '../session-marker.js';
 
 export interface SkillCommandResult {
   code: number;
@@ -25,33 +33,92 @@ const DOUBAO_CONVERSATION_ID_RE = /^\d{10,24}$/;
 /** Reverse lookup handed to resolveSessionId. Kept narrower than the real
  *  store function (no dataDir) so the gating logic can be tested with a plain
  *  recording fake instead of a SQLite fixture. */
-export type CliSessionIdLookup = (opts: { cliId: string; cliSessionId: string }) => string | undefined;
+export type CliSessionIdLookup = (opts: {
+  cliId: string;
+  cliSessionId: string;
+  requireSharedServerTransport?: string;
+}) => string | readonly string[] | undefined;
+
+export type AmbientSessionCliIdLookup = (
+  sessionId: string,
+) => ReturnType<typeof resolveAmbientSessionCliId>;
 
 /**
  * Resolve the owning botmux session for a skill invocation.
  *
- * Normally BOTMUX_SESSION_ID is inherited from the CLI's tool shell. Doubao's
- * sbox launches tool shells from the shared resident service with a sanitized
- * environment (BOTMUX_SESSION_ID/BASH_ENV are stripped, no config knob exists),
- * but it keeps the native conversation id in MCP_VM_CONVERSATION_ID. Map that
- * back to the botmux session via the persisted doubao cliSessionId binding.
- * Unknown / ambiguous / malformed ids stay undefined so the caller fails
- * closed; any other CLI keeps the env-only path untouched.
+ * Normally BOTMUX_SESSION_ID is inherited from the CLI's tool shell. Both
+ * Doubao's sbox and Antigravity's shared server launch tool shells from a
+ * resident service without BotMux's pane env, but keep the native conversation
+ * id (`MCP_VM_CONVERSATION_ID` for Doubao; `ANTIGRAVITY_ROOT_CONVERSATION_ID`
+ * / `ANTIGRAVITY_CONVERSATION_ID` for Antigravity). Map that back to the
+ * botmux session via the persisted cliSessionId binding. Unknown / ambiguous /
+ * malformed ids stay undefined so the caller fails closed.
  */
 export function resolveSessionId(
   env: Record<string, string | undefined>,
-  lookup: CliSessionIdLookup = findActiveSessionIdByCliSessionId,
+  lookup: CliSessionIdLookup = findActiveSessionIdsByCliSessionId,
+  ambientLookup: AmbientSessionCliIdLookup = sessionId => resolveAmbientSessionCliId(undefined, sessionId),
 ): string | undefined {
   const explicit = env.BOTMUX_SESSION_ID?.trim();
-  if (explicit) return explicit;
-  const nativeId = env.MCP_VM_CONVERSATION_ID?.trim();
-  if (!nativeId || !DOUBAO_CONVERSATION_ID_RE.test(nativeId)) return undefined;
-  try {
-    return lookup({ cliId: 'doubao', cliSessionId: nativeId });
-  } catch {
-    // An unreadable session store must not guess a session: fail closed.
+  const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
+  // Other CLIs keep their historical explicit-env precedence. OpenCode 2 must
+  // first prove a unique active native binding because a shared service's
+  // explicit env can belong to whichever client started the resident process.
+  if (explicit && !opencodeSessionId) return explicit;
+
+  let resolved: string | undefined;
+  let lookupFailed = false;
+  const doubaoId = env.MCP_VM_CONVERSATION_ID?.trim();
+  if (doubaoId && DOUBAO_CONVERSATION_ID_RE.test(doubaoId)) {
+    try {
+      const owners = lookup({ cliId: 'doubao', cliSessionId: doubaoId });
+      const matches = typeof owners === 'string' ? [owners] : owners ?? [];
+      if (matches.length > 1) lookupFailed = true;
+      else resolved = matches[0];
+    } catch {
+      lookupFailed = true;
+    }
+  }
+  const shared = resolveSharedServerActiveSessionId(undefined, env, ({
+    cliId,
+    cliSessionId,
+    requireSharedServerTransport,
+  }) => lookup({
+    cliId,
+    cliSessionId,
+    ...(requireSharedServerTransport !== undefined ? { requireSharedServerTransport } : {}),
+  }));
+
+  let ambientIdentity: ReturnType<AmbientSessionCliIdLookup> | undefined;
+  if (opencodeSessionId && explicit && !shared.opencode2Matched) {
+    try {
+      ambientIdentity = ambientLookup(explicit);
+    } catch {
+      return undefined;
+    }
+  }
+  if (opencodeSessionId && (shared.conflicted
+    || ambientIdentity?.conflicted
+    || ambientIdentity?.cliId === 'opencode2')) {
     return undefined;
   }
+  if (shared.opencode2Detected) {
+    // A fresh per-invocation OpenCode 2 identity outranks stale ambient env,
+    // but never outranks an ambiguous or partially unreadable identity set.
+    if (lookupFailed || shared.conflicted || !shared.opencode2Matched || !shared.sessionId) {
+      return undefined;
+    }
+    if (resolved !== undefined && resolved !== shared.sessionId) return undefined;
+    return shared.sessionId;
+  }
+  // No active opencode2 binding: this may be OpenCode v1 or another CLI, so
+  // preserve its explicit env rather than failing it on the opencode2 lookup.
+  if (explicit) return explicit;
+  if (lookupFailed || shared.conflicted) return undefined;
+  if (resolved !== undefined && shared.sessionId !== undefined && resolved !== shared.sessionId) {
+    return undefined;
+  }
+  return resolved ?? shared.sessionId;
 }
 
 /** The built-in botmux bridge skills — the ones the `prompt`-mode catalog
@@ -616,6 +683,11 @@ export function runSkillSessionCommand(
   // native conversation id and expose it through the canonical env so manifest
   // lookup and downstream helpers observe the same session identity.
   const resolvedSessionId = resolveSessionId(env);
+  if (!resolvedSessionId && extractOpencodeSessionIdFromEnv(env)) {
+    // A native OpenCode decision that failed must not silently reopen the
+    // stale service-start env through built-ins or manifest lookup below.
+    return { code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' };
+  }
   if (resolvedSessionId && resolvedSessionId !== env.BOTMUX_SESSION_ID) {
     env = { ...env, BOTMUX_SESSION_ID: resolvedSessionId };
   }
@@ -633,9 +705,11 @@ export function runSkillSessionCommand(
   // Built-in botmux bridge skills are delivered by prompt-catalog (no user-skill
   // manifest), so `show <builtin>` must resolve even when a session has no user
   // skills registered. Check built-ins first for `show`.
-  if (sub === 'show') {
+  if (sub === 'show' || sub === 'resources' || sub === 'read') {
     const name = args[1];
-    if (!name) return { code: 2, stdout: '', stderr: 'usage: botmux skill show <name>\n' };
+    if (!name || (sub === 'read' && !args[2])) {
+      return { code: 2, stdout: '', stderr: `usage: botmux skill ${sub} <name>${sub === 'read' ? ' <path>' : ''}\n` };
+    }
     // An observe-only adopt pane is an already-running external process: it
     // deliberately receives neither BotMux session env nor skill injection.
     // Only trust a reply-style snapshot when all three worker-owned markers are
@@ -648,22 +722,19 @@ export function runSkillSessionCommand(
       ? { ...env, BOTMUX_REPLY_STYLE: undefined }
       : env;
     const builtin = builtinSkillContent(name, builtinEnv);
-    if (builtin) return { code: 0, stdout: builtin.endsWith('\n') ? builtin : builtin + '\n', stderr: '' };
-  }
-  if (sub === 'resources') {
-    const name = args[1];
-    if (!name) return { code: 2, stdout: '', stderr: 'usage: botmux skill resources <name>\n' };
-    // Built-ins are generated in-memory and currently have no sidecar files.
-    // They remain valid skills even when the session has no user-skill
-    // manifest, so enumerate their empty resource set instead of reporting a
-    // misleading "skill manifest not found" error.
-    if (builtinSkillContent(name, env)) return { code: 0, stdout: '\n', stderr: '' };
-  }
-  if (sub === 'read') {
-    const name = args[1];
-    const path = args[2];
-    if (!name || !path) return { code: 2, stdout: '', stderr: 'usage: botmux skill read <name> <path>\n' };
-    if (builtinSkillContent(name, env)) {
+    if (builtin) {
+      if (sub === 'show') return { code: 0, stdout: builtin.endsWith('\n') ? builtin : builtin + '\n', stderr: '' };
+      const hasReferences = name === 'botmux-send' && !isBuiltinSkillBodyOverridden(name);
+      if (sub === 'resources') {
+        const files = hasReferences ? Object.keys(SEND_REFERENCES) : [];
+        return { code: 0, stdout: files.join('\n') + '\n', stderr: '' };
+      }
+      if (hasReferences) {
+        const body = readSendReference(args[2], builtinEnv);
+        return body === undefined
+          ? { code: 1, stdout: '', stderr: 'built-in skill resource not found\n' }
+          : { code: 0, stdout: body + '\n', stderr: '' };
+      }
       return { code: 1, stdout: '', stderr: `built-in skill ${name} has no resources\n` };
     }
   }

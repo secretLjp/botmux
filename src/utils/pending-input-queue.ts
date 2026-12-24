@@ -12,12 +12,12 @@ import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
-  /** Set by the daemon only when the bot→bot Queue rule alone made this input
-   *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a
-   *  group serial input or workflow handoff): it waits for the visible turn
-   *  boundary rather than for the CLI to go idle (isHeldBotInput). */
+  /** Bot queue provenance. Followed replies still carry their own serial
+   * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
   /** Set by the daemon only for a foreign bot's message that opened with
    *  `@steer`, so the bot→bot Queue rule let it into the running turn: like a
@@ -37,6 +37,9 @@ export interface PendingCliInput {
    * receives `content`. */
   logicalContent?: string;
   turnId?: string;
+  /** Original logical turn ID preserved across Antigravity Eligibility Check
+   *  recovery retries so per-turn restart caps hold across fresh turn IDs. */
+  eligibilityRecoveryOriginTurnId?: string;
   structuredSourceTurnIds?: string[];
   replyTurnId?: string;
   dispatchAttempt?: number;
@@ -52,6 +55,7 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
   /** Explicit Remote Runner in-turn steer authorization. */
   activeTurnSteer?: true;
   /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -92,6 +96,12 @@ export interface PendingCliInput {
    * the original turn id for reply attribution but is never merged with a
    * later user input. */
   traexAutoModelRecovery?: true;
+  /** The exact unwritten at-most-once head is committed to survive the planned
+   * in-worker TraeX catalog model-switch restart (preservePending) so it is
+   * submitted once on the replacement process. A crash/non-intentional backend
+   * exit still drops it; the marker only relaxes the drop under intentional
+   * restart. Set on the specific item, never on the whole queue. */
+  traexSwitchPreserveUnwritten?: true;
   /** Captured before teardown; only the host can authorize its new runtime. */
   traexAutoModelContinuation?: import('../services/session-contract.js').RuntimeExecutionContinuation;
   traexAutoModelContinuationDeadlineAt?: number;
@@ -104,6 +114,49 @@ export interface PendingCliInput {
    *  services/restart-interruption.ts). Lets a replay of this input after a
    *  second restart carry only the newest note. */
   restartNoteOriginalContent?: string;
+  /** Epoch ms when this queued entry first entered the queue. Preserved across
+   *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
+   *  persistence. */
+  enqueuedAt?: number;
+  /** Internal unsent-journal lineage and first-save age. The journal stores these
+   *  in aligned file metadata rather than as user-input content; queue transforms
+   *  preserve them so repeated handoffs cannot renew an expired input. */
+  unsentInputRecovery?: { ids: string[]; savedAtMs: number };
+}
+
+export function isValidEnqueuedAt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Stamp `enqueuedAt` on a queued entry if it does not already carry a valid
+ *  enqueue timestamp, preserving both object identity and any earlier stamp. */
+export function ensurePendingCliInputEnqueuedAt<T extends { enqueuedAt?: number }>(
+  item: T,
+  nowMs: number = Date.now(),
+): T {
+  if (!isValidEnqueuedAt(item.enqueuedAt) && isValidEnqueuedAt(nowMs)) {
+    item.enqueuedAt = nowMs;
+  }
+  return item;
+}
+
+/** Summarize pending queued entries by entry count (not raw coalesced message
+ *  count) and the earliest valid `enqueuedAt` across all entries (`null` when
+ *  empty or no entry carries a valid timestamp). */
+export function summarizePendingCliInputQueue(
+  entries: ReadonlyArray<{ enqueuedAt?: number }>,
+): { pendingCount: number; oldestEnqueuedAt: number | null } {
+  let oldestEnqueuedAt: number | null = null;
+  for (const entry of entries) {
+    if (!isValidEnqueuedAt(entry.enqueuedAt)) continue;
+    if (oldestEnqueuedAt === null || entry.enqueuedAt < oldestEnqueuedAt) {
+      oldestEnqueuedAt = entry.enqueuedAt;
+    }
+  }
+  return {
+    pendingCount: entries.length,
+    oldestEnqueuedAt,
+  };
 }
 
 /**
@@ -149,9 +202,12 @@ export function handoffQueuedDurableInputsOnBackendExit(
 }
 
 /** Remove only at-most-once inputs whose backend generation ended. Ordinary
- * inputs and an intentional TraeX recovery restart keep their existing queue
- * ownership. Returning the exact removed items lets probes prove that a
- * deferred precheck cannot recreate them after the daemon terminalizes them. */
+ * inputs keep their existing queue ownership. Under an intentional restart,
+ * TraeX recovery items and the exact unwritten head of a planned catalog model
+ * switch (`traexSwitchPreserveUnwritten`) are preserved; a crash exit drops
+ * every at-most-once item. Returning the exact removed items lets probes prove
+ * that a deferred precheck cannot recreate them after the daemon terminalizes
+ * them. */
 export function dropNoReplayPendingInputsOnBackendExit(
   pending: PendingCliInput[],
   opts: { intentionalRestart: boolean },
@@ -159,7 +215,9 @@ export function dropNoReplayPendingInputsOnBackendExit(
   const dropped: PendingCliInput[] = [];
   for (let index = pending.length - 1; index >= 0; index -= 1) {
     const item = pending[index]!;
-    if (item.noReplay !== true || (opts.intentionalRestart && item.traexAutoModelRecovery)) continue;
+    if (item.noReplay !== true) continue;
+    if (opts.intentionalRestart
+      && (item.traexAutoModelRecovery || item.traexSwitchPreserveUnwritten)) continue;
     dropped.unshift(item);
     pending.splice(index, 1);
   }
@@ -181,10 +239,13 @@ export function inputForcesSerialTurn(
     queueAfterActiveTurn?: true;
     trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
   },
-  activeCaller?: Pick<TrustedCaller, 'taskContinuation'>,
+  activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
   return input.queueAfterActiveTurn === true
     || !!input.trustedCaller?.taskContinuation
+    // A scheduled creator and a human may have the same open_id, but
+    // their process proofs and turn authority must never be shared.
+    || activeCaller?.source === 'schedule_creator'
     || !!activeCaller?.taskContinuation;
 }
 
@@ -258,8 +319,24 @@ export function mergeQueuedCliInput(
   const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
   tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
   tail.content = `${tail.content}\n\n${next.content}`;
+  if (tail.displayText || next.displayText) tail.displayText = [tail.displayText, next.displayText].filter(Boolean).join("\n\n");
   if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
     tail.turnId = next.turnId ?? tail.turnId;
+  }
+  const tailEnqueuedAt = isValidEnqueuedAt(tail.enqueuedAt) ? tail.enqueuedAt : undefined;
+  const nextEnqueuedAt = isValidEnqueuedAt(next.enqueuedAt) ? next.enqueuedAt : undefined;
+  if (tailEnqueuedAt !== undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
+  } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = nextEnqueuedAt;
+  }
+  const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
+    .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
+  if (recoveries.length > 0) {
+    tail.unsentInputRecovery = {
+      ids: [...new Set(recoveries.flatMap(recovery => recovery.ids))],
+      savedAtMs: Math.min(...recoveries.map(recovery => recovery.savedAtMs)),
+    };
   }
   return true;
 }
@@ -363,27 +440,31 @@ export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
   effectiveInitialPrompt: string;
   effectivePromptCodexAppInput?: TCodexAppInput;
   effectiveInitialSkillCatalogFingerprint?: string;
+  effectiveInitialWikiIndexFingerprint?: string;
 }
 
 /** Resolve the authoritative opening-turn prompt, structured input, and
- * embedded skill-catalog fingerprint consumed by the worker `init` handler
- * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
- * then the module-level last-spawn state, falling back to the incoming `init`
- * payload only when neither was produced (e.g. legacy test stubs). */
+ * embedded skill-catalog/wiki-index fingerprints consumed by the worker `init`
+ * handler after `spawnCli` completes. Prefers the explicit `spawnCli` return
+ * value, then the module-level last-spawn state, falling back to the incoming
+ * `init` payload only when neither was produced (e.g. legacy test stubs). */
 export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
   spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
   lastSpawnEffectiveInitialPrompt?: string;
   lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint?: string;
+  lastSpawnInitialWikiIndexFingerprint?: string;
   fallbackPrompt: string;
   fallbackPromptCodexAppInput?: TCodexAppInput;
   fallbackPendingSkillCatalogFingerprint?: string;
+  fallbackPendingWikiIndexFingerprint?: string;
 }): SpawnEffectiveInitialPrompt<TCodexAppInput> {
   if (opts.spawnResult) {
     return {
       effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
       effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
       effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+      effectiveInitialWikiIndexFingerprint: opts.spawnResult.effectiveInitialWikiIndexFingerprint,
     };
   }
   return {
@@ -391,6 +472,8 @@ export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
     effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
       ?? opts.fallbackPendingSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: opts.lastSpawnInitialWikiIndexFingerprint
+      ?? opts.fallbackPendingWikiIndexFingerprint,
   };
 }
 
@@ -504,7 +587,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
   return item.trustedCaller === undefined
     && !!item.turnId && parseHintTurnId(item.turnId) !== null
     && !item.queueAfterActiveTurn && !item.foreignBotInput
-    && !item.activeTurnSteer && !item.codexAppSteerable && !item.steerSenderOpenId
+    && !item.activeTurnSteer && !item.codexAppSteerable && !item.codexAppReceiveSteer && !item.steerSenderOpenId
     && !item.steeredBotInput
     && !item.turnCallerOpenId && !item.scheduledRun && !item.traexAutoModelPreflightDone
     // Per-turn credential snapshots make order semantically visible: an older
@@ -516,7 +599,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
 function promoteInteractiveInputPastPrefix(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
-  isBlockedSchedule: (item: PendingCliInput) => boolean,
+  isBlockedSchedule: (item: PendingCliInput) => boolean | 'followed-reply',
   requireSerialSchedule = true,
   admitsSteeredBot: () => boolean = () => false,
   onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
@@ -528,8 +611,12 @@ function promoteInteractiveInputPastPrefix(
   let crossedTransparentHint = false;
   while (index < pending.length) {
     const item = pending[index]!;
-    if (isBlockedSchedule(item)) {
-      if ((requireSerialSchedule && !item.queueAfterActiveTurn) || hasHardPromotionBarrier(item)) break;
+    const blocked = isBlockedSchedule(item);
+    if (blocked) {
+      // Only the authenticated source human may pass this caller continuation.
+      // Keep every other delivery barrier, including item.taskContinuation.
+      const barrier = blocked === 'followed-reply' ? { ...item, trustedCaller: undefined } : item;
+      if ((requireSerialSchedule && !item.queueAfterActiveTurn) || hasHardPromotionBarrier(barrier)) break;
       index++;
       continue;
     }
@@ -587,12 +674,36 @@ export function isHeldBotInput(item: PendingCliInput): boolean {
     && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
 }
 
-/** A held bot input waits for the CLI's VISIBLE turn, not for the CLI to go
- *  fully idle: once the main turn has closed and only background work keeps
- *  the CLI busy (Claude Code reports OSC 7501 `working` while a background
- *  Bash / Agent / Monitor runs), a write starts a turn of its own — exactly
- *  what an ordinary message gets. The other type-ahead gates still apply. */
-export function heldBotInputAllowsTypeAhead(
+/** A schedule run (automatic, manual or legacy ownerless) queued behind the
+ *  active turn. Runs with a delivery owner of their own (durable attempt,
+ *  continuation, activation, meeting, Codex App, at-most-once, failed-turn
+ *  recovery) are not included and keep their own rules. A schedule's recovery
+ *  run keeps the schedule creator as its caller; its run marker names the
+ *  turn it recovers. */
+export function isQueuedScheduleRun(item: PendingCliInput): boolean {
+  return item.queueAfterActiveTurn === true
+    && !!item.turnId && parseScheduledTurnId(item.turnId) !== null
+    && !item.scheduledRun?.recoveryOfTurnId
+    && isPromotableScheduleItem(item)
+    && !hasHardPromotionBarrier(item);
+}
+
+/** Queued inputs that wait for the CLI's VISIBLE turn, not for the CLI to go
+ *  fully idle: a held bot→bot input and a queued schedule run. Once the main
+ *  turn has closed and only background work keeps the CLI busy (Claude Code
+ *  reports OSC 7501 `working` while a background Bash / Agent / Monitor runs,
+ *  for hours if the task is a long wait), a write starts a turn of its own —
+ *  exactly what an ordinary message gets. A schedule that waited for full
+ *  idle instead never ran, and every input queued behind it but not allowed
+ *  to pass it (a callerless dispatch report, and a human behind that) waited
+ *  with it. Group serial inputs and workflow handoffs keep the prompt-ready
+ *  wait. */
+export function waitsForVisibleTurnOnly(item: PendingCliInput): boolean {
+  return isHeldBotInput(item) || isQueuedScheduleRun(item);
+}
+
+/** The other type-ahead gates still apply at that boundary. */
+export function visibleTurnInputAllowsTypeAhead(
   adapterSupportsTypeAhead: boolean,
   durableTurnInFlight: boolean,
   next: PendingCliInput | undefined,
@@ -603,7 +714,22 @@ export function heldBotInputAllowsTypeAhead(
     && adapterSupportsTypeAhead
     && !durableTurnInFlight
     && !directRpcTurnInFlight
-    && !!next && isHeldBotInput(next);
+    && !!next && waitsForVisibleTurnOnly(next);
+}
+
+/** Compare the bounded source human with the candidate using the same
+ * open-id/union-id principal semantics as active-turn authority. The immediate
+ * peer bot is deliberately not part of this comparison. */
+function continuationSourceMatchesUser(
+  source: NonNullable<TrustedCaller['taskContinuation']>,
+  user: TrustedCaller,
+): boolean {
+  return sameTrustedPrincipal({
+    requestLarkAppId: source.appId,
+    requestUserOpenId: source.openId,
+    ...(source.unionId ? { requestUserUnionId: source.unionId } : {}),
+    senderType: 'user',
+  }, user);
 }
 
 /** A serial schedule prefix may wait indefinitely behind an active task.
@@ -628,21 +754,52 @@ export function promoteInteractiveInputPastSchedules(
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
   steeredBotsMayJoin = false,
-  onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number; crossedReply?: boolean }) => void,
+  activeCodexSessionId?: string,
 ): boolean {
+  let crossedReply = false;
+  const sources: NonNullable<TrustedCaller['taskContinuation']>[] = [];
   let prefixHasSchedule = false;
   return promoteInteractiveInputPastPrefix(pending,
-    input => (prefixHasSchedule || !mayJoinPastHeldBots ? mayControlActiveTurn : mayJoinPastHeldBots)(input),
+    input => {
+      if (!crossedReply) return (prefixHasSchedule || !mayJoinPastHeldBots
+        ? mayControlActiveTurn : mayJoinPastHeldBots)(input);
+      const user = input.trustedCaller;
+      return user?.senderType === 'user' && mayControlActiveTurn(input)
+        && !!mayJoinPastHeldBots && mayJoinPastHeldBots(input)
+        && sources.every(c => continuationSourceMatchesUser(c, user));
+    },
     item => {
       if (isPromotableScheduleItem(item)) {
         prefixHasSchedule = true;
         return true;
       }
-      return !!mayJoinPastHeldBots && isHeldBotInput(item);
+      if (!mayJoinPastHeldBots) return false;
+      if (isHeldBotInput(item)) return true;
+      // A followed cross-chat reply keeps its own turn. Only move the human,
+      // never grant the bot permission to join the ongoing turn.
+      if (!activeCodexSessionId || !item.foreignBotInput || !item.turnId
+        || parseScheduledTurnId(item.turnId) || parseHintTurnId(item.turnId)
+        || item.scheduledRun || item.mojoLivePatch || item.steeredBotInput) return false;
+      const bot = item.trustedCaller;
+      if (bot) {
+        const c = bot.taskContinuation;
+        if (bot.senderType !== 'bot' || bot.source !== undefined || !c
+          || !c.openId || !c.sourceTurnId || c.sourceSessionId !== activeCodexSessionId
+          || c.appId !== bot.requestLarkAppId) return false;
+        sources.push(c);
+      }
+      // A callerless reply pushes no source, so the candidate `sources.every`
+      // check is vacuous: that case is safe only because the sole production
+      // caller still requires the authenticated active-turn principal gate
+      // (`mayControlActiveTurn`). A future permissive caller must add an explicit
+      // callerless authorization instead of relying on this vacuous truth.
+      crossedReply = true;
+      return 'followed-reply';
     },
     true,
-    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule,
-    onPromoted);
+    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule && !crossedReply,
+    info => onPromoted?.(crossedReply ? { ...info, crossedReply } : info));
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.
