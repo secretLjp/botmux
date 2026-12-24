@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { createHeadlessSession } from '../src/core/session-manager.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
+import { __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import { sessionKey } from '../src/core/types.js';
 import { larkToolPrompt, usesLarkToolBinding } from '../src/core/lark-tool-binding.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -84,4 +85,13 @@ it('a webhook-created forged headless address cannot acquire the binding', async
   expect(ds.session.headless).toBeUndefined();
   expect(usesLarkToolBinding({ sessionId: ds.session.sessionId, larkAppId: appId, chatId: ds.chatId,
     headless: ds.session.headless, backendType: 'pty' }, root)).toBe(false);
+});
+
+it.each([undefined, 'low'] as const)('resolves headless Codex App defaults below requested effort %s', async reasoningEffort => {
+  const active = new Map<string, DaemonSession>();
+  const created = await createHeadlessSession(active, undefined, { larkAppId: appId, workingDir: root, reasoningEffort });
+  if (!created.ok) throw new Error(created.error);
+  const ds = [...active.values()][0];
+  const bot = { cliId: 'codex-app', reasoningEffort: 'high' } as const;
+  expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe(reasoningEffort ?? 'high');
 });

@@ -87,6 +87,7 @@ interface Args {
    *  notices only, never re-adjudicated by this runner's weaker gate. */
   resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
+  codexAppSandbox?: 'read-only' | 'workspace-write';
   disableCliBypass?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
@@ -334,6 +335,13 @@ function parseArgs(argv: string[]): Args {
       i++;
     }
     else if (key === '--strict-resume') out.strictResume = true;
+    else if (key === '--codex-app-sandbox') {
+      if (out.codexAppSandbox || (val !== 'read-only' && val !== 'workspace-write')) {
+        throw new Error('Invalid Codex App sandbox');
+      }
+      out.codexAppSandbox = val;
+      i++;
+    }
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
@@ -1601,7 +1609,8 @@ function handleServerRequest(msg: JsonObject): boolean {
     return true;
   }
   if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-    if (args.disableCliBypass) handleNativePermission(msg);
+    if (args.codexAppSandbox) client.respond(msg.id, { decision: 'decline' });
+    else if (args.disableCliBypass) handleNativePermission(msg);
     else client.respond(msg.id, { decision: 'acceptForSession' });
     return true;
   }
@@ -1635,7 +1644,7 @@ function handleServerRequest(msg: JsonObject): boolean {
     return true;
   }
   if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-    client.respond(msg.id, { decision: args.disableCliBypass ? 'denied' : 'approved_for_session' });
+    client.respond(msg.id, { decision: args.codexAppSandbox || args.disableCliBypass ? 'denied' : 'approved_for_session' });
     return true;
   }
   return false;
@@ -2380,6 +2389,11 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   }
   if (threadReady && threadId) return threadId;
 
+  const threadPolicy = {
+    approvalPolicy: args.disableCliBypass && !args.codexAppSandbox ? 'on-request' : 'never',
+    sandbox: args.codexAppSandbox ?? 'danger-full-access',
+  };
+
   if (threadId) {
     try {
       const method = forkPending ? 'thread/fork' : 'thread/resume';
@@ -2387,8 +2401,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         ...(forkPending ? { ephemeral: false } : {}),
         threadId,
         cwd: args.cwd,
-        approvalPolicy: args.disableCliBypass ? 'on-request' : 'never',
-        sandbox: 'danger-full-access',
+        ...threadPolicy,
         // Intentionally NO model / model_reasoning_effort here: on resume the
         // app-server restores the thread's persisted {model, provider, effort}
         // triple, and sending any single override would short-circuit that
@@ -2491,8 +2504,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
 
   const started = await client.request('thread/start', {
     cwd: args.cwd,
-    approvalPolicy: args.disableCliBypass ? 'on-request' : 'never',
-    sandbox: 'danger-full-access',
+    ...threadPolicy,
     config: {
       shell_environment_policy: { inherit: 'all' },
       // Per-turn reasoning effort → codex config key (ThreadStartParams accepts an
@@ -3285,8 +3297,19 @@ async function runTurn(message: QueuedInput): Promise<void> {
 
   const requestBuiltTurn = (candidate: typeof built): Promise<any> => {
     // turn/start's approvalPolicy overrides the thread's for this and later turns.
-    if (!expectedSteerTurnId) return client.request('turn/start', args.disableCliBypass
-      ? { ...candidate.params, approvalPolicy: 'on-request' } : candidate.params);
+    if (!expectedSteerTurnId) {
+      const params = candidate.params;
+      if (args.codexAppSandbox) {
+        return client.request('turn/start', {
+          ...params,
+          sandboxPolicy: args.codexAppSandbox === 'read-only'
+            ? { type: 'readOnly', networkAccess: false }
+            : { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+        });
+      }
+      return client.request('turn/start', args.disableCliBypass
+        ? { ...params, approvalPolicy: 'on-request' } : params);
+    }
     const { threadId, input, clientUserMessageId, additionalContext } = candidate.params;
     return client.request('turn/steer', {
       threadId,

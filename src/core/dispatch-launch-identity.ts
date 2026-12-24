@@ -72,6 +72,7 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
       cliLaunchMode: bot.cliLaunchMode ?? null,
       dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
       modelBackendVariant: bot.modelBackendVariant ?? null,
+      ...(effectiveCliId === 'codex-app' && bot.codexAppSandbox ? { codexAppSandbox: bot.codexAppSandbox } : {}),
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
       workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
       // Qoder's startup permission mode changes the emitted --permission-mode

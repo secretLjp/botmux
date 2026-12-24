@@ -307,6 +307,18 @@ describe('Codex App asymmetric control bootstrap and state', () => {
     });
   });
 
+  it('only reuses a runner with the same Codex App sandbox', () => {
+    const dir = tempDir();
+    const path = join(dir, 'state', 'session.json');
+    const pending = mergeCodexAppControlCandidate(undefined, createCodexAppControlBootstrap(dir, 'sandbox').identity);
+    writeCodexAppControlState(path, pending);
+    expect(readCodexAppControlState(path, process.platform, 'read-only')).toBeUndefined();
+    writeCodexAppControlState(path, { ...pending, codexAppSandbox: 'read-only' });
+    expect(readCodexAppControlState(path, process.platform, 'read-only')).toMatchObject(pending);
+    expect(readCodexAppControlState(path, process.platform, 'workspace-write')).toBeUndefined();
+    expect(readCodexAppControlState(path)).toBeUndefined();
+  });
+
   it('cold-starts only persistent panes that have no valid public state', () => {
     const dir = tempDir();
     const bootstrap = createCodexAppControlBootstrap(dir, 'session-cold');

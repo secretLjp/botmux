@@ -469,6 +469,7 @@ export interface CliAdapter {
     /** Optional TraeX process-scoped backend variant. Missing means inherit
      * the user's TraeX global configuration; all non-TraeX adapters ignore it. */
     modelBackendVariant?: 'standard' | 'max';
+    codexAppSandbox?: 'read-only' | 'workspace-write';
     /** When true, do not add adapter-default flags that bypass CLI approvals or disable sandboxing. */
     disableCliBypass?: boolean;
     /** Qoder CLI only: startup permission mode ('default' | 'acceptEdits' | 'auto' | 'dontAsk' | 'yolo').

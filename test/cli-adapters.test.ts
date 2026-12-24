@@ -1397,6 +1397,28 @@ describe('codex buildArgs', () => {
 describe('codex-app buildArgs', () => {
   const adapter = createCodexAppAdapter('/usr/bin/codex');
 
+  it('keeps Codex App sandbox and reasoning defaults local to the selected bot', async () => {
+    const { parseBotConfigsFromText } = await import('../src/bot-registry.js');
+    const base = { cliId: 'codex-app', larkAppSecret: 's' };
+    const bots = parseBotConfigsFromText(JSON.stringify([
+      { ...base, larkAppId: 'one', codexAppSandbox: 'read-only', reasoningEffort: 'high' },
+      { ...base, larkAppId: 'two' },
+      { ...base, larkAppId: 'three', codexAppSandbox: 'workspace-write' },
+      { ...base, larkAppId: 'four', cliId: 'codex', codexAppSandbox: 'read-only' },
+    ]));
+    expect(bots[3].codexAppSandbox).toBeUndefined();
+    for (const i of [0, 1, 2, 0, 1]) {
+      const args = adapter.buildArgs({ codexAppSandbox: bots[i].codexAppSandbox, reasoningEffort: bots[i].reasoningEffort, sessionId: 'fixture', resume: false });
+      if (i === 1) expect(args).not.toContain('--codex-app-sandbox');
+      else expect(args[args.indexOf('--codex-app-sandbox') + 1]).toBe(i === 0 ? 'read-only' : 'workspace-write');
+      if (i === 0) expect(args[args.indexOf('--reasoning-effort') + 1]).toBe('high');
+      else expect(args).not.toContain('--reasoning-effort');
+    }
+    expect(() => parseBotConfigsFromText(JSON.stringify([
+      { ...base, larkAppId: 'bad', codexAppSandbox: 'danger-full-access' },
+    ]))).toThrow(/codexAppSandbox/);
+  });
+
   it('forwards the no-bypass policy to the runner without changing the default', () => {
     expect(adapter.buildArgs({ sessionId: 'sid', resume: false, disableCliBypass: true }))
       .toContain('--disable-cli-bypass');

@@ -329,6 +329,18 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.[11]).toMatchObject({ sessionBackendType: 'tmux' });
   });
 
+  it.each([undefined, 'low'] as const)('applies Codex App defaults below explicit effort %s', async effort => {
+    const bot = { larkAppId: APP, cliId: 'codex-app', reasoningEffort: 'high', workingDir: '/tmp' } as const;
+    mockGetBot.mockReturnValue({ config: bot });
+    const activeSessions = new Map<string, DaemonSession>();
+    const req = request();
+    req.options = { reasoningEffort: effort };
+    expect(await triggerSessionTurn(req, { larkAppId: APP, activeSessions })).toMatchObject({ ok: true });
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe(effort ?? 'high');
+    expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe(effort ?? 'high');
+  });
+
   it('keeps the explicitly requested connector effort on first launch and refork', async () => {
     const bot = { larkAppId: APP, cliId: 'claude-code', workingDir: '/tmp' } as const;
     mockGetBot.mockReturnValue({ config: bot });
