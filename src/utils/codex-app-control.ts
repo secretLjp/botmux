@@ -1985,6 +1985,7 @@ export interface CodexAppControlIdentity {
  * collapsed to the sole active identity. No private material is persisted.
  */
 export interface CodexAppControlState {
+  codexAppSandbox?: 'read-only' | 'workspace-write';
   version: typeof CONTROL_STATE_VERSION;
   status: 'pending' | 'active';
   identities: CodexAppControlIdentity[];
@@ -2084,6 +2085,7 @@ function readOwnedRegularFile(
 export function readCodexAppControlState(
   path: string,
   platform: NodeJS.Platform = process.platform,
+  expectedSandbox?: CodexAppControlState['codexAppSandbox'],
 ): CodexAppControlState | undefined {
   try {
     const parsed: unknown = JSON.parse(readOwnedRegularFile(
@@ -2092,7 +2094,9 @@ export function readCodexAppControlState(
       'Codex App control state',
       platform,
     ));
-    return validState(parsed) ? parsed : undefined;
+    // A surviving runner keeps its launch policy. Never merge an incompatible
+    // identity into the next generation's candidates.
+    return validState(parsed) && parsed.codexAppSandbox === expectedSandbox ? parsed : undefined;
   } catch {
     return undefined;
   }
@@ -2164,7 +2168,7 @@ export function writeCodexAppControlStateForPlatform(
     // The file itself was synced before rename; sync the parent as well so a
     // proved generation does not silently roll back after a host crash.
     fsyncDirectory(directory, platform);
-    const persisted = readCodexAppControlState(path, platform);
+    const persisted = readCodexAppControlState(path, platform, state.codexAppSandbox);
     if (!persisted || persisted.status !== state.status
         || persisted.identities.map(identity => identity.generation).join(',')
           !== state.identities.map(identity => identity.generation).join(',')) {

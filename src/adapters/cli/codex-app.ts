@@ -55,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, codexAppSandbox, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -68,6 +68,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         args.push('--fork-thread');
       }
       if (quietResume) args.push('--strict-resume');
+      pushOpt(args, '--codex-app-sandbox', codexAppSandbox);
       if (disableCliBypass) args.push('--disable-cli-bypass');
       pushOpt(args, '--cwd', workingDir);
       // The runner renders these into the app's <identity> (runnerIdentityArgs).

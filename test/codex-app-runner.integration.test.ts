@@ -758,9 +758,11 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 }
 
 async function exerciseRunner(opts: {
+  extraArgs?: string[];
+  threadId?: string;
   version: string;
   rollout?: string;
-  behavior?: 'unphased' | 'lost-terminal-unphased' | 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  behavior?: 'permission-bypass' | 'unphased' | 'lost-terminal-unphased' | 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -797,7 +799,8 @@ async function exerciseRunner(opts: {
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
     {
-      ...(opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] } : {}),
+      threadId: opts.behavior === 'persistent-fork' ? 'parent' : opts.threadId,
+      extraArgs: [...(opts.extraArgs ?? []), ...(opts.behavior === 'persistent-fork' ? ['--fork-thread'] : [])],
       env: {
         ...(opts.behavior?.startsWith('lost-terminal') ? { BOTMUX_TEST_STALL_MS: '200' } : {}),
         ...(opts.rollout !== undefined ? { FAKE_CODEX_THREAD_PATH: rolloutPath } : {}),
@@ -4687,6 +4690,31 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     // preserves the daemon-frozen logical identity from its sidecar.
     expect(result.final.replyTurnId).toBe('om_integration_123');
     expect(result.final.appTurnId).toBe('turn-fake-1');
+  });
+
+  it.each([
+    ['thread/start', 'read-only', 'readOnly', 'capability-error'],
+    ['thread/resume', 'workspace-write', 'workspaceWrite', 'success'],
+    ['thread/fork', 'read-only', 'readOnly', 'persistent-fork'],
+    ['thread/start', 'workspace-write', 'workspaceWrite', 'permission-bypass'],
+  ] as const)('enforces sandbox on %s and every turn (%s, %s, %s)', async (method, sandbox, type, behavior) => {
+    const resume = method === 'thread/resume';
+    const { requests } = await exerciseRunner({
+      version: '0.177.4', behavior, turnCount: resume ? 2 : 1,
+      threadId: resume ? 'thread-previous' : undefined,
+      extraArgs: ['--codex-app-sandbox', sandbox, '--reasoning-effort', 'high', ...(resume ? ['--disable-cli-bypass'] : [])],
+    });
+    const thread = requests.find(r => r.method === method)?.params;
+    expect(thread).toMatchObject({ sandbox, approvalPolicy: 'never' });
+    if (method === 'thread/start') expect(thread.config.model_reasoning_effort).toBe('high');
+    else expect(thread.config?.model_reasoning_effort).toBeUndefined();
+    const turns = requests.filter(r => r.method === 'turn/start');
+    expect(turns).toHaveLength(resume || behavior === 'capability-error' ? 2 : 1);
+    for (const turn of turns) {
+      expect(turn.params).toMatchObject({ sandboxPolicy: { type, networkAccess: false }, approvalPolicy: 'never' });
+      expect(turn.params.effort).toBeUndefined();
+    }
+    if (behavior === 'permission-bypass') expect(requests.find(r => r.id === 9301)?.result.decision).toBe('decline');
   });
 
   it('retries exactly once with the legacy prompt for an explicit experimental-field rejection', async () => {

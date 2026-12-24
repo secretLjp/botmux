@@ -1880,6 +1880,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   serviceTier?: CodexServiceTier;
   /** Native TraeCode spawn_agent model/effort override policy. */
   nativeSubagentRuntime?: NativeSubagentRuntimePolicy;
+  codexAppSandbox?: 'read-only' | 'workspace-write';
   /**
    * If true, botmux does not add CLI-default approval/sandbox bypass flags
    * such as --yolo or --dangerously-*. Missing/false preserves legacy behavior.
@@ -5100,6 +5101,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     // BotMux still launches the same distribution. Any unequal pair would make
     // old and new versions disagree, so it fails closed below.
     const entryCliId = entry.cliId ?? LEGACY_DEFAULT_CLI_ID;
+    const codexAppSandbox = entryCliId === 'codex-app' ? entry.codexAppSandbox : undefined;
+    if (codexAppSandbox !== undefined && codexAppSandbox !== 'read-only' && codexAppSandbox !== 'workspace-write') {
+      throw new Error(`Bot config [${i}]: codexAppSandbox must be read-only or workspace-write`);
+    }
     if (entry.cliRuntime !== undefined && !supportsConfiguredCliRuntime(entryCliId)) {
       throw new Error(`Bot config [${i}]: cliRuntime is currently supported only for cliId "codex" or "kimi"`);
     }
@@ -5845,6 +5850,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       nativeSubagentRuntime: entryCliId === 'traex' && normalizedNativeSubagentRuntime.ok
         ? normalizedNativeSubagentRuntime.value
         : undefined,
+      codexAppSandbox,
       disableCliBypass: entry.disableCliBypass === true,
       codexAppCleanInput: entry.codexAppCleanInput === true || undefined,
       codexAppProgress: entry.codexAppProgress === 'detailed' || entry.codexAppProgress === 'compact' ? entry.codexAppProgress : undefined,

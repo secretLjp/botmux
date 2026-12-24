@@ -15099,7 +15099,7 @@ function readPersistedCodexAppControlState(
     ensureCodexAppControlDirectory(dirname(statePath));
     if (existsSync(statePath)) hardenWindowsCodexAppControlFile(statePath);
   }
-  return readCodexAppControlState(statePath);
+  return readCodexAppControlState(statePath, process.platform, cfg.codexAppSandbox);
 }
 
 function persistCodexAppControlState(
@@ -15115,7 +15115,7 @@ function persistCodexAppControlState(
     ensureCodexAppControlDirectory(codexAppWindowsControlRoot());
     ensureCodexAppControlDirectory(dirname(statePath));
   }
-  writeCodexAppControlState(statePath, state);
+  writeCodexAppControlState(statePath, { ...state, codexAppSandbox: cfg.codexAppSandbox });
 }
 
 function stopCodexAppControlChannel(
@@ -53971,7 +53971,7 @@ async function spawnCliBody(
     isReattach: willReattachPersistent,
     persistedState: readPersistedCodexAppControlState(cfg),
   })) {
-    log(`Codex App persistent pane ${persistentSessionName} has no valid public control identity — killing + cold-spawning authenticated runner`);
+    log(`Codex App persistent pane ${persistentSessionName} has no matching control identity and sandbox — killing + cold-spawning authenticated runner`);
     retireSelectedPersistentPane(persistentSessionName, `Refusing unauthenticated Codex App reattach for session ${cfg.sessionId}`);
   }
 
@@ -55140,6 +55140,7 @@ async function spawnCliBody(
     } : {}),
     codexProfile: cfg.codexProfile,
     serviceTier: cfg.serviceTier,
+    codexAppSandbox: cfg.codexAppSandbox,
     disableCliBypass: cfg.disableCliBypass === true,
     qoderPermissionMode: cfg.qoderPermissionMode,
     workflowNodeSession: cfg.workflowNodeSession === true,
