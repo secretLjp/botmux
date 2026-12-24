@@ -307,7 +307,7 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
       adopted: false, substituteTrigger: true, codexAppSubstituteSteer: true, controlRewrite: false, messageListener: false,
       vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
     };
-    const trigger = { target: { openId: 'ou_target' } };
+    const trigger = { target: { openId: 'ou_target' }, observedMention: { openId: 'ou_target' } };
     const policy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, trigger);
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: undefined }, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, trigger)).toEqual({});
@@ -315,8 +315,14 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(policy().codexAppSteerable).toBeUndefined();
     expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
+    // Mention-less synthetic personal-DM / prefix-free triggers stay serial even
+    // with the merge switch on; only explicit mention evidence opens the lane.
+    const syntheticDm = { target: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: false } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, syntheticDm)).toEqual({});
+    const explicitPersonalAt = { target: { openId: 'ou_owner' }, observedMention: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: true } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, explicitPersonalAt).codexAppSubstituteKey).toBeTruthy();
     // App-only (bot/app) substitute targets carry a stable appId and must merge too.
-    const appTrigger = { target: { appId: 'cli_target_app' } };
+    const appTrigger = { target: { appId: 'cli_target_app' }, observedMention: { appId: 'cli_target_app' } };
     const appPolicy = resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, appTrigger);
     expect(appPolicy.codexAppSubstituteKey).toBe(JSON.stringify(['ou_b2b_owner', 'cli_target_app', null, null, null]));
     expect(resolveThreadReplyCodexAppSteerPolicy(
@@ -324,12 +330,20 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     )).toEqual({});
     // Different target identities produce distinct scoped keys.
     expect(appPolicy.codexAppSubstituteKey).not.toBe(policy().codexAppSubstituteKey);
+    const direct = { ...facts, substituteTrigger: false, directGroupBotMention: true, codexAppMixedSubstituteSteer: true };
+    const directPolicy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, direct);
+    expect(directPolicy().codexAppSubstituteKey).toBeTruthy();
+    for (const override of [{ codexAppMixedSubstituteSteer: false }, { codexAppSubstituteSteer: false }, { directGroupBotMention: false }]) {
+      expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...direct, ...override })).toEqual({ codexAppSteerable: true });
+    }
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, messageListener: true }, trigger)).toEqual({});
     session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
     expect(policy()).toEqual({});
+    expect(directPolicy()).toEqual({ codexAppReceiveSteer: true });
     session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
     session.chatId = GROUP_CHAT;
     expect(policy()).toEqual({});
+    expect(directPolicy()).toEqual({});
   });
 
   it('queues ordinary human and relaxed peer-bot messages without taking away their future root authority', () => {
