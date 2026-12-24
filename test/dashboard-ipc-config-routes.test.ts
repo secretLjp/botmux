@@ -16,6 +16,8 @@ import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
 import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+import type { AgentBotSnapshot, AgentSectionsConfig } from '../src/dashboard/agent-profiles-model.js';
+import { syncAgentToBot } from '../src/dashboard/web/agents-api.js';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
@@ -56,6 +58,8 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-doc-comment-edit-policy', LEGACY],
+  ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
 
@@ -198,6 +202,20 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default owner: only non-default policies are persisted in bots.json; setting owner clears the key.
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"allowed-users"}', 200, { ok: true, docCommentEditPolicy: 'allowed-users' }, { docCommentEditPolicy: 'allowed-users' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"doc-editors"}', 200, { ok: true, docCommentEditPolicy: 'doc-editors' }, { docCommentEditPolicy: 'doc-editors' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"always"}', 200, { ok: true, docCommentEditPolicy: 'always' }, { docCommentEditPolicy: 'always' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"owner"}', 200, { ok: true, docCommentEditPolicy: 'owner' }, { docCommentEditPolicy: undefined }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"invalid"}', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  ['/api/bot-doc-comment-edit-policy', 'null', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  // Default on: only explicit false is persisted in bots.json; enabling clears the key.
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true}', 200, { ok: true, docCommentNotifyOwner: true }, { docCommentNotifyOwner: undefined }],
+  ['/api/bot-doc-comment-notify-owner', '{"docCommentNotifyOwner":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true,"docCommentNotifyOwner":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
     ok: true,
     taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
@@ -382,6 +400,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(live.allowArbitraryMention).toBeUndefined();
   });
 
+  it('uses global-only ACP from the real defaults snapshot during Agent sync', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'doubao', promptInjection: 'default',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(c => registerBot(c));
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+
+    const response = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const snapshot = await response.json() as AgentBotSnapshot;
+    expect(snapshot.doubaoTransport).toBe('acp');
+
+    const agent: AgentSectionsConfig = {
+      sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+    };
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const result = await syncAgentToBot(agent, snapshot, send as any);
+    expect(result.failures).toEqual([]);
+    expect(result.pushed).toEqual(['sandbox', 'promptInjection']);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it('saves and echoes automatic worktree notices, preserves missing fields, and rejects invalid values without writes', async () => {
     const path = '/api/bot-working-dir-mode';
     const save = (extra: object) => put(path, JSON.stringify({ mode: 'default', workingDir: dir, autoWorktree: true, ...extra }));
@@ -451,6 +494,23 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(cleared.defaultOncall).not.toHaveProperty('traceDir');
     expect(persistedBot().defaultOncall).not.toHaveProperty('traceDir');
     expect(existsSync(traceDir)).toBe(true);
+  });
+
+  it('persists, reloads and clears the owner-send signature through the steward route', async () => {
+    const save = (steward: unknown) => put('/api/bot-steward', JSON.stringify({ steward }));
+    const response = await save({ enabled: true, ownerSendSignature: '  -- Owner\r\n第二行  ' });
+    expect(response.status).toBe(200);
+    const configured = { enabled: true, ownerSendSignature: '-- Owner\n第二行' };
+    expect(await response.json()).toEqual({ ok: true, steward: configured });
+    expect(persistedBot().steward).toEqual(configured);
+    expect(loadBotConfigs()[0]!.steward).toEqual(configured);
+
+    expect((await save({ ...configured, ownerSendSignature: 1 })).status).toBe(400);
+    expect(persistedBot().steward).toEqual(configured);
+    const cleared = await save({ enabled: true, ownerSendSignature: '  ' });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, steward: { enabled: true } });
+    expect(loadBotConfigs()[0]!.steward).toEqual({ enabled: true });
   });
 
   it('reconciles Antigravity board hooks immediately after a steward PUT', async () => {
@@ -607,7 +667,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     beforeEach(() => {
       oldPath = process.env.PATH;
       oldDefault = config.daemon.backendType;
-      config.daemon.backendType = 'pty';
+      config.daemon.backendType = 'tmux';
       // Exercise the real backend HTTP preflight without requiring ZMX on the host.
       writeFileSync(join(dir, 'zmx'), '#!/bin/sh\ncase "$1" in version) echo "zmx 0.7.0";; list) exit 0;; *) exit 1;; esac\n', { mode: 0o700 });
       process.env.PATH = [dir, oldPath].filter(Boolean).join(':');
@@ -628,7 +688,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ ok: false, error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend, promptInjection: 'none' });
+      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend === 'pty' ? 'hc' : backend, promptInjection: 'none' });
     });
 
     it('allows editing or repairing an already persisted bad pair', async () => {
@@ -636,34 +696,14 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
       expect((await put('/api/bot-agent', '{"cliId":"antigravity","model":"custom-model"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx', model: 'custom-model' });
-      expect((await put('/api/bot-backend-type', '{"backendType":null}')).status).toBe(200);
+      const clearedBackend = await put('/api/bot-backend-type', '{"backendType":null}');
+      expect(clearedBackend.status, await clearedBackend.text()).toBe(200);
       expect(persistedBot()).not.toHaveProperty('backendType');
       expect(getBot(APP_ID).config.backendType).toBeUndefined();
 
       setBot('antigravity', 'zmx');
       expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
-    });
-
-    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
-      const reload = () => {
-        __testOnly_resetBotRegistry();
-        loadBotConfigs().forEach((c: any) => registerBot(c));
-      };
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
-      reload();
-      const before = readFileSync(configPath, 'utf8');
-      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(denied.status).toBe(400);
-      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
-      expect(readFileSync(configPath, 'utf8')).toBe(before);
-
-      // Positive control: a normal Feishu/Lark bot is the supported target.
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
-      reload();
-      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(allowed.status).toBe(200);
-      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
     });
 
     it('validates the inherited backend when removing a working override', async () => {
@@ -674,7 +714,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config.backendType).toBe('pty');
+      expect(getBot(APP_ID).config.backendType).toBe('hc');
     });
 
     it('honors remote CLI pairing when entering or leaving a remote backend', async () => {
@@ -751,7 +791,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     loadBotConfigs().forEach((c: any) => registerBot(c));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toEqual({ ok: true, sandboxNetworkPolicy: bare, warnings: ['dns_servers_missing', 'proxy_requires_trusted_egress'] });
     // Saved despite the warnings: the launch env can differ from the daemon's.
     expect(persistedBot().sandboxNetworkPolicy).toEqual(bare);
@@ -769,7 +809,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     writeFileSync(join(dir, 'global-config.json'), JSON.stringify({ sessionEnv: { set: { HTTPS_PROXY: 'http://global-proxy.example:8080' }, unset: [] } }));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toMatchObject({ ok: true, warnings: ['proxy_requires_trusted_egress'] });
   });
 

@@ -9,7 +9,7 @@ import { readGlobalConfig } from '../../global-config.js';
 import { resolveExecutionConcurrencyPolicy } from '../../core/execution-capacity-policy.js';
 import { requestExecutionCapacityQueueWake } from '../../core/worker-pool.js';
 import { registerExecutionCapacitySubjectDriver } from '../../core/execution-capacity-drivers.js';
-import { freezeOwnedExecutionCreatorBirth, readOwnedAuthorizedRunCreatorBirth, executionCapacityOwnedBotId, readExecutionCapacityState } from '../../services/session-store.js';
+import { freezeOwnedExecutionCreatorBirth, readOwnedAuthorizedRunCreatorBirth, executionCapacityOwnedBotId, readExecutionCapacityState, readExecutionCapacityRecord } from '../../services/session-store.js';
 import { admitExecutionCapacity, cancelWaitingExecutionCapacity, transitionExecutionCapacitySubject, type ExecutionCapacityRecord } from '../../services/execution-capacity.js';
 import { logger } from '../../utils/logger.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
@@ -151,7 +151,7 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
   const assertAuthority = () => {
     if (executionCapacityOwnedBotId() !== receiverBot || config.session.dataDir !== root) throw new Error('receiving capacity authority changed');
   };
-  const recordFor = (id: string) => { assertAuthority(); return readExecutionCapacityState(receiverBot)?.records[id]; };
+  const recordFor = (id: string) => { assertAuthority(); return readExecutionCapacityRecord(receiverBot, id); };
   const observe = (grant: ExecutionCapacityGrant, operation: () => void): boolean => {
     const entries = pending.get(grant.token);
     if (entries) { entries.push(operation); ensureRetryTimer(); return false; }
@@ -232,8 +232,12 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
         snapshot: structuredClone(prepared.snapshot), state: 'prepared' as const, admittedAt: prepared.submittedAt,
         ...(birth.kind === 'connector/service' && birth.stableId === 'botmux:scheduler' && birth.provenance.source === 'service'
           && birth.provenance.evidenceId.startsWith('schedule:') ? { executionKind: 'scheduled' as const } : {}) };
+      const executionPolicy = policy(receiverBot);
       const admission = admitExecutionCapacity({ botId: receiverBot, sessionId: id, subject: prepared.subject, creatorBirth: birth,
-        request: input, policy: policy(receiverBot), bootId: `v3:${process.pid}` });
+        request: input, policy: executionPolicy, bootId: `v3:${process.pid}`,
+        // Every newly queued v3 attempt is a cold execution. Restored leases
+        // return above and never pay the cold-start pacing budget.
+        forceQueue: executionPolicy.enabled && Number.isFinite(executionPolicy.maxColdStartsPerDrain) });
       if (admission.kind === 'rejected') throw new Error(admission.reason);
       if (admission.kind === 'dispatch') return grantFor(receiverBot, recordFor(id)!);
       return await new Promise<ExecutionCapacityGrant>((resolve, reject) => {

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS, QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, isCliIdentityPath, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS, QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, isCliIdentityPath, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
@@ -301,7 +301,7 @@ function exactLinuxTmuxSocketUnbound(socketPath: string): boolean {
 /**
  * TmuxBackend — static tmux session helpers (naming, probes, kill, diagnostics).
  *
- * This class used to be a pty-under-tmux `SessionBackend` instance (node-pty
+ * This class used to be a pty-under-tmux `SessionBackend` instance (native-attach
  * running `tmux new-session` / `attach-session`). That implementation was
  * superseded by {@link TmuxPipeBackend} (tmux-pipe-backend.ts), which is the only
  * tmux backend `selectSessionBackend` constructs; the unreachable instance
@@ -760,7 +760,7 @@ export class TmuxBackend {
   // ─── Type-level instance fields ───────────────────────────────────────────
   //
   // TmuxBackend is never instantiated. These three optional fields exist only
-  // so worker.ts's `(backend as TmuxBackend | PtyBackend | ZellijBackend | …)`
+  // so worker.ts's `(backend as TmuxBackend | HcBackend | ZellijBackend | …)`
   // assignments keep type-checking (a property write on a union requires the
   // property on every member). Drop them together with those casts.
 
@@ -920,6 +920,12 @@ export function buildBotmuxEnvAssignments(
     // (same pattern as CA_BUNDLE_ENV_KEYS) without scrubbing user-owned server
     // globals or rcfile exports on older agy / ACP / non-botmux panes.
     for (const key of ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // agy 1.5.30 unified OAuth file-storage switch: same per-pane forwarding.
+    for (const key of ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS) {
       const val = env[key];
       if (val === undefined) continue;
       out.push(`${key}=${val}`);

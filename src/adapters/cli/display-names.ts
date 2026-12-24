@@ -34,6 +34,7 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   'riff': 'Riff',
   'reasonix': 'Reasonix',
   'dsh': 'DeepSeek Harness',
+  'dsh-web': 'DeepSeek Harness Web',
   'dsh-tui': 'DeepSeek Harness TUI',
   'mojo': 'Mojo',
   'minimax': 'MiniMax Code',
@@ -45,6 +46,8 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   atomcode: 'AtomCode',
   codebuddy: 'CodeBuddy',
   qodercli: 'Qoder CLI',
+  onlyloops: 'OnlyLoops',
+  linbo: 'Linbo',
 };
 
 /** Display name for a possibly-unknown id (persisted / runtime-supplied). */

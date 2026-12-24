@@ -252,6 +252,10 @@ export class OutputDeliveryJournal {
       return proposed;
     });
   }
+  readTransport(id: string, key: string): { content: string; msgType: string; providerUuid: string } | undefined {
+    const row = this.db.prepare('SELECT value FROM output_transports WHERE output_id=? AND transport_key=?').get(id, key) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) : undefined;
+  }
   /** The adapter supplies exact provider boundaries. Token acquisition does
    * not start an effect; only a definite rejection clears its attempt marker. */
   async effect<T>(id: string, owner: string, key: string,
@@ -295,6 +299,16 @@ export class OutputDeliveryJournal {
     if (Number(saved.changes) !== 1) throw new Error('output_effect_receipt_conflict');
     return receipt;
   }
+  /** Read-only evidence for personal-owner echo suppression after a restart.
+   * A delivered provider receipt is authoritative even if the separate compact
+   * echo store failed to persist; this never invokes or replays the effect. */
+  hasDeliveredOwnerMessage(chatId: string, messageId: string): boolean {
+    const row = this.db.prepare("SELECT output_id FROM output_effects WHERE effect_key='substitute-owner-final' AND state='delivered' AND json_extract(receipt,'$.messageId')=? LIMIT 1")
+      .get(messageId) as { output_id: string } | undefined;
+    if (!row) return false;
+    const output = this.read(row.output_id);
+    return output?.sink.kind === 'im' && output.sink.chatId === chatId;
+  }
   settled(sessionId: string, turnId: string): OutputDeliveryRecord[] {
     return (this.db.prepare("SELECT id FROM outputs WHERE session_id=? AND turn_id=? AND state='settled' ORDER BY created_at")
       .all(sessionId, turnId) as Array<{ id: string }>).map(row => this.read(row.id)!);
@@ -323,4 +337,12 @@ export function outputDeliveryJournal(dataDir: string, appId: string): OutputDel
   let journal = journals.get(key);
   if (!journal || journal.isClosed) { journal = new OutputDeliveryJournal(dataDir, appId); journals.set(key, journal); }
   return journal;
+}
+
+/** Close cached connections between isolated test data directories. Removing
+ * the DB file alone leaves the old inode and its rows visible to existing
+ * connections, which would otherwise leak settled outputs into the next test. */
+export function __testOnly_closeOutputDeliveryJournals(): void {
+  for (const journal of journals.values()) journal.close();
+  journals.clear();
 }

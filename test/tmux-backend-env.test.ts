@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as tmuxBackend from '../src/adapters/backend/tmux-backend.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
 import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
 import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
@@ -48,6 +48,15 @@ import { tmuxEnv } from '../src/setup/ensure-tmux.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
+
+describe('per-spawn capability hints reach tmux/zellij panes', () => {
+  it('forwards the Antigravity commentary hint through the injection whitelist', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED: '1',
+    });
+    expect(assignments).toContain('BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED=1');
+  });
+});
 
 describe('host session scope reaches the pane', () => {
   it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
@@ -250,6 +259,17 @@ describe('buildBotmuxEnvAssignments() — CA bundle', () => {
 
   it('omits SSL_CERT_FILE when the worker resolved none and the operator set none', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('SSL_CERT_FILE='))).toBe(false);
+  });
+});
+
+describe('buildBotmuxEnvAssignments() — agy 1.5.30 unified file storage', () => {
+  it('forwards AGY_CLI_FORCE_FILE_TOKEN_STORAGE per pane when the worker sets it', () => {
+    const out = buildBotmuxEnvAssignments({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' });
+    expect(out).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1');
+  });
+
+  it('omits AGY_CLI_FORCE_FILE_TOKEN_STORAGE when the worker did not set it', () => {
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('AGY_CLI_FORCE_FILE_TOKEN_STORAGE='))).toBe(false);
   });
 });
 
@@ -796,12 +816,12 @@ describe('shellLaunchArgv()', () => {
   });
 });
 
-describe('PtyBackend launchShell boundary', () => {
+describe('BunTerminalBackend launchShell boundary', () => {
   // bun 进程内 node-pty 对短命 `sh -c printf` 经常不回调 onData、立刻 onExit，
   // buffer 为空（CI bun-test：Expected "DIRECT:cli-zero:arg-one", Received ""）。
   // 同一断言的 bun 覆盖在 pty-backend-launch-shell.test.ts（mock spawn 参数）。
-  it.runIf(!isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
-    const backend = new PtyBackend();
+  it.runIf(isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
+    const backend = new BunTerminalBackend();
     try {
       const output = await new Promise<string>((resolve) => {
         let buffer = '';

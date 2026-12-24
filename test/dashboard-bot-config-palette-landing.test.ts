@@ -14,7 +14,6 @@ import { buildBotDefaultsSectionItems } from '../src/dashboard/web/command-palet
 import { searchPalette, type PaletteItem } from '../src/dashboard/web/command-palette-model.js';
 import {
   BOT_DEFAULTS_SECTIONS,
-  BOT_DEFAULTS_TABS,
   findBotDefaultsSection,
   type BotDefaultsSection,
   type BotDefaultsTab,
@@ -30,7 +29,7 @@ const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
 const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', 'oncall-traces', 'advanced-traces', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -115,7 +114,7 @@ async function renderCard(element: React.ReactElement, wecomConfig?: Record<stri
   for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   // 飞书卡的页签面板首次切到时才挂载（之后保留）：逐个切一遍，让每个分类里的格子都渲染出来。
   if (element.type === BotDefaultsCard) {
-    for (const tab of BOT_DEFAULTS_TABS) {
+    for (const tab of botProfileTabs(botProfileCapabilities('lark'))) {
       await act(async () => { renderer!.update(React.cloneElement(element as React.ReactElement<any>, { activeTab: tab })); });
     }
     for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
@@ -154,14 +153,17 @@ type Deployment = { name: string; provider: Platform; publish(): void; cards(): 
 const larkCards = async (): Promise<ReactTestInstance[]> => [
   await renderCard(larkCard({
     cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
-    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true,
+    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true, costDisplaySupported: true,
     feedback: { enabled: true, audience: 'reviewers', reviewers: ['ou_fixture'] },
     ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
     oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
       playbookSkillName: 'oncall-playbook', skillPaths: [],
       analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
   })),
-  await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
+  await renderCard(larkCard({
+    cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true, costDisplaySupported: true,
+    defaultOncall: { enabled: false, traceDir: '/trace', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident' },
+  })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
 const wecomCards = async (): Promise<ReactTestInstance[]> => [

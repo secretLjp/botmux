@@ -1,5 +1,6 @@
 import type { TrustedCaller } from '../types.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from './provider-retry-hint.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 
 export const ORDINARY_TURN_RECOVERY_PROMPT = [
   '[BOTMUX_RECOVERY]',
@@ -44,6 +45,8 @@ export const RECOVERY_SUPERSEDED_BY_SCHEDULE = 'recovery_superseded_by_schedule'
  *  continuation is switched off (`continuationsEnabled`): it settles at once
  *  and raises the failure notice. */
 export const RECOVERY_OFF = 'recovery_off';
+/** Asynchronous identity preparation exceeded the existing end-to-end grant budget. */
+export const RECOVERY_PREPARE_TIMEOUT = 'recovery_prepare_timeout';
 
 /** Why a window-paced recovery stopped continuing (status `exhausted`). */
 export type OrdinaryTurnRecoveryStopReason =
@@ -203,6 +206,11 @@ export interface OrdinaryTurnRecoveryState {
    *  while the owner is still `running` means the owner's terminal was lost and
    *  the successor is adopted on the spot. Absent when empty. */
   queuedLogicalTurnIds?: string[];
+  /** Logical turn ids of predecessors whose late provider terminal must still be
+   *  recognized as a recovered predecessor after the slot promotes a type-ahead
+   *  successor (which resets logicalTurnId/continuationsStarted). Bounded and
+   *  pruned with the live tracked set; absent on pre-upgrade archives. */
+  recoveredPredecessorTurnIds?: string[];
   /** Daemon-confirmed folded members of a failed host, keyed by queued logical
    * turn and valued by that host. Unlike the terminal's transient absorption
    * link, this survives host continuation and owner promotion: a late terminal
@@ -293,6 +301,26 @@ function withQueuedLogicalTurnIds(
 ): OrdinaryTurnRecoveryState {
   const { queuedLogicalTurnIds: _dropped, ...rest } = state;
   return queued.length > 0 ? { ...rest, queuedLogicalTurnIds: [...queued] } : rest;
+}
+
+/** Bound on remembered recovered-predecessor logical turns after a queued
+ *  successor is promoted (which resets logicalTurnId/continuationsStarted). */
+const MAX_PREDECESSOR_LINEAGE = 16;
+
+/** Record `predecessorId` as a recovered predecessor so its late provider
+ *  terminal stays claimed after the slot moves to a promoted successor. The
+ *  bounded window rotates: once full, adding a new id drops the oldest, so the
+ *  returned array's LENGTH is unchanged but its CONTENT rotates — always rebuild
+ *  on a new id rather than short-circuiting on equal length. */
+function withPredecessorLineage(
+  state: OrdinaryTurnRecoveryState,
+  predecessorId: string | undefined,
+): OrdinaryTurnRecoveryState {
+  if (!predecessorId) return state;
+  const existing = state.recoveredPredecessorTurnIds ?? [];
+  if (existing.includes(predecessorId)) return state;
+  const bounded = [...existing, predecessorId].slice(-MAX_PREDECESSOR_LINEAGE);
+  return { ...state, recoveredPredecessorTurnIds: bounded };
 }
 
 /** Register only daemon-confirmed folded members that are still queued under
@@ -512,6 +540,12 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
    *  shouldNotifyTurnFailure). When true, the coordinator claims that terminal
    *  and raises the notice through `warn` instead of forgetting the turn. */
   ownsQueuedFailure?: (terminal: OrdinaryTurnRecoveryTerminal) => boolean;
+  /** Optional ownership predicate narrowing which non-completed terminals this
+   *  coordinator owns (e.g. Antigravity owns only `provider_*` failures while
+   *  leaving superseded/retired/non-provider terminals to their native paths).
+   *  Unowned terminals advance any queued successor without raising a failure
+   *  card, and `handlesTerminal` returns false so fallback notices stay intact. */
+  isOwnedFailure?: (terminal: OrdinaryTurnRecoveryTerminal) => boolean;
 }
 
 export interface OrdinaryTurnRecoverySession {
@@ -537,6 +571,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   private state: OrdinaryTurnRecoveryState | undefined;
   private timer: TTimer | undefined;
   private idleTimer: TTimer | undefined;
+  private prepareTimer: TTimer | undefined;
+  /** Invalidates late preparation callbacks without cancelling their external work. */
+  private prepareGeneration = 0;
   private restoredRunningWithoutRecoveryAuthority = false;
   /** Window-paced: the due continuation saw the CLI busy and owes one more
    *  look once it is quiet (process-local; a restart starts afresh). */
@@ -565,15 +602,18 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return typeof codes === 'function' ? codes() : codes;
   }
 
-  restore(state: OrdinaryTurnRecoveryState): void {
+  restore(state: OrdinaryTurnRecoveryState, processRestart = true): void {
     this.cancelTimer();
     this.settleAfterBusy = false;
     this.state = { ...state };
-    // Observe an already admitted execution, including its successful result,
-    // but the old durable row cannot authorise another continuation after
-    // cancellation/new-input persistence may have failed in the old process.
-    this.restoredRunningWithoutRecoveryAuthority = state.status === 'running'
-      && this.deps.resumeRecoveryOnRestore === false;
+    if (processRestart) {
+      // Only an actual process restore loses the old process's local fences.
+      this.restoredRunningWithoutRecoveryAuthority = state.status === 'running'
+        && this.deps.resumeRecoveryOnRestore === false;
+    }
+    // An in-process re-sync (beginOrdinaryTurnRecovery before type-ahead) must
+    // preserve an existing restart fence. begin() clears it only when a genuinely
+    // new logical owner commits (or a persist failure retains the fence).
     if (this.state.status === 'backoff') this.armBackoff();
   }
 
@@ -606,6 +646,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     }
     const wasBackoff = this.state?.status === 'backoff';
     this.cancelTimer();
+    this.cancelPreparation();
     try {
       const begun = this.commit({
         logicalTurnId,
@@ -706,26 +747,40 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // independent queued turn) instead of opening another continuation.
       terminal = { ...terminal, status: 'completed' };
     }
-    // A user stop (Esc/Ctrl-C, `/stop`) ends the owner without a failure: no
-    // failure card, no continuation, and the queue moves on like a completion.
-    if (terminal.status === 'completed' || terminal.status === 'cancelled') {
+    // A user stop (Esc/Ctrl-C, `/stop`) or a non-owned terminal (e.g. an
+    // Antigravity superseded/retired or non-provider failure left to its
+    // native path) ends the owner without raising a recovery failure card, and
+    // promotes the next queued successor so its own failures remain tracked.
+    const unownedTerminal = terminal.status !== 'completed'
+      && terminal.status !== 'cancelled'
+      && this.deps.isOwnedFailure !== undefined
+      && !this.deps.isOwnedFailure(terminal);
+    if (terminal.status === 'completed' || terminal.status === 'cancelled' || unownedTerminal) {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
       if (next === undefined) {
         const { unprocessedQueuedCount: _dropped, ...completedBase } = current;
-        return this.commit({ ...completedBase, status: terminal.status });
+        const settledStatus: 'completed' | 'cancelled' = terminal.status === 'completed' ? 'completed' : 'cancelled';
+        return this.commit({ ...completedBase, status: settledStatus });
       }
-      // Hand the slot to the type-ahead successor Claude is about to run, so
+      // Hand the slot to the type-ahead successor the CLI is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.
       // The silent marks ride along; commit prunes them to the new owner + queue.
-      return this.commit(withQueuedLogicalTurnIds({
+      // Remember the outgoing logical turn as a recovered predecessor so its own
+      // late provider terminal stays claimed after logicalTurnId/continuation
+      // reset below (R9 #5 lineage).
+      const promoted = withQueuedLogicalTurnIds({
         logicalTurnId: next,
         currentTurnId: next,
         continuationsStarted: 0,
         status: 'running',
+        ...(current.recoveredPredecessorTurnIds
+          ? { recoveredPredecessorTurnIds: current.recoveredPredecessorTurnIds }
+          : {}),
         ...(current.silentLogicalTurnIds ? { silentLogicalTurnIds: current.silentLogicalTurnIds } : {}),
         ...(current.retryInputs ? { retryInputs: current.retryInputs } : {}),
         ...(current.foldedAbsorbedTurnHosts ? { foldedAbsorbedTurnHosts: current.foldedAbsorbedTurnHosts } : {}),
-      }, rest));
+      }, rest);
+      return this.commit(withPredecessorLineage(promoted, current.logicalTurnId));
     }
     const recoverableCodes = this.recoverableCodes();
     if (recoverableCodes
@@ -942,16 +997,17 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     if (current.status !== 'backoff' && current.status !== 'dispatching'
       && !ordinaryTurnRecoveryAwaitsContinuationTerminal(current)) return current;
     this.cancelIdleTimer();
-    return this.cancelForUserInput('stop');
+    return this.cancelForUserInput('stop', true);
   }
 
   private ownsQueuedFailure(terminal: OrdinaryTurnRecoveryTerminal): boolean {
     return !this.deps.recoverableErrorCodes
       && terminal.status !== 'completed'
+      && (this.deps.isOwnedFailure === undefined || this.deps.isOwnedFailure(terminal))
       && this.deps.ownsQueuedFailure?.(terminal) === true;
   }
 
-  cancelForUserInput(turnId: string): OrdinaryTurnRecoveryState {
+  cancelForUserInput(turnId: string, retainCancellationOnPersistFailure = false): OrdinaryTurnRecoveryState {
     const current = this.state;
     if (!current) {
       return {
@@ -964,6 +1020,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     }
     const wasBackoff = current.status === 'backoff';
     this.cancelTimer();
+    this.cancelPreparation();
     try {
       return this.commit({
         ...current,
@@ -972,8 +1029,10 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         cancelledByTurnId: turnId,
       });
     } catch (err) {
-      if (this.deps.supersedeOnUserInput) {
+      if (this.deps.supersedeOnUserInput || current.status === 'dispatching') {
         // The stop/new input is real even if its storage outcome is unknown.
+        // A dispatching prepare has already been invalidated on every policy:
+        // rolling it back would leave a timerless owner that captures successors.
         // Retain the cancellation locally and still let the host send Ctrl+C.
         const cancelled = {
           ...current, status: 'cancelled' as const, nextAttemptAt: undefined,
@@ -981,6 +1040,16 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         };
         this.retain(cancelled);
         return cancelled;
+      }
+      if (retainCancellationOnPersistFailure) {
+        // Esc/stop is about to be delivered even if its durable cancellation
+        // could not be saved. Never resurrect the old timer in this process:
+        // retain the cancelled fence, then report the storage failure.
+        this.retain({
+          ...current, status: 'cancelled', nextAttemptAt: undefined,
+          cancelledByTurnId: turnId, lastErrorCode: 'recovery_persist_failed',
+        });
+        throw err;
       }
       if (wasBackoff) this.armBackoff();
       throw err;
@@ -1048,21 +1117,34 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         }
         this.commit({ ...current, status: 'running' });
       };
-      const failPreparation = (): void => {
+      const failPreparation = (errorCode = 'recovery_enqueue_failed'): void => {
         const current = this.state;
         if (!current || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
         const failed = this.commit({
           ...current,
           status: 'attention_required',
           nextAttemptAt: undefined,
-          lastErrorCode: 'recovery_enqueue_failed',
+          lastErrorCode: errorCode,
         });
         this.warnOnce(failed);
       };
+      this.cancelPreparation();
       try {
         const preparation = this.deps.prepare?.(dispatch);
         if (preparation && typeof (preparation as Promise<void>).then === 'function') {
-          void Promise.resolve(preparation).then(finish, failPreparation).catch(error => {
+          const generation = this.prepareGeneration;
+          const settle = (outcome: 'ready' | 'failed' | 'timeout'): void => {
+            const current = this.state;
+            if (generation !== this.prepareGeneration || !current
+              || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
+            this.cancelPreparation();
+            if (outcome === 'ready') finish();
+            else failPreparation(outcome === 'timeout' ? RECOVERY_PREPARE_TIMEOUT : 'recovery_enqueue_failed');
+          };
+          // The identity route already budgets grant + union lookup + route work.
+          // Reuse its whole 40s cap instead of inventing a second recovery budget.
+          this.prepareTimer = this.deps.schedule(GRANT_ROUTE_CLIENT_TIMEOUT_MS, () => settle('timeout'));
+          void Promise.resolve(preparation).then(() => settle('ready'), () => settle('failed')).catch(error => {
             // The input may already have been accepted. Keep the exact durable
             // dispatching identity; the host stops recovery and raises attention.
             try { this.deps.onError?.(error); } catch { /* reporting must not reject */ }
@@ -1071,6 +1153,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
           finish();
         }
       } catch {
+        this.cancelPreparation();
         failPreparation();
       }
     });
@@ -1140,17 +1223,33 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     this.timer = undefined;
   }
 
+  private cancelPreparation(): void {
+    this.prepareGeneration += 1;
+    if (this.prepareTimer !== undefined) this.deps.cancel(this.prepareTimer);
+    this.prepareTimer = undefined;
+  }
+
   private cancelIdleTimer(): void {
     if (this.idleTimer !== undefined) this.deps.cancel(this.idleTimer);
     this.idleTimer = undefined;
   }
 
   dispose(): void {
+    // Invalidate pending prepare callbacks without touching the durable
+    // snapshot that a replacement coordinator must reconcile.
+    this.state = undefined;
+    this.cancelPreparation();
     this.cancelTimer();
     this.cancelIdleTimer();
   }
 
   handlesTerminal(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
+    if (this.deps.isOwnedFailure) {
+      const recoveredPredecessor = this.handlesRecoveredPredecessor(terminal, current);
+      return current.status !== 'cancelled'
+        && (current.status !== 'completed' || recoveredPredecessor)
+        && this.deps.isOwnedFailure(terminal);
+    }
     const recoverableCodes = this.recoverableCodes();
     if (!recoverableCodes) return true;
     // RPC can report the terminal before its rollout fallback appears. Keep
@@ -1176,9 +1275,24 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesRecoveredPredecessor(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
-    return terminal.status === 'failed'
-      && this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true
-      && current.continuationsStarted > 0 && terminal.turnId === current.logicalTurnId;
+    if (terminal.status !== 'failed') return false;
+    // CLIs that narrow ownership through an explicit predicate (Antigravity's
+    // closed provider-error set) have no recoverableCodes list; accept the same
+    // owned-failure proof the live terminal path uses.
+    if (this.deps.isOwnedFailure) {
+      if (!this.deps.isOwnedFailure(terminal)) return false;
+    } else if (this.recoverableCodes()?.includes(terminal.errorCode ?? '') !== true) {
+      return false;
+    }
+    // After a continuation the original logical turn still owns the slot while
+    // continuationsStarted > 0.
+    if (terminal.turnId === current.logicalTurnId && current.continuationsStarted > 0) {
+      return true;
+    }
+    // Once a queued successor is promoted, logicalTurnId/continuations reset;
+    // the bounded predecessor lineage still proves this late diagnostic is an
+    // already-recovered predecessor rather than a fresh failure (R9 #5).
+    return (current.recoveredPredecessorTurnIds ?? []).includes(terminal.turnId);
   }
 }
 
@@ -1353,7 +1467,7 @@ export function beginOrdinaryTurnRecovery(
   // so restore/reconciliation (or a prior transactional rollback) cannot leave
   // the runtime coordinator making an admission decision from stale state.
   if (session.ordinaryTurnRecovery) {
-    attached.coordinator.restore(session.ordinaryTurnRecovery);
+    attached.coordinator.restore(session.ordinaryTurnRecovery, false);
   }
   return attached.coordinator.begin(logicalTurnId, opts);
 }

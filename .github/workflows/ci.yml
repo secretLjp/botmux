@@ -63,7 +63,10 @@ concurrency:
   # replaces only that same generation; an obsolete attempt cannot cancel a newer
   # dispatch for the PR. On master every merge used to cancel the run before it,
   # so no master run finished; there the running one now completes and only the
-  # newest pending one waits.
+  # newest pending one waits. Distinct /ci generations therefore do NOT cancel
+  # each other here: the trusted ci-dispatch gate actively cancels older same-PR
+  # dispatch runs (cancelSupersededDispatchRuns in ci-review-dispatch-policy.mjs)
+  # after approval, keeping this age-isolated group as the reverse-cancel guard.
   cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 jobs:
@@ -207,14 +210,13 @@ jobs:
         if: steps.binary-gate.outputs.docs_only == 'true'
         run: node scripts/audit-public-domains.mjs
 
-      # Bun is the package manager (packageManager: bun@1.4.4). node-pty's install
-      # script runs only because it is in `trustedDependencies` — bun skips
-      # dependency lifecycle scripts otherwise, and the sandbox/PTY tests below
-      # need a loadable pty.node (here node-pty's own linux-x64 prebuild).
+      # Bun is the package manager (packageManager: bun@1.5.0). No dependency
+      # lifecycle scripts are required: interactive terminals use Bun.Terminal,
+      # and herdr-core is fetched later only as a pinned, verified release asset.
       - uses: ./.github/actions/setup-bun
         if: steps.binary-gate.outputs.docs_only != 'true'
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
@@ -229,6 +231,8 @@ jobs:
         run: bun run build
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run workflow-core:test
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: bun run native-gateway-sdk:test
       - name: Record build success
         id: status
         run: echo "result=success" >> "$GITHUB_OUTPUT"
@@ -273,10 +277,11 @@ jobs:
   # tail ~45 min), well inside a 55-min cap; 2 shards would hit ~49–60+ min and
   # risk routine timeouts.
   # 2026-12-02 (de-Vitest Step 3): eliminate dual-engine duplicate execution.
-  # All ~2,950 Bun-compatible unit tests execute on `bun-test` alone; Vitest now
-  # covers ONLY the locked `test/vitest-only-allowlist.json` slice (513 files,
-  # ~11% of total recorded duration → 1 shard instead of 3, ~8–14 min wall vs
-  # ~120+ runner-min across 3 shards before, saving 2 runner slots per run):
+  # Bun-compatible unit tests execute on `bun-test` alone; Vitest covers ONLY the
+  # locked `test/vitest-only-allowlist.json` slice. On 2026-12-16 the remaining
+  # allowlist moved to two duration-balanced shards to halve the ~11-minute
+  # single-shard wall. The job-wide 20-minute cap (setup/build included) keeps
+  # the same loaded-runner variance margin the Bun shards need:
   #   - `docs_only=true`: shard 1 runs every registered doc consistency test;
   #   - `vitest_mode=targeted-empty`: localized PRs with 0 affected allowlist
   #     files fast-pass in ~5s (all affected non-allowlist tests + canaries run
@@ -285,17 +290,17 @@ jobs:
   #     subset in shard 1 while `bun-test` runs all non-allowlist affected tests
   #     + canaries (0 overlap, 100% partition coverage);
   #   - `vitest_mode=full` (all master pushes, core/infra/high-fan-out PRs, or
-  #     any classifier/allowlist uncertainty): runs all 513 allowlist files with
-  #     `BOTMUX_VITEST_ALLOWLIST_ONLY=1` while `bun-test` runs full non-allowlist
-  #     shards (union = 100% of unit suite, 0 gaps).
+  #     any classifier/allowlist uncertainty): runs the complete allowlist across
+  #     both shards with `BOTMUX_VITEST_ALLOWLIST_ONLY=1` while `bun-test` runs
+  #     full non-allowlist shards (union = 100% of unit suite, 0 gaps).
   test:
-    name: test (${{ matrix.shard }}/1)
+    name: test (${{ matrix.shard }}/2)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [1, 2]
 
     steps:
       - uses: actions/checkout@v6
@@ -411,17 +416,17 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/1)
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard != 1
-        run: echo "[docs-only] Skipping unit suite on shard ${{ matrix.shard }}/1 (doc consistency tests run in shard 1/1)."
+        run: echo "[docs-only] Skipping unit suite on shard ${{ matrix.shard }}/2 (doc consistency tests run in shard 1/2)."
 
-      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/1)
+      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard != 1
-        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/1 (affected allowlist tests run in shard 1/1)."
+        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/2 (affected allowlist tests run in shard 1/2)."
 
       - name: Targeted Vitest fast-pass (0 allowlist files affected)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted-empty'
-        run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/1."
+        run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/2."
 
       # dsh 沙盒、linux-isolation 等集成用例要在 runner 上真跑 bwrap(含 bwrap
       # 里再起 bwrap 的嵌套形态)。各镜像要补的系统设置(放开
@@ -446,7 +451,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
@@ -459,8 +464,10 @@ jobs:
         run: node scripts/run-vitest-targeted.mjs --files-from "$RUNNER_TEMP/vitest-target-files.txt"
       # No rerun on failure: a flake must surface to be fixed rather than be
       # retried away (#2464). Runs ONLY test/vitest-only-allowlist.json via
-      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining 2,950+ files).
-      - name: Unit tests (shard ${{ matrix.shard }}/1)
+      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining unit files).
+      # Once that allowlist reaches [], full mode still keeps both required
+      # matrix shards green instead of failing with "No test files found".
+      - name: Unit tests (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
         env:
           BOTMUX_VITEST_ALLOWLIST_ONLY: "1"
@@ -475,17 +482,19 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
             worker_flag="--maxWorkers=6"
           fi
-          bun run test -- --shard=${{ matrix.shard }}/1 $worker_flag
+          bun run test -- --shard=${{ matrix.shard }}/2 --passWithNoTests $worker_flag
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This
   # job is AND-of-shards (`if: always()` + fail on any non-success).
   # Ruleset "Require CI green on master" must list context `test`.
+  # Keep this ~5s shell-only aggregator on `ubuntu-latest` so it never queues
+  # behind heavy shards in the `botmux-ci` self-hosted pool or consumes a slot.
   test-ok:
     name: test
     needs: test
     if: always()
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     outputs:
       result: ${{ steps.status.outputs.result }}
     steps:
@@ -517,10 +526,9 @@ jobs:
   #   • a torn read of a marker file → write tmp + `renameSync`, plus a poll
   #     predicate that THREW on a partial read, aborting the loop and reporting a
   #     parse error instead of the timeout → fail soft,
-  #   • an env-leak guard whose transport was node-pty, which cannot fork/exec
-  #     reliably under Bun (see that file's comment for the measurements) → the
-  #     guard now runs over `child_process.spawn` on both legs, with the pty form
-  #     kept for Node only,
+  #   • an env-leak guard now covers plain child_process.spawn on both runtimes and
+  #     Bun.Terminal on the Bun leg, so transport-specific env marshalling stays
+  #     visible without a native addon,
   #   • test/tmux-startup-storm-recovery.test.ts wedged for 180s (a worker thread
   #     pool blocked on an fd destroyed twice) → close the fd once.
   #
@@ -538,12 +546,22 @@ jobs:
   # test to a blocking sub-job); do not quietly flip this back to advisory.
   #
   # Keep ONE process PER FILE for stateful tests: batching leaks module mocks
-  # across files. Three independent duration-balanced shards keep per-PR
-  # concurrency bounded while leaving ample headroom under timeout-minutes: 55.
+  # across files. Twelve independent duration-balanced shards keep loaded slots
+  # inside the 10-minute wall target with default file concurrency.
+  # Batchable files have both a 50-file cap and a 10-second recorded-duration cap,
+  # preventing an otherwise balanced shard from ending with a multi-minute batch.
+  # Serial-after files weigh their measured seconds times the actual file
+  # parallelism ONLY during planning, reserving their final serial wall instead
+  # of treating it as free; execution still runs them strictly after parallel groups.
+  # The cap is job-wide and also covers checkout/install/build/self-check (~1–2.5
+  # min per shard). Healthy slots finish the test phase in 6.7–8.5 min, but run
+  # 49775511596 showed loaded pool slots needing 12.7–14.3 min with the shard at
+  # 97–99% when the old 15-minute job cap killed it; 25 minutes keeps a real hang
+  # bounded while absorbing that observed ~1.8x runner variance.
   # test/bun-shard-timings.json keeps heaviest files first on separate shards.
-  # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
-  # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
-  # GitHub-hosted runners):
+  # Dual-pool runner routing (shared by heavy Linux jobs `build`, `test`, and
+  # `bun-test-shards`; lightweight aggregators `test-ok`/`bun-test` and
+  # packaging jobs `bun-binary*` stay on GitHub-hosted runners):
   # Route eligible Linux jobs to the self-hosted `botmux-ci` pool ONLY when the
   # repo kill-switch `vars.SELF_HOSTED_TEST_RUNNERS == 'true'` AND the trigger
   # is strictly trusted:
@@ -554,13 +572,13 @@ jobs:
   # Every untrusted trigger, external fork `pull_request`, or disabled kill-switch
   # fails closed to `ubuntu-latest`.
   bun-test-shards:
-    name: bun-test (${{ matrix.shard }}/3)
+    name: bun-test (${{ matrix.shard }}/12)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 55
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps:
       - uses: actions/checkout@v6
@@ -676,13 +694,13 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
-        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/3 (doc consistency tests run in test 1/1)."
+        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/12 (doc consistency tests run in test 1/2)."
 
-      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/3)
+      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
-        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/3 (affected non-allowlist tests + runtime canaries run in shard 1/3)."
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/12 (affected non-allowlist tests + runtime canaries run in shard 1/12)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -705,7 +723,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
@@ -724,17 +742,18 @@ jobs:
       - name: Bun targeted tests (changed tests + runtime canaries)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
         run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
-      - name: Bun tests (shard ${{ matrix.shard }}/3)
+      - name: Bun tests (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         # Keep the runner's default file concurrency (the formula clamps to 4 on
         # the 8-core affinity slots). Raising it to 6 put the planner's
         # heaviest first-wave integration files (Traex/Grok/AGY worker fixtures)
         # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
         # shards 1/2 to fixture/hook timeouts, while the same code at 4
-        # concurrency passed them (master run 47101747801, same slot). The 3-way
-        # duration split is the 55-minute timeout fix; do not re-add a pool cap
-        # without re-running the full sharded suite under load.
-        run: bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+        # concurrency passed them (master run 47101747801, same slot). The
+        # duration-balanced 12-way split plus the 25-minute job cap is the
+        # long-tail fix; do not re-add a pool cap without re-running the full
+        # sharded suite under load.
+        run: bun run test:bun -- --shard=${{ matrix.shard }}/12 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
@@ -748,10 +767,14 @@ jobs:
   # On docs-only PRs, shards intentionally skip the Bun suite and upload no
   # timings artifacts; after confirming every shard succeeded, this aggregator
   # evaluates the same deterministic docs-only gate and skips artifact merge.
+  # Keep this lightweight aggregator on `ubuntu-latest` (zero install/build/
+  # test execution; exits in ~5s on shard failure and ~20s on timing merge) so
+  # PR completion and `Report Commit Statuses` do not queue 20+ min behind heavy
+  # shards in the saturated `botmux-ci` pool.
   bun-test:
     needs: bun-test-shards
     if: always()
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       result: ${{ steps.status.outputs.result }}
@@ -881,7 +904,7 @@ jobs:
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
-        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=3 --output=artifacts/bun-shard-timings.json
+        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=12 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
@@ -949,33 +972,21 @@ jobs:
         run: node scripts/ci-net-retry.mjs docker pull quay.io/pypa/manylinux_2_28_x86_64:latest
 
       - name: Build and smoke on the supported glibc 2.28 floor
-        # node-pty is compiled on the build host. ubuntu-latest raised the embedded
-        # native to GLIBC_2.34, even though Node 22 and Bun still run on 2.28.
+        # Bun and optional native canvas bindings must match the builder's libc.
         # Build inside manylinux_2_28 and execute the full smoke there so the PR
         # gate is byte-for-byte the same compatibility boundary as release.
+        # herdr-core is fully static on Linux and needs no source toolchain.
         run: |
-          scripts/build-linux-glibc-baseline.sh \
+          BOTMUX_MIXED_SMOKE=1 scripts/build-linux-glibc-baseline.sh \
             bun-linux-x64 dist-bin/botmux-linux-x64 \
             "0.0.0-ci.${{ github.run_number }}"
 
   # The musl (Alpine) binary, gated on PRs — not only at release time.
-  #
-  # WHY THIS JOB EXISTS SEPARATELY FROM `bun-binary`: the musl binary is a shipped
-  # artifact with a DIFFERENT native. `pty.node` is embedded at compile time, and
-  # node-pty's linux prebuilds are glibc-only, so the musl native must be compiled
-  # from source on musl (measured: glibc host → `NEEDED libc.so.6`; node:22-alpine
-  # → `NEEDED libc.musl-x86_64.so.1`). A glibc native inside a musl binary builds
-  # cleanly, loads, and crashes (SIGSEGV) at the first PTY spawn on the user's
-  # machine.
-  #
-  # This job previously lived ONLY in release.yml, which runs on tag push. That
-  # meant a PR could change the build script, the embed plugin, or node-pty's
-  # version and the musl leg was first exercised during a release — after npm had
-  # published. This mirrors the release leg so the PR gate is not weaker.
-  #
-  # Only linux-x64-musl is built: GitHub offers no Alpine runner, so musl requires
-  # a container, and arm64 would need the (slower, separately-queued) arm64 runner.
-  # The release workflow still builds BOTH musl arches; this is the PR canary.
+  # Bun and optional native canvas bindings link against the builder's libc, so
+  # this leg must run inside Alpine rather than cross-compile from glibc. The
+  # integrated herdr-core asset is different: upstream's Linux binary is fully
+  # static, and the exact same SHA256-pinned file serves glibc and musl.
+  # Only linux-x64-musl is built here; release builds BOTH musl arches.
   #
   # ⚠️ THE COST OF THAT x64-ONLY CHOICE, MEASURED: it was made for runner time, and
   # arm64-musl turned out to be the one cell with a PLATFORM-level obstacle — a
@@ -1024,29 +1035,15 @@ jobs:
             -e CI_RUN_NUMBER="${{ github.run_number }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             node:22-alpine sh -euc '
-              # python3/make/g++ are node-gyp'"'"'s toolchain: node-pty must compile
-              # here because its linux prebuilds are glibc-only. binutils supplies
-              # readelf.
-              apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
+              # python3 supplies the single-CPU affinity fallback for AOT on Alpine;
+              # libstdc++ supports optional canvas and binutils supplies readelf.
+              # No node-gyp / native PTY toolchain is required.
+              apk add --no-cache python3 libstdc++ binutils >/dev/null
 
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
-              # Compiles node-pty against MUSL — the entire point of this job.
-              # build_from_source makes node-pty'"'"'s install script delete its
-              # (glibc) prebuilds and run node-gyp. It only takes effect when
-              # node-pty is actually (re)installed — a clean checkout here.
-              npm_config_build_from_source=true node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-
-              # Fail closed rather than compiling a musl binary around a glibc
-              # native: that mistake survives the build and surfaces only when the
-              # native is loaded.
-              f=node_modules/node-pty/build/Release/pty.node
-              test -f "$f" || { echo "node-pty native missing at $f"; exit 1; }
-              if ! readelf -d "$f" | grep -q "libc\.musl"; then
-                echo "REFUSING: $f is not musl-linked:"; readelf -d "$f" | grep NEEDED; exit 1
-              fi
-              echo "ok: $(readelf -d "$f" | grep NEEDED | tr -s " ")"
+              node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
               # Same reason and same ORDER as the glibc job above: the compiled
               # binary has no package.json on disk, so the version is baked at
@@ -1060,14 +1057,10 @@ jobs:
               bun scripts/build-bun-binary.mjs --target bun-linux-x64-musl \
                 --out dist-bin/botmux-linux-x64-musl
 
-              # Same shared script as the glibc leg, so this gate can never be the
-              # weaker one. This is also where an unloadable native is caught:
-              # dist/cli.js statically imports node-pty (via the backends), and
-              # node-pty dlopens the native at MODULE scope — verified by mutation,
-              # corrupting the embedded pty.node makes check 1 die with
-              # ERR_DLOPEN_FAILED. So running the binary at all proves the musl
-              # native loads; no separate PTY step is needed.
+              # Same shared script as the glibc leg, including Bun.Terminal and
+              # embedded-herdr-core execution checks.
               node scripts/smoke-bun-binary.mjs dist-bin/botmux-linux-x64-musl
+              dist-bin/botmux-linux-x64-musl __hc-smoke
 
               # The legacy-pm2 reaper identifies processes and sockets before it
               # signals or deletes anything, and BusyBox answers those questions
@@ -1188,14 +1181,11 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
-      # node-pty SHIPS darwin prebuilds (prebuilds/darwin-{x64,arm64}/pty.node
-      # plus the spawn-helper sidecar), which is why ONE macOS runner can emit
-      # both arches — unlike linux, where the native is node-gyp'd for the host
-      # arch only. This install is also the only place in CI where the darwin
-      # branch of scripts/build-bun-binary.mjs (`resolveNodePtyNative` picking a
-      # prebuild, and the spawn-helper embed) is exercised at all.
+      # One macOS runner emits both arches. Each target's pinned herdr-core
+      # archive is downloaded and SHA256-verified by the build script; Bun.Terminal
+      # needs no native addon or helper sidecar.
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       # Same reason and same ORDER as the linux/musl legs: the compiled binary
@@ -1223,8 +1213,15 @@ jobs:
         # testing a different artifact than the one that ships.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in bun-darwin-x64 bun-darwin-arm64; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Prove each binary really is the arch it is named after
@@ -1309,10 +1306,9 @@ jobs:
         # that script ALSO re-verifies the signature as its check 0, before
         # anything else runs.
         #
-        # What only this platform can prove: the embedded darwin native actually
-        # loads. node-pty dlopens pty.node at module scope and needs its
-        # spawn-helper sidecar on macOS (linux uses forkpty() and has none), so
-        # a mis-embedded darwin native surfaces here and nowhere else.
+        # What only this platform can prove: the embedded, officially signed
+        # herdr-core releases and executes on macOS, and Bun.Terminal drives a
+        # real interactive child without a native addon.
         run: |
           BIN="dist-bin/botmux-darwin-$(node -e 'process.stdout.write(process.arch)')"
           test -x "$BIN" || { echo "host-arch binary $BIN not built on this runner"; exit 1; }

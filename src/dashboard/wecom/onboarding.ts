@@ -1,13 +1,13 @@
-import { isTMatesSelection } from '../../adapters/tmates/selection.js';
+import { ensureHc } from '../../setup/ensure-hc.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join, resolve, dirname } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock } from '../../utils/file-lock.js';
-import { expandHomePath } from '../../utils/working-dir.js';
+import { validateNewBotWorkingDir } from '../../core/working-dir.js';
 import { resolveCliSelection } from '../../setup/cli-selection.js';
 import { checkCliAvailability } from '../../setup/cli-availability.js';
 import { commitWecomConfiguration, parseWecomConfig, readWecomConfigSnapshot, readWecomCredentialFile, type WecomConfig } from '../../im/wecom/config/config.js';
@@ -18,11 +18,13 @@ import { fleetProcessIdentityRuntime, type FleetProcessIdentityRuntime } from '.
 import { inspectWecomProcess } from '../../im/wecom/config/runtime.js';
 import { readWecomFleetDesiredState } from '../../im/wecom/config/fleet-desired-state.js';
 import { WecomDashboardSessions } from './sessions.js';
+import { requestWecomOnboardingTips } from './gateway-control-client.js';
+import type { WecomGatewayTarget } from '../../im/wecom/contract/gateway-control.js';
 import { createWecomQrAuthorization } from '../../im/wecom/protocol/qr-auth.js';
 import { pairDraftWecomIdentity } from './draft-identity.js';
 import { renderQrSvgDataUrl } from '../bot-onboarding.js';
 import { jsonRes } from '../http.js';
-import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
+import type { WecomConnectionDto, WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { isWecomManualBotId, isWecomManualSecret } from '../../im/wecom/contract/manual-credentials.js';
 export interface OnboardingActor {
   userId: string;
@@ -33,7 +35,7 @@ interface Input {
   cliId: string;
   workingDir: string;
   model?: string;
-  backend: 'pty' | 'tmux';
+  backend: 'hc' | 'tmux';
   port: number;
   wrapperCli?: string;
   cliLaunchMode?: 'forge-traex';
@@ -97,9 +99,10 @@ export interface WecomOnboardingOptions {
   commit?: typeof commitWecomConfiguration;
   register?: typeof registerWecomConfig;
   manager?: OnboardingConnections;
-  waitForReady?: (id: string, signal: AbortSignal) => Promise<void>;
+  waitForReady?: (id: string, signal: AbortSignal) => Promise<WecomGatewayTarget | void>;
+  sendOnboardingTips?: typeof requestWecomOnboardingTips;
   writeDraft?: typeof atomicWriteFileSync;
-  coreSessions?: Pick<WecomDashboardSessions, 'coreReady'>;
+  coreSessions?: Pick<WecomDashboardSessions, 'readyGateway'>;
   /** Reads the start command's birth identity; tests inject their own. */
   processRuntime?: FleetProcessIdentityRuntime;
   /** Waits between failed attempts at an owed stop (default WECOM_OWED_STOP_RETRY_DELAYS_MS). */
@@ -239,36 +242,45 @@ export async function allocateWecomCorePort(deps: {
   }
   throw new Error('wecom_core_port_unavailable');
 }
+export function resolveWecomOnboardingWorkingDir(raw: Record<string, unknown>): { workingDir: string; dirMode: 'fixed' | 'card' } {
+  if (raw.dirMode !== undefined && !['fixed', 'card'].includes(String(raw.dirMode))) {
+    throw new Error('wecom_invalid_dir_mode');
+  }
+  const dirMode = raw.dirMode === 'card' ? 'card' as const : 'fixed' as const;
+  const directory = validateNewBotWorkingDir(
+    typeof raw.workingDir === 'string' ? raw.workingDir : undefined,
+    dirMode,
+  );
+  if (!directory.validation.ok) throw new Error('wecom_working_directory_unavailable');
+  // Wecom persists the existing absolute-path form; the fixed blank default is
+  // the only path that validateNewBotWorkingDir may have created.
+  return { workingDir: directory.validation.resolvedPath, dirMode };
+}
+
 /** Run all local validation before contacting the platform or accepting credentials. */
 export async function preflightWecomOnboarding(raw: Record<string, unknown>): Promise<Input> {
-  const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
-  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
-    throw new Error('wecom_cli_unavailable');
-  }
-  const backend = raw.backend ?? 'pty';
-  if (backend !== 'pty' && backend !== 'tmux') {
+  // Reject removed backend spellings before probing a CLI or preparing hc. The
+  // caller's input error must stay distinguishable even on a minimal host.
+  const requestedBackend = raw.backend ?? 'tmux';
+  if (requestedBackend !== 'hc' && requestedBackend !== 'tmux') {
     throw new Error('wecom_invalid_backend');
   }
+  const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
+  if (!checkCliAvailability(selection).available) {
+    throw new Error('wecom_cli_unavailable');
+  }
+  let backend: 'hc' | 'tmux' = requestedBackend;
   if (backend === 'tmux' && spawnSync('tmux', ['-V'], { stdio: 'ignore', timeout: 3000 }).status !== 0) {
-    throw new Error('wecom_backend_unavailable');
+    backend = 'hc';
   }
-  const workingDir = resolve(expandHomePath(typeof raw.workingDir === 'string' && raw.workingDir.trim() ? raw.workingDir.trim() : '~'));
-  try {
-    if (!statSync(workingDir).isDirectory()) {
-      throw new Error();
-    }
-  } catch {
-    throw new Error('wecom_working_directory_unavailable');
-  }
+  if (backend === 'hc' && !(await ensureHc()).ok) throw new Error('wecom_backend_unavailable');
+  const { workingDir, dirMode } = resolveWecomOnboardingWorkingDir(raw);
   const appName = typeof raw.appName === 'string' ? raw.appName.trim() : '';
   if (appName.length > 64 || /[\x00-\x1f]/.test(appName)) {
     throw new Error('wecom_invalid_display_name');
   }
   if (raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 200 || /[\x00-\x1f]/.test(raw.model))) {
     throw new Error('wecom_invalid_model');
-  }
-  if (raw.dirMode !== undefined && !['fixed', 'card'].includes(String(raw.dirMode))) {
-    throw new Error('wecom_invalid_dir_mode');
   }
   if (raw.mode !== undefined && raw.mode !== 'qr' && raw.mode !== 'manual') {
     throw new Error('wecom_invalid_onboarding_mode');
@@ -281,7 +293,7 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
     backend,
     workingDir,
     model: typeof raw.model === 'string' ? raw.model.trim() || undefined : undefined,
-    dirMode: raw.dirMode === 'card' ? 'card' : 'fixed',
+    dirMode,
     mode: raw.mode === 'manual' ? 'manual' : 'qr',
     port: await allocateWecomCorePort(),
   };
@@ -727,11 +739,9 @@ export class WecomOnboardingManager {
         }
       });
       check();
-      if (this.options.waitForReady) {
-        await this.options.waitForReady(r.snapshot.connectionId!, job.abort.signal);
-      } else {
-        await this.waitForReady(r.snapshot.connectionId!, job.abort.signal);
-      }
+      const gateway = this.options.waitForReady
+        ? await this.options.waitForReady(r.snapshot.connectionId!, job.abort.signal)
+        : await this.waitForReady(r.snapshot.connectionId!, job.abort.signal);
       check();
       if (digest(readWecomConfigSnapshot(r.file!) ?? '') !== r.configRevision) {
         throw new Error('wecom_configuration_changed');
@@ -740,9 +750,22 @@ export class WecomOnboardingManager {
       if (job.expiration) {
         clearTimeout(job.expiration);
       }
+      const owner = r.ownerProof?.userid;
       this.clearDraft(job);
       this.save(job);
+      // Only the transition to a durable completion sends. Never retry an uncertain
+      // delivery or hold the onboarding lock while waiting for a platform ACK.
+      if (gateway && owner) {
+        void this.notifyPairedOwner(gateway, owner);
+      }
     }, { maxWaitMs: 100 });
+  }
+  private async notifyPairedOwner(gateway: WecomGatewayTarget, owner: string) {
+    try {
+      const send = this.options.sendOnboardingTips ?? requestWecomOnboardingTips;
+      if (await send({ ...gateway, ownerHash: digest(owner) })) return;
+    } catch { /* Do not expose the request or platform error in the log. */ }
+    console.warn('[wecom] 机器人已接入，未能确认私聊使用提示送达。');
   }
   private readDraft(path: string, botId?: string): { botId: string; secret: string } {
     try {
@@ -981,6 +1004,9 @@ export class WecomOnboardingManager {
 
   private async waitForReady(id: string, signal: AbortSignal) {
     const deadline = this.now() + 45000;
+    const connected = (row?: WecomConnectionDto) => row?.gateway === 'running' && row.connection === 'connected'
+      && row.ownership === 'fleet' && row.desired !== 'stopped';
+    const sessions = this.options.coreSessions ?? new WecomDashboardSessions({ root: this.root });
     while (this.now() < deadline) {
       if (signal.aborted) {
         throw new Error('wecom_onboarding_cancelled');
@@ -991,10 +1017,12 @@ export class WecomOnboardingManager {
         // The gateway refused the configuration or credentials and stopped itself.
         throw new WecomStartFailedError(`配置已保存，但网关已自行停止：${row.message ?? row.stopReason}`);
       }
-      if (row?.gateway === 'running' && row.connection === 'connected' && row.ownership === 'fleet'
-        && await (this.options.coreSessions ?? new WecomDashboardSessions({ root: this.root })).coreReady(id)) {
-        return;
+      if (connected(row)) {
+        const gateway = await sessions.readyGateway(id);
+        // A stop requested from the connection list may have raced the core health check.
+        if (gateway && connected(await this.manager.connection(id))) return gateway;
       }
+      if (signal.aborted) throw new Error('wecom_onboarding_cancelled');
       await new Promise<void>((done, reject) => {
         const cancel = () => {
           clearTimeout(timer);

@@ -21,7 +21,6 @@ afterEach(() => {
   ui.authed = false;
   publishProviderRoster('lark', 0);
   publishProviderRoster('wecom', 0);
-  publishProviderRoster('dingtalk', 0);
 });
 
 it('provider=wecom 旧 Working Directory 深链不迁移到 Oncall 区块，字段保留给行内落点', () => {
@@ -62,6 +61,17 @@ it('normalizeDeepLinkForBot 把国际版 Lark / apiOnly 的 Oncall 落点校正�
 
   const apiOnly = normalizeDeepLinkForBot(oncallLink('botDefaults.ownerGroupFollowEnabled'), { brand: 'feishu', apiOnly: true }, 'lark');
   expect(apiOnly).toMatchObject({ tab: 'common', section: { id: 'working-dir' }, field: 'botDefaults.ownerGroupFollowEnabled' });
+});
+
+it('normalizeDeepLinkForBot 对不支持 Oncall 的形态把裸 tab=oncall（无 section）确定性降级 common', () => {
+  const bareOncall: BotDefaultsDeepLink = { tab: 'oncall', section: null, field: null };
+  const apiOnly = normalizeDeepLinkForBot(bareOncall, { brand: 'feishu', apiOnly: true }, 'lark');
+  expect(apiOnly).toEqual({ tab: 'common', section: null, field: null });
+  const international = normalizeDeepLinkForBot(bareOncall, { brand: 'lark', apiOnly: false }, 'lark');
+  expect(international.tab).toBe('common');
+  // 国内飞书形态保留 oncall。
+  const domestic = normalizeDeepLinkForBot(bareOncall, { brand: 'feishu', apiOnly: false }, 'lark');
+  expect(domestic.tab).toBe('oncall');
 });
 
 it('normalizeDeepLinkForBot 对国内飞书 Bot 保留 Oncall 落点，企微 provider 回退 Working Directory', () => {

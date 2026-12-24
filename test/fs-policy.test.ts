@@ -8,6 +8,7 @@ import {
   canonicalizeUserAllowRules,
   mergeFsRules,
   accessForPath,
+  findCarveDenyConflicts,
   normalizeFsPath,
   coversPath,
   authPathsSurvivingCliDataRedirect,
@@ -724,6 +725,10 @@ describe('buildFsPolicy', () => {
     const p = buildFsPolicy(ctx());
     expect(accessForPath(p.rules, '/System/Library/Frameworks/x').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/usr/bin/env').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/OtherApp.app/Contents/MacOS/OtherApp').access).toBe('none');
+    expect(accessForPath(p.rules, '/Applications').access).toBe('none');
     expect(accessForPath(p.rules, '/private/var/folders/ab/T/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.ssh/id_rsa').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/Library/Application Support/lark-cli/appsecret.enc').access).toBe('deny');
@@ -735,28 +740,55 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/other-project/secret').access).toBe('none');
   });
 
-  it('readonlyRoots (traex/coco migration markers) expose the marker READ-ONLY without making sibling ~/.trae code writable', () => {
-    // Regression for the traex/coco goal-mode wedge: the first-run migration
-    // prompt is silenced by making ~/.trae/.coco-rollouts-migrated visible, but
-    // via the readOnly channel — NOT by widening authPaths to the whole ~/.trae
-    // (that root holds hooks/plugins/skills/traecli.toml, which authPaths would
-    // bind readWrite and let a chat-driven sandbox mutate code other bots run).
+  it.each(['darwin', 'linux'] as const)('traex/coco readonlyRoots expose the plugin cache READ-ONLY without opening sibling TRAE code on %s', platform => {
+    // Traex 0.210+ reads <TRAE_HOME>/plugins during startup. The cache shares
+    // its parent with executable hooks/skills and traecli.toml, so this grant
+    // must stay at plugins/ and must not flow through readWrite authPaths.
+    const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
+    const root = join(homeDir, '.trae');
+    const plugins = join(root, 'plugins');
+    const hooks = join(root, 'hooks');
     const p = buildFsPolicy(ctx({
-      platform: 'linux', homeDir: '/home/u', botHome: '/home/u/.botmux/bots/cli_self',
-      botmuxHome: '/home/u/.botmux', sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj',
-      authPaths: ['/home/u/.trae/cli'],
-      readonlyRoots: ['/home/u/.trae/.coco-rollouts-migrated', '/home/u/.trae/.coco-migrated'],
+      platform, homeDir, botHome: join(homeDir, '.botmux/bots/cli_self'),
+      botmuxHome: join(homeDir, '.botmux'), sessionDataDir: join(homeDir, '.botmux/data'),
+      workingDir: join(homeDir, 'proj'),
+      authPaths: [join(root, 'cli')],
+      readonlyRoots: [
+        join(root, 'traecli.toml'), plugins,
+        join(root, '.coco-rollouts-migrated'), join(root, '.coco-migrated'),
+      ],
     }));
-    // markers visible read-only (mere existence gates the traecli prompt)
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-rollouts-migrated').access).toBe('readOnly');
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-migrated').access).toBe('readOnly');
-    // cli/ stays readWrite (SQLite state/log DBs)
-    expect(accessForPath(p.rules, '/home/u/.trae/cli/state_x.sqlite').access).toBe('readWrite');
-    // sibling executable/config surface stays UNwritable (deny-by-default 'none')
-    expect(accessForPath(p.rules, '/home/u/.trae/hooks/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/plugins/p/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/skills/s/skill.md').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/traecli.toml').access).toBe('none');
+    expect(accessForPath(p.rules, join(plugins, 'core-plugins/store.rs')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-rollouts-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'traecli.toml')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'cli/state_x.sqlite')).access).toBe('readWrite');
+    expect(accessForPath(p.rules, root).access).toBe('none');
+    expect(accessForPath(p.rules, join(hooks, 'hooks.json')).access).toBe('none');
+    expect(accessForPath(p.rules, join(root, 'skills/s/skill.md')).access).toBe('none');
+
+    if (platform === 'darwin') {
+      const profile = compileToSeatbelt(p);
+      expect(profile).toContain(`(allow file-read* (subpath "${plugins}"))`);
+      expect(profile).toContain(`(deny file-write* (subpath "${plugins}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${plugins}"))`);
+      // A subpath grant does not itself authorize realpath/stat of its parent.
+      // The compiler adds literal metadata-only traversal, not a root subpath
+      // read grant, so plugin discovery cannot enumerate or read TRAE siblings.
+      expect(profile).toContain(`(allow file-read-metadata (literal "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${hooks}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${hooks}"))`);
+    } else {
+      const { args } = compileToBwrap(p, {
+        emptyDir: '/sbx/empty', emptiesDir: '/sbx/empties', chdir: join(homeDir, 'proj'),
+      });
+      const source = args.indexOf(plugins);
+      expect(source).toBeGreaterThan(0);
+      expect(args.slice(source - 1, source + 2)).toEqual(['--ro-bind', plugins, plugins]);
+      expect(args).not.toContain(hooks);
+      expect(args).not.toContain(root);
+    }
   });
 
   it('language toolchains under $HOME are readable so python/perl/rust/go/etc. run; their credential files stay denied', () => {
@@ -1362,6 +1394,19 @@ describe('buildFsPolicy (baseline + net)', () => {
     expect(accessForPath(p.rules, '/usr/lib/x.so').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/etc/ssl/certs/ca.pem').access).toBe('readOnly');
     expect(p.rules.some(r => r.path.startsWith('/System'))).toBe(false);
+    expect(p.rules.some(r => r.path.startsWith('/Applications'))).toBe(false);
+  });
+
+  it('darwin Seatbelt exposes /Applications/Xcode.app read-only without exposing /Applications, and honors user deny override', () => {
+    const p = buildFsPolicy(ctx());
+    const sb = compileToSeatbelt(p);
+    expect(sb).toContain('(allow file-read* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(deny file-write* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(allow file-read-metadata (literal "/Applications"))');
+    expect(sb).not.toContain('(allow file-read* (subpath "/Applications"))');
+
+    const denied = buildFsPolicy(ctx({ userPaths: { deny: ['/Applications/Xcode.app'] } }));
+    expect(accessForPath(denied.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('deny');
   });
 
   it('net defaults true; false only when explicitly disabled', () => {
@@ -2687,5 +2732,201 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     for (const p of shared) expect(p, p).not.toMatch(/\/users\/ou_|\/attachments\/cli_self\/u\//);
     expect(rwA.some(p => p.includes(`/users/${A}`))).toBe(true);
     expect(rwA.some(p => p.includes(`/users/${B}`))).toBe(false);
+  });
+});
+
+describe('verified extension carve vs explicit deny precedence', () => {
+  const extRoot = '/Users/u/.botmux/pi-skills/extensions';
+
+  it('findCarveDenyConflicts detects overlap in both directions (ancestor and nested deny)', () => {
+    expect(findCarveDenyConflicts([extRoot], [extRoot])).toEqual([{ carve: extRoot, deny: extRoot }]);
+    // Deny is an ANCESTOR of the carve (ceiling the carve would pierce).
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/pi-skills'])).toEqual([
+      { carve: extRoot, deny: '/Users/u/.botmux/pi-skills' },
+    ]);
+    // A deny NESTED inside the carve root is also a conflict — the
+    // whole-subtree final allow would otherwise re-open it.
+    const nested = `${extRoot}/private`;
+    expect(findCarveDenyConflicts([extRoot], [nested])).toEqual([{ carve: extRoot, deny: nested }]);
+    // An unrelated sibling does not overlap.
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/other'])).toEqual([]);
+    // Segment-boundary safe: /Users/u/.botmux2 must not cover /Users/u/.botmux.
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux2'])).toEqual([]);
+  });
+
+  it('refuses to build the policy when a user explicit deny covers the verified root', () => {
+    const options = ctx({
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [extRoot] },
+    });
+    expect(() => buildFsPolicy(options)).toThrowError(FsPolicyConfigError);
+    try {
+      buildFsPolicy(options);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(extRoot);
+    }
+  });
+
+  it('refuses when a user deny is nested inside the verified root', () => {
+    const nested = `${extRoot}/private`;
+    const options = ctx({
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [nested] },
+    });
+    try {
+      buildFsPolicy(options);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(nested);
+    }
+  });
+
+  it('refuses on a covering mandatory or protected deny', () => {
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      mandatoryDenyPaths: ['/Users/u/.botmux/pi-skills'],
+    }))).toThrowError(/overlaps an effective deny/);
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      protectedDenyPaths: [extRoot],
+    }))).toThrowError(/overlaps an effective deny/);
+  });
+
+  it('includes every root that actually enters finalDenyPaths in the conflict check (masked root)', () => {
+    // hostOnlyDenyPaths flows into hostOnlyRoots -> policy.finalDenyPaths, which
+    // compileToSeatbelt emits as its LAST deny pass BEFORE the final carve allow.
+    // A masked credential root nested in the carve must still refuse, not be
+    // re-opened by the later whole-subtree carve.
+    const maskedNested = `${extRoot}/private-cred`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        hostOnlyDenyPaths: [maskedNested],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(maskedNested);
+    }
+    // The same root is visibly present in the policy's finalDenyPaths when no
+    // verified carve conflicts (control: the wiring is real).
+    const policy = buildFsPolicy(ctx({ hostOnlyDenyPaths: ['/Users/u/.botmux/other-host-root'] }));
+    expect(policy.finalDenyPaths).toContain('/Users/u/.botmux/other-host-root');
+  });
+
+  it('refuses when a custom botmux home places the carve inside a baseline credential deny (~/.ssh)', () => {
+    // botmuxHome=/Users/u/.ssh and the verified root under it. The
+    // baseline preset denies /Users/u/.ssh; the internal readOnly carve plus the
+    // last Seatbelt allow would otherwise re-open the credential tree.
+    const sshHome = '/Users/u/.ssh';
+    const sshExtRoot = `${sshHome}/pi-skills/extensions`;
+    expect(() => buildFsPolicy(ctx({
+      homeDir: '/Users/u',
+      botmuxHome: sshHome,
+      sessionDataDir: `${sshHome}/data`,
+      botHome: `${sshHome}/bots/cli_self`,
+      verifiedReadonlyRoots: [sshExtRoot],
+    }))).toThrowError(FsPolicyConfigError);
+    try {
+      buildFsPolicy(ctx({
+        homeDir: '/Users/u',
+        botmuxHome: sshHome,
+        sessionDataDir: `${sshHome}/data`,
+        botHome: `${sshHome}/bots/cli_self`,
+        verifiedReadonlyRoots: [sshExtRoot],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain('/Users/u/.ssh');
+    }
+  });
+
+  it('keeps the default ~/.botmux carve exception despite baseline denies', () => {
+    // Control: the normal layout must NOT trip the baseline check — baseline
+    // credential denies (~/.ssh etc.) do not overlap ~/.botmux/pi-skills.
+    const policy = buildFsPolicy(ctx({ verifiedReadonlyRoots: [extRoot] }));
+    expect(policy.rules.some(r => r.access === 'deny' && r.path === '/Users/u/.ssh')).toBe(true);
+    expect(compileToSeatbelt(policy)).toContain(`(allow file-read* (subpath "${extRoot}"))`);
+  });
+
+  it('refuses when the loaded bots config sits inside the extension carve root', () => {
+    const cfgPath = `${extRoot}/bots.json`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        loadedBotsConfigPath: cfgPath,
+        larkTransportEnabled: true,
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(cfgPath);
+    }
+  });
+
+  it('records (instead of throwing) a carve conflict in defer mode for predicted reattach', () => {
+    // A live-pane reattach does not use the rebuilt policy; the conflict must be
+    // returned for the authoritative fresh-spawn hook to enforce, not abort the
+    // recovery wiring.
+    const cfgPath = `${extRoot}/bots.json`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+      deferVerifiedCarveConflict: true,
+    }));
+    expect(policy.verifiedCarveConflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ carve: extRoot, deny: cfgPath }),
+    ]));
+    // Default (no defer) still throws.
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+    }))).toThrowError(FsPolicyConfigError);
+  });
+
+  it('emits mandatory deny regexes AFTER the final carve allow so regex secrets stay denied', () => {    // A mandatory credential regex that can match inside the carve subtree must
+    // win under Seatbelt last-match-wins, even though the whole carve is allowed.
+    const regex = `^${extRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/secret-.*$`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      mandatoryDenyRegexes: [regex],
+    }));
+    const sbpl = compileToSeatbelt(policy);
+    const carveIdx = sbpl.lastIndexOf(`(allow file-read* (subpath "${extRoot}"))`);
+    const regexDenyIdx = sbpl.lastIndexOf(`(deny file-read* (regex #"`);
+    expect(carveIdx).toBeGreaterThanOrEqual(0);
+    expect(regexDenyIdx).toBeGreaterThan(carveIdx);
+  });
+
+  it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {
+    // No user/mandatory/protected deny covers the root: the internal authority
+    // seal is the broad ~/.botmux deny that the carve is designed to pierce.
+    const policy = buildFsPolicy(ctx({ verifiedReadonlyRoots: [extRoot] }));
+    const sbpl = compileToSeatbelt(policy);
+    expect(sbpl).toContain(`(allow file-read* (subpath "${extRoot}"))`);
+    expect(sbpl).toContain(`(deny file-write* (subpath "${extRoot}"))`);
+  });
+
+  it('keeps the user deny effective in the merged rules for the exact same path', () => {
+    const options = ctx({
+      // The throw is the production guard; also assert the rule merge would
+      // rank user deny above the internal verified allow at the same path.
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [extRoot] },
+    });
+    const candidates = [
+      { path: extRoot, access: 'readOnly' as const, source: 'internal' as const },
+      { path: extRoot, access: 'deny' as const, source: 'user' as const },
+    ];
+    expect(mergeFsRules(candidates).find(r => r.path === extRoot)?.access).toBe('deny');
+    expect(() => buildFsPolicy(options)).toThrow(FsPolicyConfigError);
   });
 });

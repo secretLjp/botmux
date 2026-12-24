@@ -14,12 +14,16 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { controllerForSession } from '../src/core/session-controller.js';
+import { recoverAsyncCompletion } from '../src/core/async-completion-recovery.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
+import * as triggers from '../src/services/async-trigger-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation.js';
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { unsettledReplyHoldUntil } from '../src/core/idle-worker-sweeper.js';
+import { waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
 import { logger } from '../src/utils/logger.js';
 import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -33,6 +37,7 @@ const caller = (openId: string) => ({ requestUserOpenId: openId, requestLarkAppI
 let dir: string;
 let previousDataDir: string;
 let controller: ReturnType<typeof controllerForSession>;
+const sessions = new Set<DaemonSession>();
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'runtime-rebind-'));
@@ -45,7 +50,11 @@ beforeEach(() => {
   } as any);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const ds of sessions) {
+    expect(await waitForFinalOutputDeliveryDrain(ds, Date.now() + 10_000)).toBe(true);
+  }
+  sessions.clear();
   controller?.store.close(); controller = undefined;
   workerPool.__testOnly_resetOrdinaryImDeliveries();
   config.session.dataDir = previousDataDir;
@@ -74,6 +83,7 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     worker, workerGeneration: 1, workerPort: 0, workerToken: 'token',
     spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: true,
   } as unknown as DaemonSession;
+  sessions.add(ds);
 
   // forkWorker's contract bootstrap: a cold start carries its opening turn on
   // init; a warm reattach gets every turn through ordinary IM delivery.
@@ -233,6 +243,43 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     /** A live screen callback: it runs under the binding current at the time. */
     inCurrentBinding: (work: () => void) => scope.run(scope.currentBinding()!, async () => { work(); await drain(); }) };
 }
+
+it('recovers a gateway group when both IPC events commit before either delivery resumes', async () => {
+  const { ds, controller, scope, binding, bridge } = await startWorker({ opening: false });
+  const member = 'trg_member', host = 'trg_host';
+  ds.session.larkAppId = APP;
+  ds.session.cliId = 'codex';
+  ds.session.chatId = ds.chatId = 'http_async_recovery';
+  ds.asyncTriggerResults = new Map([member, host].map(id => [id, { status: 'pending', createdAt: Date.now() }]));
+  for (const id of [member, host]) {
+    triggers.recordPending(SESSION, id, Date.now(), APP);
+    scope.rememberExecution(controller.admitInput(id), binding);
+  }
+  vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+  vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+  vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(() => blocked);
+  const pending = Promise.all([
+    bridge({ type: 'final_output', sessionId: SESSION, turnId: host, content: 'answer', lastUuid: host, gatewayMergedTurnIds: [member] }),
+    bridge({ type: 'turn_terminal', sessionId: SESSION, turnId: host, status: 'completed', absorbedTurnIds: [member] }),
+  ]);
+  try {
+    expect(controller.store.executions(controller.ref, host)[0]).toMatchObject({
+      terminal: { status: 'succeeded' }, output: { content: 'answer' },
+    });
+    expect(triggers.lookupStrict(SESSION, host)?.result.status).toBe('pending');
+    recoverAsyncCompletion(SESSION, APP, triggers.lookupStrict(SESSION, host), () => ds.session);
+    expect(triggers.lookupGatewayAbsorption(SESSION, APP, member)?.output.content).toBe('answer');
+  } finally {
+    flush.mockRestore();
+    release();
+    try { await pending; } finally { vi.unstubAllEnvs(); }
+  }
+  expect(ds.asyncTriggerResults.get(host)).toMatchObject({ status: 'completed', content: 'answer' });
+  expect(ds.asyncTriggerResults.get(member)).toMatchObject({ status: 'completed', content: '' });
+});
 
 const answers = (...turnIds: string[]) => turnIds.map(turnId => expect.stringContaining(`answer for ${turnId}`));
 const lostTurnWarnings = (warn: ReturnType<typeof vi.spyOn>) => warn.mock.calls.map(([line]) => String(line))

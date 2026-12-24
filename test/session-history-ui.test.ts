@@ -29,6 +29,8 @@ afterEach(async () => {
 
 function stubBrowserWindow(): void {
   vi.stubGlobal('window', {
+    requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
     setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms),
@@ -1340,7 +1342,7 @@ describe('FeishuHistoryView & message renderers', () => {
   it('follows private replies at the bottom and offers a jump when reading older messages', async () => {
     stubBrowserWindow();
     store.replaceSnapshot([{ sessionId: "private-session", status: "idle", larkAppId: "cli_a", cliId: "claude", title: "Private" }], null);
-    const body = { scrollHeight: 800, scrollTop: 0, clientHeight: 300 };
+    const body = Object.assign(new EventTarget(), { style: {}, querySelector: () => null, scrollHeight: 800, scrollTop: 0, clientHeight: 300 });
     const modal = (id: string) => React.createElement(HistoryModal, {
       state: { sessionId: 'private-session', loading: false, messages: [
         { messageId: id, senderType: 'app', msgType: 'text', content: 'answer' },
@@ -1357,6 +1359,7 @@ describe('FeishuHistoryView & message renderers', () => {
     await act(async () => renderer!.update(modal('second')));
     expect(body.scrollTop).toBe(900);
     body.scrollTop = 100;
+    body.dispatchEvent(new Event("scroll"));
     await act(async () => renderer!.root.findByProps({ className: 'history-body' }).props.onScroll({ currentTarget: body }));
     await act(async () => renderer!.update(modal('third')));
     expect(body.scrollTop).toBe(100);

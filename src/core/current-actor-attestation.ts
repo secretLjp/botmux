@@ -1,4 +1,5 @@
 import { readFileSync, readlinkSync } from 'node:fs';
+import { OWNER_GUARD } from '../services/constrained-invocation/native-process.js';
 import { basename, dirname, join } from 'node:path';
 
 import { CURRENT_ACTOR_SCHEMA, normalizeActorEmail, type CurrentActorDocument } from '../cli/current-actor.js';
@@ -105,13 +106,14 @@ export function snapshotPreDispatchGitProcesses(
   const live = collectProcfsSessionLineageStartTimes(procRoot, [...trustedRootPids], { strict: true });
   if (!live || !roots.every(([pid, start]) => pid === undefined || live.get(pid) === start)) return previous;
   const preexistingProcessIdentities = new Set(origin.preexistingProcessIdentities);
-  const codexCli = (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex';
+  const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const ordinary = new Set<string>();
   for (const [pid, procStart] of live) {
     if (trustedRootPids.has(pid)) continue;
     const identity = `${pid}:${procStart}`;
     if (previous.has(identity) || (peerBelongsToCurrentTurn({
-      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli,
+      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli: cli === 'codex',
+      onlyLoopsRunner: cli === 'onlyloops' ? attestation.cliPid : undefined,
     }) && readProcStart(pid, procRoot) === procStart)) ordinary.add(identity);
   }
   return ordinary;
@@ -176,17 +178,7 @@ function isNativeCodexToolHost(
 function isNativeCodexProcess(
   pid: number, procRoot: string, trustedRootPids: ReadonlySet<number>,
 ): boolean {
-  let parent: number | undefined;
-  if (usesDarwinLibproc(procRoot)) {
-    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
-  } else {
-    try {
-      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-      parent = fields ? Number(fields[1]) : undefined;
-    } catch {
-      return false;
-    }
-  }
+  const parent = processParent(pid, procRoot);
   if (parent === undefined || !trustedRootPids.has(parent)) return false;
   const argv = readProcessArgv(pid, procRoot, false);
   const parentExe = readProcessExePath(parent, procRoot);
@@ -195,6 +187,41 @@ function isNativeCodexProcess(
     && argv[1] !== 'app-server'
     && !!parentExe && basename(parentExe) !== 'codex'
     && !!selfExe && basename(selfExe) === 'codex';
+}
+
+function processParent(pid: number, procRoot: string): number | undefined {
+  let parent: number | undefined;
+  if (usesDarwinLibproc(procRoot)) {
+    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
+  } else {
+    try {
+      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
+      parent = fields ? Number(fields[1]) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return parent;
+}
+
+/** Only the runner's own guarded ACP child persists across prompts. Match both
+ * edges against the attested launch, including the exact Node executable and
+ * native argv. A background shell or MCP server below ACP is never a host. */
+function onlyLoopsGuardIdentity(
+  pid: number, guard: number, runner: number, root: string, prior: ReadonlySet<string>,
+): string | undefined {
+  const start = readProcStart(guard, root);
+  if (!start || !prior.has(`${guard}:${start}`) || processParent(guard, root) !== runner) return;
+  const launch = readProcessArgv(runner, root, true);
+  const shell = readProcessArgv(guard, root, true);
+  const native = readProcessArgv(pid, root, true);
+  if (!launch || !shell || !native || !launch[3] || !launch[5] || !launch[7]
+    || launch[2] !== '--onlyloops-bin' || launch[4] !== '--sessions-dir' || launch[6] !== '--node-bin'
+    || readProcessExePath(pid, root) !== launch[7]
+    || shell[0] !== '/bin/sh' || shell[1] !== '-c' || shell[2] !== OWNER_GUARD || shell[3] !== 'botmux-model-only'
+    || shell[4] !== launch[3] || shell[5] !== 'acp' || shell[6] !== '--sessions-dir' || shell[7] !== launch[5]
+    || native.length !== shell.length - 3 || !shell.slice(4).every((arg, i) => native[i + 1] === arg)) return;
+  return `${guard}:${start}`;
 }
 
 function peerBelongsToCurrentTurn(input: {
@@ -206,12 +233,14 @@ function peerBelongsToCurrentTurn(input: {
   preDispatchGitProcesses?: ReadonlySet<string>;
   /** The session runs the Codex CLI. */
   codexCli: boolean;
+  onlyLoopsRunner?: number;
   onRefusal?: (reason: string) => void;
 }): boolean {
   const stop = (reason: string) => { input.onRefusal?.(`lineage walk stopped: ${reason}`); return false; };
   if (!supportsKernelProcessInspection(input.procRoot)) return stop('platform unsupported');
   const darwinMode = usesDarwinLibproc(input.procRoot);
   let pid = input.peer.pid;
+  let matchedGuard: string | undefined;
   let hasPriorGitAncestor = false;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (input.trustedRootPids.has(pid)) return input.preDispatchGitProcesses ? hasPriorGitAncestor : true;
@@ -245,19 +274,23 @@ function peerBelongsToCurrentTurn(input: {
     const processIdentity = `${pid}:${started}`;
     const existedBeforeDispatch = input.preDispatchGitProcesses?.has(processIdentity);
     if (input.preexistingProcessIdentities.has(processIdentity) || existedBeforeDispatch) {
-      const nativeHost = isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
+      const isGuard = matchedGuard === processIdentity && parent === input.onlyLoopsRunner;
+      matchedGuard = !isGuard && input.onlyLoopsRunner && pid !== input.peer.pid
+        ? onlyLoopsGuardIdentity(pid, parent, input.onlyLoopsRunner, input.procRoot, input.preexistingProcessIdentities)
+        : undefined;
+      const nativeHost = isGuard || !!matchedGuard || isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
         || (input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids));
       if (input.preDispatchGitProcesses) {
         // A persistent CLI dispatcher belongs to every turn. Only an older
         // task below it can establish that this Git call predates dispatch.
         if (!nativeHost && existedBeforeDispatch) hasPriorGitAncestor = true;
       } else {
-        // Only traverse the native dispatcher or the native Codex binary as an
+        // Only traverse the verified native dispatch machinery as an
         // ancestor of a new tool. Neither can itself claim this turn, nor can
         // old tool descendants.
         if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
         if (!nativeHost) {
-          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : input.onlyLoopsRunner ? 'the verified OnlyLoops ACP host' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
         }
       }
       if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
@@ -421,6 +454,7 @@ export function attestCurrentExecutionLoopbackPeer(
   if (!peerBelongsToCurrentTurn({
     peer: input.peer, trustedRootPids, procRoot,
     preexistingProcessIdentities, preDispatchGitProcesses,
+    onlyLoopsRunner: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'onlyloops' ? cliPid : undefined,
     codexCli: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex',
     onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
   })) {
@@ -439,6 +473,66 @@ export function attestCurrentExecutionLoopbackPeer(
     ...(botActorOwner ? { botActorOwnerEmail: botActorOwner.email } : {}),
     processIdentities: [...processIdentities],
   };
+}
+
+/**
+ * Prove only that the socket peer still belongs to this session's attested
+ * process tree. Unlike a live-turn proof this needs no turn snapshot or
+ * capability, so a tool from a replaced/ended turn can use the session-principal
+ * fallback. It never makes an unresolved peer or an unrelated process eligible.
+ */
+export function attestSessionProcessLoopbackPeer(
+  input: Pick<CurrentTurnPeerAttestationInput, 'sessionId' | 'peer' | 'findSession' | 'procRoot' | 'onRefusal'>,
+): DaemonSession | null {
+  const procRoot = input.procRoot ?? '/proc';
+  const ds = input.findSession(input.sessionId);
+  const generation = ds?.workerGeneration;
+  const attestation = ds?.localProcessAttestation;
+  const cliPid = attestation?.cliPid;
+  const cliProcStart = attestation?.cliProcStart;
+  const enginePid = attestation?.enginePid;
+  const engineProcStart = attestation?.engineProcStart;
+  const workerPid = ds?.worker?.pid;
+  const workerProcStart = workerPid ? readProcStart(workerPid, procRoot) : undefined;
+  const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
+  if (!ds || ds.session.sessionId !== input.sessionId) return refuse('no exact session');
+  if (ds.session.status !== 'active') return refuse('session not active');
+  if (!larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })) {
+    return refuse('lark tool identity disabled');
+  }
+  if (generation === undefined) return refuse('no worker generation');
+  if (!workerPid || !workerProcStart || ds.worker?.killed === true || ds.worker?.connected === false) {
+    return refuse('worker not live');
+  }
+  if (attestation?.workerGeneration !== generation) {
+    return refuse(`attestation generation mismatch (attested ${attestation?.workerGeneration}, live ${generation})`);
+  }
+  if (((cliPid === undefined) !== (cliProcStart === undefined))
+    || ((enginePid === undefined) !== (engineProcStart === undefined))
+    || (cliPid === undefined && enginePid === undefined)) {
+    return refuse('no complete cli or engine attestation');
+  }
+  if (cliPid !== undefined && readProcStart(cliPid, procRoot) !== cliProcStart) {
+    return refuse(`cli pid ${cliPid} start mismatch`);
+  }
+  if (enginePid !== undefined && readProcStart(enginePid, procRoot) !== engineProcStart) {
+    return refuse(`engine pid ${enginePid} start mismatch`);
+  }
+  const trustedRootPids = new Set([
+    ...(cliPid !== undefined ? [cliPid] : []),
+    ...(enginePid !== undefined ? [enginePid] : []),
+  ]);
+  const roots = `trusted roots ${[...trustedRootPids].join(',')}`;
+  // No pre-existing-turn snapshot is consulted here: reaching the exact daemon-
+  // attested root is sufficient for session membership, never for turn identity.
+  if (!peerBelongsToCurrentTurn({
+    peer: input.peer, trustedRootPids, procRoot, preexistingProcessIdentities: new Set(), codexCli: false,
+    onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
+  })) return null;
+  if (readProcStart(input.peer.pid, procRoot) !== input.peer.procStart) {
+    return refuse(`peer pid ${input.peer.pid} start mismatch; ${roots}`);
+  }
+  return ds;
 }
 
 /** A separate proof used only to retain ordinary Git for pre-existing tasks. */
@@ -461,6 +555,49 @@ export function attestCurrentTurnLoopbackPeer(
   return { ...proof, callerOpenId: proof.callerOpenId };
 }
 
+export interface ExecutionRuntimeIdentity {
+  cliPid?: number;
+  cliProcStart?: string;
+  enginePid?: number;
+  engineProcStart?: string;
+}
+
+function sameExecutionRuntimeIdentity(left: ExecutionRuntimeIdentity, right: ExecutionRuntimeIdentity): boolean {
+  return left.cliPid === right.cliPid && left.cliProcStart === right.cliProcStart
+    && left.enginePid === right.enginePid && left.engineProcStart === right.engineProcStart;
+}
+
+/** Daemon-reported runtime roots for callers that authenticated with an origin
+ * tuple instead of a host socket peer. Incomplete roots grant no runtime-proof
+ * fallback: the caller must retain its exact capability fence instead. */
+export function captureExecutionRuntimeIdentity(ds: DaemonSession): ExecutionRuntimeIdentity | undefined {
+  const attestation = ds.localProcessAttestation;
+  if (!attestation || attestation.workerGeneration !== ds.workerGeneration) return undefined;
+  const cli = attestation.cliPid !== undefined && !!attestation.cliProcStart;
+  const engine = attestation.enginePid !== undefined && !!attestation.engineProcStart;
+  // A half-reported root is contradictory evidence, not an engine-only root.
+  // Never silently discard it and downgrade to the other, complete root.
+  if ((attestation.cliPid !== undefined || attestation.cliProcStart !== undefined) && !cli) return undefined;
+  if ((attestation.enginePid !== undefined || attestation.engineProcStart !== undefined) && !engine) return undefined;
+  if (!cli && !engine) return undefined;
+  return {
+    ...(cli ? { cliPid: attestation.cliPid, cliProcStart: attestation.cliProcStart } : {}),
+    ...(engine ? { enginePid: attestation.enginePid, engineProcStart: attestation.engineProcStart } : {}),
+  };
+}
+
+export function executionRuntimeIdentityMatches(
+  ds: DaemonSession, frozen: ExecutionRuntimeIdentity,
+): boolean {
+  const live = captureExecutionRuntimeIdentity(ds);
+  if (!live || !sameExecutionRuntimeIdentity(frozen, live)) return false;
+  // The daemon's cached fields describe an episode, not current liveness. A
+  // tuple-authenticated caller has no host peer to re-walk, so re-read every
+  // frozen runtime root and fail closed on exit, PID reuse or unreadable proc.
+  return (frozen.cliPid === undefined || readProcStart(frozen.cliPid, '/proc') === frozen.cliProcStart)
+    && (frozen.enginePid === undefined || readProcStart(frozen.enginePid, '/proc') === frozen.engineProcStart);
+}
+
 /** Re-run the peer attestation and confirm the live turn is byte-for-byte the
  *  one an earlier attestation froze, so an await in between cannot smuggle in a
  *  rotated turn, replaced worker, or changed sender. */
@@ -478,6 +615,27 @@ export function currentTurnPeerAttestationStable(
     && again.workerProcStart === frozen.workerProcStart
     && again.enginePid === frozen.enginePid
     && again.engineProcStart === frozen.engineProcStart
+    && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
+    && again.botActorOwnerEmail === frozen.botActorOwnerEmail
+    && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);
+}
+
+/** Same-execution origin republication rotates only the capability. Keep every
+ * process/runtime field from the ordinary stability fence, including the peer's
+ * current tree membership, while allowing that one token to differ. */
+export function currentExecutionPeerAttestationStableAfterOriginRotation(
+  frozen: CurrentExecutionPeerAttestation,
+  input: CurrentTurnPeerAttestationInput,
+  attest: typeof attestCurrentExecutionLoopbackPeer = attestCurrentExecutionLoopbackPeer,
+): boolean {
+  const again = attest(input);
+  return !!again
+    && again.ds === frozen.ds && again.turnId === frozen.turnId
+    && again.generation === frozen.generation && again.callerOpenId === frozen.callerOpenId
+    && again.dispatchAttempt === frozen.dispatchAttempt
+    && sameExecutionRuntimeIdentity(frozen, again)
+    && again.workerPid === frozen.workerPid
+    && again.workerProcStart === frozen.workerProcStart
     && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
     && again.botActorOwnerEmail === frozen.botActorOwnerEmail
     && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);

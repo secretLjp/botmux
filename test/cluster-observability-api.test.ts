@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
@@ -207,6 +207,42 @@ describe('cluster observability and readiness HTTP API', () => {
     }
   });
 
+  it('never resolves the lazy versionTag thunk for paths outside /api/cluster/*', async () => {
+    const versionTag = vi.fn(() => '3.60.0');
+    const deps = {
+      coordinationMode: 'disabled' as const,
+      localReplicaId: 'local-1',
+      localFallback: {
+        localReplicaId: 'local-1',
+        versionTag,
+        startedAt: 1_000,
+        listLocalBots: () => [{ larkAppId: 'cli_local', activeSessions: 1, activeTurns: 0 }],
+      },
+      isAuthorized: () => true,
+      jsonRes: () => {},
+    };
+
+    // Ordinary request to an unrelated path: the handler declines before any
+    // fallback snapshot (and therefore the version derivation) is touched.
+    const miss = makeReq('GET', '/api/schedules');
+    expect(await handleClusterObservabilityApi(miss.req, {} as ServerResponse, miss.url, deps)).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // A cluster path with a different prefix segment is likewise a miss.
+    const clusterMiss = makeReq('GET', '/api/cluster/nope');
+    expect(await handleClusterObservabilityApi(clusterMiss.req, {} as ServerResponse, clusterMiss.url, deps)).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // Positive control: the authorized local-fallback overview resolves the
+    // thunk exactly once and embeds the tag.
+    const rOk = makeRes();
+    const ok = makeReq('GET', '/api/cluster/overview');
+    await handleClusterObservabilityApi(ok.req, rOk.res, ok.url, { ...deps, jsonRes: rOk.jsonRes });
+    expect(rOk.read().status).toBe(200);
+    expect(versionTag).toHaveBeenCalledTimes(1);
+    expect(rOk.read().body).toContain('"versionTag":"3.60.0"');
+  });
+
   it('serves primary cluster overview, Prometheus/JSON metrics, schedule claims, and 503 on total store outage', async () => {
     const now = 100_000;
     const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
@@ -299,6 +335,47 @@ describe('cluster observability and readiness HTTP API', () => {
       jsonRes: rDownProm.jsonRes,
     });
     expect(rDownProm.read().status).toBe(503);
+
+    await store.close();
+  });
+
+  it('does not 503 when the non-core queues section fails together with two core sections', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    // listAuxiliaryStates failure degrades both replicas and schedules (two core sections);
+    // the queues section failing on top must not push the core-failure count to the 503 threshold.
+    const brokenStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async () => { throw new Error('aux_down'); },
+      readCoordinationQueueStats: async () => { throw new Error('queue_stats_down'); },
+    });
+    const deps = {
+      coordinationMode: 'primary' as const,
+      localReplicaId: 'pod-queues',
+      store: brokenStore,
+      localFallback: { localReplicaId: 'pod-queues', startedAt: 1_000, listLocalBots: () => [] },
+      isAuthorized: () => true,
+      now: () => 100_000,
+    };
+
+    const rOverview = makeRes();
+    const overviewReq = makeReq('GET', '/api/cluster/overview');
+    await handleClusterObservabilityApi(overviewReq.req, rOverview.res, overviewReq.url, {
+      ...deps,
+      jsonRes: rOverview.jsonRes,
+    });
+    expect(rOverview.read().status).toBe(200);
+    expect(rOverview.read().json.degradedSections.map((d: { section: string }) => d.section).sort())
+      .toEqual(['queues', 'replicas', 'schedules']);
+    expect(rOverview.read().json.queues).toMatchObject({ supported: false, alertLevel: 'ok' });
+
+    const rMetrics = makeRes();
+    const metricsReq = makeReq('GET', '/api/cluster/metrics?format=prometheus');
+    await handleClusterObservabilityApi(metricsReq.req, rMetrics.res, metricsReq.url, {
+      ...deps,
+      jsonRes: rMetrics.jsonRes,
+    });
+    expect(rMetrics.read().status).toBe(200);
+    expect(rMetrics.read().body).toContain('botmux_cluster_section_degraded{section="queues"} 1');
+    expect(rMetrics.read().body).not.toContain('botmux_cluster_durable_inbox_rows');
 
     await store.close();
   });

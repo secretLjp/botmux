@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -9,9 +9,11 @@ import {
   ordinaryTurnRecoverySilentTurnIds,
   requireOrdinaryTurnRecoveryAttention,
   ORDINARY_TURN_RECOVERY_PROMPT,
+  RECOVERY_PREPARE_TIMEOUT,
   OrdinaryTurnRecoveryCoordinator,
   type OrdinaryTurnRecoveryState,
 } from '../src/services/ordinary-turn-recovery.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../src/platform/credential-grant-budget.js';
 
 function state(overrides: Partial<OrdinaryTurnRecoveryState> = {}): OrdinaryTurnRecoveryState {
   return {
@@ -168,6 +170,78 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
+  it('keeps stop cancelled and disarms backoff when cancellation persistence fails', () => {
+    const timers: Array<{ run: () => void; cancelled: boolean }> = [];
+    const enqueue = vi.fn(() => true);
+    const retain = vi.fn();
+    let failCancellation = true;
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: (_delayMs, run) => {
+        const timer = { run, cancelled: false };
+        timers.push(timer);
+        return timer;
+      },
+      cancel: (timer: { cancelled: boolean }) => { timer.cancelled = true; },
+      persist: value => {
+        if (failCancellation && value.status === 'cancelled') {
+          failCancellation = false;
+          throw new Error('injected cancellation write failure');
+        }
+      },
+      retain,
+      enqueue,
+      warn: vi.fn(),
+      now: () => 1_000,
+      randomId: () => 'after-stop',
+      backoffMs: [2_000],
+    });
+    coordinator.onTerminal(state(), {
+      turnId: 'om_original', status: 'failed', retryable: true,
+      errorCode: 'provider_unexpected_eof',
+    });
+    expect(timers).toHaveLength(1);
+
+    expect(() => coordinator.cancelForStop()).toThrow('injected cancellation write failure');
+    expect(retain).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'cancelled', cancelledByTurnId: 'stop', lastErrorCode: 'recovery_persist_failed',
+    }));
+    expect(timers.filter(timer => !timer.cancelled)).toHaveLength(0);
+
+    // Even if a caller delivered Esc after catching the storage error, no old
+    // backoff callback may dispatch the stopped task.
+    for (const timer of timers) if (!timer.cancelled) timer.run();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('preserves the post-restart recovery fence across an in-process type-ahead re-sync', () => {
+    // A real attach under resumeRecoveryOnRestore:false marks the running owner
+    // unverified. A later type-ahead admission re-syncs via restore(state,false)
+    // and only queues the successor; that in-process read must NOT clear the
+    // fence, or the old owner's late failure re-opens backoff and enqueues.
+    const scheduled: Array<() => void> = [];
+    const enqueue = vi.fn(() => true);
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: (_delayMs, run) => { scheduled.push(run); return scheduled.length; },
+      cancel: vi.fn(), persist: vi.fn(), retain: vi.fn(), enqueue, warn: vi.fn(),
+      now: () => 1_000, randomId: () => 'after-restart', backoffMs: [2_000],
+      resumeRecoveryOnRestore: false,
+    } as any);
+
+    const running = state({ logicalTurnId: 'om_old', currentTurnId: 'om_old', status: 'running' });
+    coordinator.restore(running, true);
+    // beginOrdinaryTurnRecovery re-syncs the durable row in-process before admit.
+    coordinator.restore(running, false);
+    coordinator.begin('om_next', {});
+
+    const out = coordinator.onTerminal(
+      { ...running, queuedLogicalTurnIds: ['om_next'] },
+      { turnId: 'om_old', status: 'failed', errorCode: 'provider_server_error', retryable: true },
+    );
+    expect(out.status).not.toBe('backoff');
+    expect(scheduled).toHaveLength(0);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
   it('stopping the owner keeps a queued successor recoverable with its own input', () => {
     const warn = vi.fn();
     const coordinator = new OrdinaryTurnRecoveryCoordinator({
@@ -317,6 +391,7 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
       currentTurnId: 'om_type_ahead',
       continuationsStarted: 0,
       status: 'running',
+      recoveredPredecessorTurnIds: ['om_original'],
     });
 
     // Before this, the successor's failure had no recovery consumer at all and
@@ -512,6 +587,138 @@ describe('ordinary recovery session registry', () => {
     });
     expect(ordinaryTurnRecoveryHandlesTerminal(session, { turnId: 'bmx-recovery-live', status: 'failed' })).toBe(true);
     expect(ordinaryTurnRecoveryHandlesTerminal(session, { turnId: 'om_type_ahead', status: 'failed' })).toBe(false);
+  });
+
+  it('R7#3 recognizes a late original-turn owned failure while an isOwnedFailure continuation is running', () => {
+    // Antigravity narrows ownership through isOwnedFailure (closed provider
+    // code set) and has no recoverableErrorCodes list. While the continuation
+    // is the live currentTurnId, the original turn's late provider failure must
+    // still be recognized as a recovered predecessor so its diagnostic does not
+    // re-bubble as a fresh failure notification.
+    const session = { sessionId: 'session-predecessor-owned', ordinaryTurnRecovery: state({
+      logicalTurnId: 'om_original',
+      currentTurnId: 'bmx-recovery-one',
+      continuationsStarted: 1,
+      status: 'running',
+    }) } as any;
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_delay, run) => run,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string; errorCode?: string }) =>
+        terminal.status === 'failed' && terminal.errorCode === 'provider_server_error',
+    });
+
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(true);
+    // A code outside the owned closed set is not claimed.
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'antigravity_local_tool_error',
+    })).toBe(false);
+  });
+
+  it('R9#5 keeps claiming a late original failure after a queued successor is promoted and lineage is reset', () => {
+    // Kimi R9#5: promoting om_typeahead resets logicalTurnId and
+    // continuationsStarted to 0; the recovered predecessor lineage must still
+    // claim om_original's late owned failure so it cannot re-bubble.
+    const session = {
+      sessionId: 'session-lineage-promoted',
+      ordinaryTurnRecovery: state({
+        logicalTurnId: 'om_typeahead',
+        currentTurnId: 'om_typeahead',
+        continuationsStarted: 0,
+        status: 'running',
+        recoveredPredecessorTurnIds: ['om_original'],
+      }),
+    } as any;
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_delay, run) => run,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string; errorCode?: string }) =>
+        terminal.status === 'failed' && terminal.errorCode === 'provider_server_error',
+    });
+
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(true);
+    // An unrelated turn is still not claimed via lineage.
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_stranger', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(false);
+  });
+
+  it('R9#5 records the outgoing logical turn into predecessor lineage when a queued successor is promoted', () => {
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: vi.fn(),
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string }) => terminal.status === 'failed',
+    });
+    // Owner om_original completed (an unowned/completed terminal promotes the queue).
+    const promoted = coordinator.onTerminal(state({
+      logicalTurnId: 'om_original',
+      currentTurnId: 'om_original',
+      continuationsStarted: 1,
+      status: 'running',
+      queuedLogicalTurnIds: ['om_typeahead'],
+    }), { turnId: 'om_original', status: 'completed' });
+
+    expect(promoted).toMatchObject({
+      logicalTurnId: 'om_typeahead',
+      currentTurnId: 'om_typeahead',
+      continuationsStarted: 0,
+      status: 'running',
+      recoveredPredecessorTurnIds: ['om_original'],
+    });
+    // The coordinator now recognizes the late original failure as a predecessor.
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error' },
+      promoted,
+    )).toBe(true);
+  });
+
+  it('R10#P2 rotates the bounded predecessor lineage after 17 promotions so the newest predecessor is claimed and the oldest is dropped', () => {
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: vi.fn(),
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string }) => terminal.status === 'failed',
+    });
+    // 17 queued successors beyond om_0; promote one per completed terminal.
+    let current = state({
+      logicalTurnId: 'om_0',
+      currentTurnId: 'om_0',
+      continuationsStarted: 0,
+      status: 'running',
+      queuedLogicalTurnIds: Array.from({ length: 17 }, (_unused, i) => `om_${i + 1}`),
+    });
+    for (let i = 0; i < 17; i += 1) {
+      current = coordinator.onTerminal(current, { turnId: `om_${i}`, status: 'completed' });
+    }
+
+    expect(current.logicalTurnId).toBe('om_17');
+    // Lineage is bounded to the last 16 predecessors: om_1..om_16.
+    expect(current.recoveredPredecessorTurnIds).toEqual(
+      Array.from({ length: 16 }, (_unused, i) => `om_${i + 1}`),
+    );
+    // The most recently rotated-out predecessor om_16 must still be claimed...
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_16', status: 'failed', errorCode: 'provider_server_error' }, current,
+    )).toBe(true);
+    // ...while the evicted oldest om_0 is no longer lineage-claimed.
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_0', status: 'failed', errorCode: 'provider_server_error' }, current,
+    )).toBe(false);
   });
 
   it('begins a fresh logical turn only after its daemon admission succeeds', () => {
@@ -1008,6 +1215,19 @@ describe('Codex cancellation fences', () => {
     return { session, timers, enqueue };
   }
 
+  it('fences an old preparation after disposal without erasing the durable dispatch', async () => {
+    let release!: () => void;
+    const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });
+    timers.at(-1)!.run();
+    const snapshot = structuredClone(session.ordinaryTurnRecovery);
+    expect(snapshot.status).toBe('dispatching');
+    disposeOrdinaryTurnRecovery(session);
+    release();
+    await Promise.resolve();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(session.ordinaryTurnRecovery).toEqual(snapshot);
+  });
+
   it('stops dispatching before asynchronous preparation can enqueue', async () => {
     let release!: () => void;
     const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });
@@ -1053,6 +1273,149 @@ describe('Codex cancellation fences', () => {
     for (const timer of timers) if (!timer.cancelled) timer.run();
     expect(enqueue).not.toHaveBeenCalled();
     disposeOrdinaryTurnRecovery(session);
+  });
+});
+
+describe('asynchronous preparation deadline', () => {
+  const sessions: any[] = [];
+  afterEach(() => {
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
+    vi.useRealTimers();
+  });
+
+  function fixture(prepare: () => Promise<void>, options: { supersede?: boolean } = {}) {
+    vi.useFakeTimers();
+    const session = { sessionId: `prepare-deadline-${Math.random()}` } as any;
+    sessions.push(session);
+    const enqueue = vi.fn(() => true);
+    const warn = vi.fn();
+    const persist = vi.fn();
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_ms, run) => setTimeout(run, _ms), cancel: timer => clearTimeout(timer),
+      persist, prepare, enqueue, warn,
+      recoverableErrorCodes: ['codex_upstream_error'], supersedeOnUserInput: options.supersede ?? true,
+      backoffMs: [0],
+    });
+    beginOrdinaryTurnRecovery(session, 'om_original');
+    handleOrdinaryTurnRecoveryTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'codex_upstream_error',
+    });
+    return { session, enqueue, warn, persist };
+  }
+
+  async function enterPreparation(session: any): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.ordinaryTurnRecovery.status).toBe('dispatching');
+  }
+
+  it.each(['resolve', 'reject'] as const)('settles once at the shared grant budget and fences a late %s', async outcome => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const f = fixture(() => new Promise<void>((res, rej) => { resolve = res; reject = rej; }));
+    await enterPreparation(f.session);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS - 1);
+    expect(f.session.ordinaryTurnRecovery.status).toBe('dispatching');
+    expect(f.warn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', lastErrorCode: RECOVERY_PREPARE_TIMEOUT, warningDispatched: true,
+    });
+    expect(f.persist).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'attention_required', lastErrorCode: RECOVERY_PREPARE_TIMEOUT,
+    }));
+    expect(f.warn).toHaveBeenCalledOnce();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    const snapshot = structuredClone(f.session.ordinaryTurnRecovery);
+    if (outcome === 'resolve') resolve();
+    else reject(new Error('late preparation failure'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.ordinaryTurnRecovery).toEqual(snapshot);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).toHaveBeenCalledOnce();
+  });
+
+  it.each(['cancel', 'dispose'] as const)('cancels the preparation timer on %s before its deadline', async action => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }));
+    await enterPreparation(f.session);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS - 1);
+    const snapshot = structuredClone(f.session.ordinaryTurnRecovery);
+    if (action === 'cancel') cancelOrdinaryTurnRecoveryForUserInput(f.session, 'om_stop');
+    else disposeOrdinaryTurnRecovery(f.session);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).not.toHaveBeenCalled();
+    if (action === 'cancel') expect(f.session.ordinaryTurnRecovery.status).toBe('cancelled');
+    else expect(f.session.ordinaryTurnRecovery).toEqual(snapshot);
+  });
+
+  it('does not let an old preparation cancel or settle the next logical turn', async () => {
+    const releases: Array<() => void> = [];
+    const prepare = vi.fn(() => new Promise<void>(resolve => { releases.push(resolve); }));
+    const f = fixture(prepare);
+    await enterPreparation(f.session);
+    const oldTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    beginOrdinaryTurnRecovery(f.session, 'om_new');
+    expect(vi.getTimerCount()).toBe(0);
+    handleOrdinaryTurnRecoveryTerminal(f.session, {
+      turnId: 'om_new', status: 'failed', errorCode: 'codex_upstream_error',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    const newTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    expect(newTurnId).not.toBe(oldTurnId);
+    expect(vi.getTimerCount()).toBe(1);
+    releases[0]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({ status: 'dispatching', currentTurnId: newTurnId });
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).not.toHaveBeenCalled();
+    // The old resolve must not clear the new timer: the new turn still times out.
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', currentTurnId: newTurnId, lastErrorCode: RECOVERY_PREPARE_TIMEOUT,
+    });
+    expect(f.warn).toHaveBeenCalledOnce();
+    releases[1]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the owner preparation alive when the Claude path queues newer input', async () => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }), { supersede: false });
+    await enterPreparation(f.session);
+    const ownerTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    const queued = beginOrdinaryTurnRecovery(f.session, 'om_queued');
+    expect(queued).toMatchObject({
+      status: 'dispatching', currentTurnId: ownerTurnId, queuedLogicalTurnIds: ['om_queued'],
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    expect(f.enqueue).toHaveBeenCalledWith(expect.objectContaining({ turnId: ownerTurnId }));
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'running', currentTurnId: ownerTurnId, queuedLogicalTurnIds: ['om_queued'],
+    });
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it('clears the deadline when asynchronous preparation completes normally', async () => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }));
+    await enterPreparation(f.session);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    expect(f.session.ordinaryTurnRecovery.status).toBe('running');
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(f.warn).not.toHaveBeenCalled();
   });
 });
 

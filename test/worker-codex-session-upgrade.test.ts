@@ -53,6 +53,10 @@ function harness() {
     // exercise legacy IPC, so the identifier must exist and be unset — `with`
     // throws ReferenceError on a name the scope object does not carry at all.
     workerSessionEventScope: undefined,
+    // settleRestartAttemptOnReady carries these worker globals on its success
+    // receipt. Codex upgrade fixtures are cold spawns without a TraeX home.
+    lastSpawnPersistentReattach: false,
+    confirmedSpawnTraeHome: undefined,
     isCodexAppCliId,
     lastInitConfig: {
       cliId: 'codex', cliSessionId: threadId, sessionId: 'botmux-session',
@@ -589,6 +593,18 @@ describe('worker Codex session automatic upgrade', () => {
   function restartReceipts(h: ReturnType<typeof harness>) {
     return h.state.send.mock.calls.map((call: any[]) => call[0]).filter((m: any) => m?.type === 'restart_result');
   }
+
+  it.each([true, false])('reports only live Codex App runtime on restart (seeded=%s)', seeded => {
+    const h = harness();
+    h.state.lastInitConfig.cliId = 'codex-app';
+    Object.assign(h.state, {
+      activeRestartAttemptId: 'switch', backend: {}, isPromptReady: true,
+      activeRuntimePublished: true, publishedActiveRuntimeSeeded: seeded,
+      publishedActiveRuntime: { model: 'test-pin', reasoningEffort: 'medium' },
+    });
+    h.state.settleRestartAttemptOnReady('prompt-ready');
+    expect(restartReceipts(h)[0].codexAppRuntime).toEqual(seeded ? undefined : h.state.publishedActiveRuntime);
+  });
 
   it('settles a folded restart the upgrade replacement satisfies, only after verification and without another pass', async () => {
     const h = harness();

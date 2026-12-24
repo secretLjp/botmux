@@ -1,7 +1,8 @@
 // Dashboard SPA entry: React chrome + lazy route host + SSE bootstrap.
+import './app-styles.css';
 import { deploymentSupports, providerNavigationItems, useProviderRoster } from './provider-roster.js';
 import type React from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -21,19 +22,28 @@ import {
   t,
   ui,
 } from './ui.js';
-import { CLOSE_THEME_MENU_EVENT, initThemeMenu, paintThemeMenu } from './theme-menu.js';
-import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
-import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
+import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
+import {
+  ensureDashboardBilingual,
+  ensureDashboardLocale,
+  normalizeDashboardLocale,
+  type DashboardLocale,
+} from './i18n.js';
+import { createDashboardLocaleChanger } from './locale-change.js';
+import { findDashboardRoute, loadOverviewPage, preloadDashboardRoute } from './dashboard-routes.js';
+import { botDefaultsQueryTransitionSyncable } from './bot-defaults-route.js';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
   loadAndRenderDashboardRoute,
+  loadDashboardRouteWithRetry,
 } from './route-lifecycle.js';
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
-import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
+import { startPluginDashboardSummarySync, type PluginDashboardSummarySync } from './plugin-dashboard-summaries.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
@@ -59,7 +69,8 @@ import {
 import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
 import { ToastStack, toast } from './toast.js';
-import { createHashChangeHandler } from './leave-guard.js';
+import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
+import { isPageErrorActive } from './page-error-state.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
   NO_WORKBENCH_CAPABILITIES,
@@ -97,16 +108,11 @@ import { TASK_ROUTING_CHANGED_EVENT } from './task-routing-model.js';
 import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
+import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
+import { acceptDashboardSettingsRead, beginDashboardSettingsRead } from './settings-snapshot.js';
+
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
-type TopbarAttentionNotice = { count: number; time: string; bot: string; reason: string };
-type TopbarStatusSummary = {
-  working: number;
-  attention: number;
-  idle: number;
-  onlineBots: number;
-  attentionNotice: TopbarAttentionNotice | null;
-};
 type BotmuxUpdateStatus = {
   /** A later status read was unusable. The retained version is display-only. */
   readFailed?: boolean;
@@ -152,6 +158,8 @@ const MANAGE_ROUTES = [
   'plugins',
   'connectors',
   'insights',
+  'bytedcli-audit',
+  'bytedcli-config',
   'feedback',
   'whiteboards',
   'terminal',
@@ -175,9 +183,15 @@ let authStateKnown = false;
 /** 上一次探 /api/settings 的时间；登录态未知时唤起面板会再探，但至少间隔 AUTH_REPROBE_MS。 */
 let lastAuthProbeAt = 0;
 const AUTH_REPROBE_MS = 10_000;
+/** First-paint bound for the settings/auth read. /api/settings is served by
+ * the same local dashboard process and normally answers in tens of ms, so the
+ * race waits for it (and its server-locale dictionary) in the common case. If a
+ * tunnel stalls the read beyond this, paint with the hash/stored/browser locale
+ * instead of white-screening; auth re-renders when it eventually settles. */
+const FIRST_PAINT_AUTH_GRACE_MS = 1_500;
 /** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
 let wecomRoster: WecomRosterSync | null = null;
-let dingtalkRoster: ReturnType<typeof startDingtalkRosterSync> | null = null;
+let pluginSummaryRoster: PluginDashboardSummarySync | null = null;
 let publicReadOnly = false;
 let activeHash = location.hash || '#/';
 let ownerAvatar: OwnerAvatar | null = null;
@@ -310,6 +324,28 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
       data-route={item.id}
       className={[navClassName(item), item.plugin ? 'sidebar-plugin-item' : ''].filter(Boolean).join(' ') || undefined}
       title={item.plugin ? labelOf(item) : undefined}
+      onPointerEnter={() => { void preloadDashboardRoute(item.href); }}
+      onFocus={() => { void preloadDashboardRoute(item.href); }}
+      onClick={event => {
+        // 停在当前页再点同一菜单项时浏览器不触发 hashchange，壳层不会重新挂载——
+        // 页面一旦异常空白，重复点击同一导航永远恢复不了（#5110）。这里把同路由
+        // 左键点击显式转成一次重挂（仍走过未保存改动的离开确认）。中键/⌘/Ctrl
+        // 等保留浏览器「新开标签页」的默认行为。
+        if (shouldForceSameRouteRemount({
+          defaultPrevented: event.defaultPrevented,
+          button: event.button,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          currentHash: location.hash,
+          href: item.href,
+          pageErrorActive: isPageErrorActive(),
+        })) {
+          event.preventDefault();
+          navigateToHash(item.href);
+        }
+      }}
     >
       {icon(item.icon)}
       <span className="sidebar-nav-label">{labelOf(item)}</span>
@@ -342,8 +378,9 @@ function applyShellLocaleFromHash(): boolean {
   const shellLocale = readShellLocale();
   if (!shellLocale || shellLocale === ui.locale) return false;
   // Desktop changes locale by rewriting the embedded webview hash. That is an
-  // in-page navigation, so the dashboard must re-apply locale before routing.
-  ui.setLocale(shellLocale);
+  // in-page navigation, so start the async dictionary change before routing;
+  // the existing synchronous leave-guard contract stays unchanged.
+  setLocale(shellLocale);
   return true;
 }
 
@@ -460,36 +497,6 @@ function dashboardStatusSummary(): TopbarStatusSummary {
   };
 }
 
-function TopbarStatusRow(props: { label: string; value: number; hot?: boolean }): React.JSX.Element {
-  return (
-    <div className={`topbar-status-row${props.hot ? ' topbar-status-row-hot' : ''}`}>
-      <span>{props.label}</span>
-      <b className={props.value > 0 ? 'status-count-on' : undefined}>{props.value}</b>
-    </div>
-  );
-}
-
-function TopbarStatusDonut(props: { summary: TopbarStatusSummary }): React.JSX.Element {
-  const { attention, idle, working } = props.summary;
-  const total = working + attention + idle;
-  const background = total === 0
-    ? 'conic-gradient(var(--border) 0 360deg)'
-    : (() => {
-        const workingDeg = (working / total) * 360;
-        const attentionDeg = workingDeg + (attention / total) * 360;
-        return `conic-gradient(var(--accent) 0 ${workingDeg}deg, var(--warning) ${workingDeg}deg ${attentionDeg}deg, var(--success) ${attentionDeg}deg 360deg)`;
-      })();
-  return (
-    <div className="topbar-status-donut-wrap" aria-hidden="true">
-      <div className="topbar-status-donut" style={{ background }} />
-      <div className="topbar-status-donut-center">
-        <b>{total}</b>
-        <span>{t('overview.openSessions')}</span>
-      </div>
-    </div>
-  );
-}
-
 // ── ⌘K 全局搜索 ─────────────────────────────────────────────────────────────
 // 壳层只负责唤起（快捷键 + 顶栏入口）；面板本体是独立 chunk，首次唤起或空闲时预取。
 const PALETTE_MAC = typeof navigator !== 'undefined' && isMacLike(
@@ -498,12 +505,21 @@ const PALETTE_MAC = typeof navigator !== 'undefined' && isMacLike(
 type CommandPaletteModule = typeof import('./command-palette.js');
 let commandPaletteModule: Promise<CommandPaletteModule> | null = null;
 
-function loadCommandPalette(): Promise<CommandPaletteModule> {
+function loadCommandPaletteModule(): Promise<CommandPaletteModule> {
   commandPaletteModule ??= import('./command-palette.js').catch(error => {
     commandPaletteModule = null;
     throw error;
   });
   return commandPaletteModule;
+}
+
+function loadCommandPalette(): Promise<CommandPaletteModule> {
+  return Promise.all([
+    loadCommandPaletteModule(),
+    // Search indexes both languages, but the secondary dictionary is loaded only
+    // by actual palette intent/use, never by application boot or idle prefetch.
+    ensureDashboardBilingual(),
+  ]).then(([mod]) => mod);
 }
 
 /** 当前 hash 是否落在无边框工作台壳上（没有顶栏 / 侧栏，也不挂 ⌘K 面板）；见 DashboardShell 里的说明。 */
@@ -519,6 +535,10 @@ function framelessWorkbenchSurface(hash: string): 'dock' | 'appCenter' | 'board'
 
 function preloadCommandPalette(): void {
   void loadCommandPalette().catch(() => { /* 真正唤起时再报错 */ });
+}
+
+function idlePreloadCommandPalette(): void {
+  void loadCommandPaletteModule().catch(() => { /* 真正唤起时再报错 */ });
 }
 
 function openCreateBotFromPalette(): void {
@@ -543,103 +563,6 @@ function CommandPaletteTrigger(props: { onOpen(): void }): React.JSX.Element {
       <span className="topbar-search-text">{t('palette.triggerPlaceholder')}</span>
       <kbd className="topbar-search-kbd" aria-hidden="true">{shortcut}</kbd>
     </button>
-  );
-}
-
-function closeThemeMenuFromStatus(): void {
-  window.dispatchEvent(new Event(CLOSE_THEME_MENU_EVENT));
-}
-
-function TopbarStatusMenu(props: { summary: TopbarStatusSummary; autoOpen?: boolean }): React.JSX.Element {
-  const { autoOpen = false, summary } = props;
-  const [open, setOpen] = useState(false);
-  const [autoDismissed, setAutoDismissed] = useState(false);
-  const [hoverSuppressed, setHoverSuppressed] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const autoVisible = autoOpen && !autoDismissed;
-  const visible = open || autoVisible;
-
-  useEffect(() => {
-    if (!autoOpen) setAutoDismissed(false);
-  }, [autoOpen]);
-
-  useEffect(() => {
-    if (!visible) return undefined;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && rootRef.current?.contains(target)) return;
-      setOpen(false);
-      setAutoDismissed(true);
-    };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
-  }, [visible]);
-
-  const toggle = () => {
-    closeThemeMenuFromStatus();
-    if (visible) {
-      setOpen(false);
-      setAutoDismissed(true);
-      setHoverSuppressed(true);
-      return;
-    }
-    setHoverSuppressed(false);
-    setOpen(true);
-  };
-
-  return (
-    <div
-      ref={rootRef}
-      className={`topbar-status-menu${autoVisible ? ' topbar-status-auto-open' : ''}${open ? ' is-open' : ''}${hoverSuppressed ? ' suppress-hover' : ''}`}
-      onPointerEnter={closeThemeMenuFromStatus}
-      onPointerLeave={() => setHoverSuppressed(false)}
-      onFocusCapture={closeThemeMenuFromStatus}
-      onBlur={event => {
-        const next = event.relatedTarget;
-        if (!(next instanceof Node) || !event.currentTarget.contains(next)) setOpen(false);
-      }}
-      onKeyDown={event => {
-        if (event.key !== 'Escape') return;
-        setOpen(false);
-        setAutoDismissed(true);
-        setHoverSuppressed(true);
-        (event.currentTarget.querySelector('#status') as HTMLButtonElement | null)?.focus();
-      }}
-    >
-      <button
-        type="button"
-        id="status"
-        className="connection-status"
-        aria-haspopup="true"
-        aria-expanded={visible}
-        onClick={toggle}
-      >
-        {t('overview.sessionOverview')}
-      </button>
-      <div className="topbar-status-pop">
-        {summary.attentionNotice ? (
-          <a className="topbar-attention-notice" href="#/sessions">
-            <span className="topbar-attention-dot" aria-hidden="true" />
-            <span className="topbar-attention-copy">
-              <b>{t('strip.pending', { count: summary.attentionNotice.count })}</b>
-              <small>{t('strip.longestCompact', {
-                time: summary.attentionNotice.time,
-                bot: summary.attentionNotice.bot,
-                reason: summary.attentionNotice.reason,
-              })}</small>
-            </span>
-            <span className="topbar-attention-action">{t('strip.handle')}</span>
-          </a>
-        ) : null}
-        <div className="topbar-status-list">
-          <TopbarStatusRow label={t('overview.workingSessions')} value={summary.working} />
-          <TopbarStatusRow label={t('overview.idleSessions')} value={summary.idle} />
-          <TopbarStatusRow label={t('overview.attention')} value={summary.attention} hot={summary.attention > 0} />
-          <TopbarStatusRow label={t('overview.onlineBots')} value={summary.onlineBots} />
-        </div>
-        <TopbarStatusDonut summary={summary} />
-      </div>
-    </div>
   );
 }
 
@@ -1449,9 +1372,6 @@ function DashboardShell(): React.JSX.Element {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [botOnboardingOpen, setBotOnboardingOpen] = useState(false);
   const [authExpiredOpen, setAuthExpiredOpen] = useState(false);
-  const [statusAutoOpen, setStatusAutoOpen] = useState(false);
-  const previousAttentionRef = useRef(statusSummary.attention);
-  const statusAutoOpenTimerRef = useRef<number | null>(null);
   // 每次唤起 seq+1 作为面板的 key：重新挂载 = 查询 / 分类 / 选中项从零开始。
   const [palette, setPalette] = useState<{ open: boolean; seq: number }>({ open: false, seq: 0 });
   const [PaletteView, setPaletteView] = useState<CommandPaletteModule['CommandPalette'] | null>(null);
@@ -1475,12 +1395,19 @@ function DashboardShell(): React.JSX.Element {
   const setWorkspaceMode = (mode: WorkspaceMode) => updateWorkspace(state => ({ ...state, mode }));
 
   const closePalette = useCallback(() => setPalette(prev => (prev.open ? { ...prev, open: false } : prev)), []);
+  const openFeatureCatalog = () => {
+    void ensureDashboardBilingual().then(() => {
+      setCatalogOpen(true);
+    }).catch(error => {
+      console.error('botmux workspace catalog locale failed to load', error);
+    });
+  };
   // 允许叠在会话详情抽屉等原生模态框之上：面板 showModal 后是 top layer 最上层，
   // Esc 只关它自己；选中跳转会换 hash 重挂载页面，底下的抽屉随之卸掉。
   const openPalette = useCallback(() => {
     // 首屏 /api/settings 失败（网络错误 / 5xx）时登录态未知，面板不拉 Skill / Agent；唤起时再探
     // （限频：服务端持续出错时反复开关面板不该线性放大请求）。
-    if (!authStateKnown && Date.now() - lastAuthProbeAt >= AUTH_REPROBE_MS) void loadAuthState().then(renderShell);
+    if (!authStateKnown && Date.now() - lastAuthProbeAt >= AUTH_REPROBE_MS) void loadAuthState().then(() => renderShell());
     void loadCommandPalette()
       .then(mod => {
         setPaletteView(() => mod.CommandPalette);
@@ -1497,12 +1424,6 @@ function DashboardShell(): React.JSX.Element {
       });
   }, []);
 
-  const clearStatusAutoOpenTimer = () => {
-    if (statusAutoOpenTimerRef.current === null) return;
-    window.clearTimeout(statusAutoOpenTimerRef.current);
-    statusAutoOpenTimerRef.current = null;
-  };
-
   useEffect(() => {
     const open = () => setBotOnboardingOpen(true);
     window.addEventListener(OPEN_BOT_ONBOARDING_EVENT, open);
@@ -1517,9 +1438,6 @@ function DashboardShell(): React.JSX.Element {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, open);
   }, []);
   useEffect(() => {
-    return () => clearStatusAutoOpenTimer();
-  }, []);
-  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !isPaletteHotkey(event, PALETTE_MAC)) return;
       if (!paletteEnabledRef.current) return;
@@ -1532,24 +1450,6 @@ function DashboardShell(): React.JSX.Element {
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [closePalette, openPalette]);
-  useEffect(() => {
-    const previousAttention = previousAttentionRef.current;
-    previousAttentionRef.current = statusSummary.attention;
-
-    if (statusSummary.attention === 0) {
-      clearStatusAutoOpenTimer();
-      setStatusAutoOpen(false);
-      return;
-    }
-    if (previousAttention !== 0 || document.body.classList.contains('theme-menu-open')) return;
-
-    setStatusAutoOpen(true);
-    clearStatusAutoOpenTimer();
-    statusAutoOpenTimerRef.current = window.setTimeout(() => {
-      statusAutoOpenTimerRef.current = null;
-      setStatusAutoOpen(false);
-    }, 4000);
-  }, [statusSummary.attention]);
   const closeAuthExpired = () => {
     expiredShown = false;
     setAuthExpiredOpen(false);
@@ -1637,7 +1537,7 @@ function DashboardShell(): React.JSX.Element {
             <CommandPaletteTrigger onOpen={openPalette} />
           </div>
           <div className="topbar-actions">
-            <TopbarStatusMenu summary={statusSummary} autoOpen={statusAutoOpen} />
+            <TopbarStatusMenu summary={statusSummary} />
             <div className="topbar-tool-group">
               <button
                 type="button"
@@ -1698,7 +1598,7 @@ function DashboardShell(): React.JSX.Element {
                 className="sidebar-workspace-label"
                 aria-haspopup="dialog"
                 title={workspaceLabel}
-                onClick={() => setCatalogOpen(true)}
+                onClick={openFeatureCatalog}
               >
                 {workspaceLabel}
               </button>
@@ -1748,7 +1648,7 @@ function DashboardShell(): React.JSX.Element {
                 type="button"
                 data-action="open-feature-catalog"
                 aria-haspopup="dialog"
-                onClick={() => setCatalogOpen(true)}
+                onClick={openFeatureCatalog}
               >
                 {icon(focused
                   ? <path d="M8 3.25v9.5M3.25 8h9.5" />
@@ -1810,13 +1710,25 @@ function DashboardShell(): React.JSX.Element {
   );
 }
 
-function renderShell(): void {
+function renderShell(options: { sync?: boolean } = {}): void {
+  if (options.sync) {
+    // The first route starts immediately after bootstrap. Commit its <main id="root">
+    // host now instead of racing React's asynchronous root.render() commit.
+    flushSync(() => appRoot?.render(<DashboardShell />));
+    return;
+  }
   appRoot?.render(<DashboardShell />);
 }
 
+const changeDashboardLocale = createDashboardLocaleChanger({
+  ensure: ensureDashboardLocale,
+  commit: locale => ui.setLocale(locale),
+  persist: persistLocale,
+  onError: error => console.error('botmux dashboard locale failed to load', error),
+});
+
 function setLocale(locale: DashboardLocale): void {
-  ui.setLocale(locale);
-  void persistLocale(locale);
+  void changeDashboardLocale(locale, { persist: true });
 }
 
 // ── Auth-expiry overlay ──────────────────────────────────────────────────────
@@ -1889,6 +1801,7 @@ async function loadAuthState(): Promise<void> {
   lastAuthProbeAt = Date.now();
   // 能力探测与 /api/settings 并行：两者互不依赖，也都在首次 route() 之前完成。
   const capabilitiesProbe = loadWorkbenchCapabilities();
+  const settingsRead = beginDashboardSettingsRead();
   try {
     // Use the unwrapped request: a valid narrow Workbench identity is supposed
     // to get a scoped 401 here, and that is auth-state data rather than an
@@ -1896,6 +1809,7 @@ async function loadAuthState(): Promise<void> {
     const r = await origFetch('/api/settings');
     if (r.ok) {
       const j = await r.json();
+      acceptDashboardSettingsRead(j.settings, settingsRead);
       isAuthed = !!j.authed;
       ui.authed = isAuthed;
       ui.workbenchAuthed = isAuthed;
@@ -1906,7 +1820,7 @@ async function loadAuthState(): Promise<void> {
       ui.setConfiguredBotCount(isAuthed && typeof j.configuredBotCount === 'number' ? j.configuredBotCount : null);
       authStateKnown = true;
       const serverLocale = readShellLocale() ?? normalizeDashboardLocale(j.lang);
-      if (serverLocale) ui.setLocale(serverLocale);
+      if (serverLocale) await changeDashboardLocale(serverLocale);
     } else if (r.status === 401 && r.headers.get('x-botmux-auth-scope') === 'workbench') {
       // H5/platform identities can use Workbench control leases but must never
       // become Dashboard owners merely because the shell probed /api/settings.
@@ -1931,8 +1845,8 @@ async function loadAuthState(): Promise<void> {
       showAuthExpiredOverlay(loginUrl);
     }
   } catch { /* keep defaults */ }
-  dingtalkRoster?.onAuthStateLoaded();
   wecomRoster?.onAuthStateLoaded();
+  pluginSummaryRoster?.onAuthStateLoaded();
   await capabilitiesProbe;
 }
 
@@ -2032,7 +1946,18 @@ function renderAuthRequiredPage(host: HTMLElement): void {
     '</section>';
 }
 
+function consumeRevertDirectDeepLink(): void {
+  const normalized = normalizeRevertDirectLocation(location.search, location.hash);
+  if (!normalized) return;
+  history.replaceState(
+    history.state,
+    '',
+    `${location.pathname}${normalized.search}${normalized.hash}`,
+  );
+}
+
 async function route(): Promise<void> {
+  consumeRevertDirectDeepLink();
   const seq = beginDashboardRoute(routeState);
   const hash = location.hash || '#/';
   activeHash = hash;
@@ -2119,8 +2044,15 @@ void (async () => {
   if (canonicalClientShellUrl) {
     window.history.replaceState(window.history.state, '', canonicalClientShellUrl);
   }
+  // Preserve the one-shot target in the hash before auth redirects, whose
+  // return URL deliberately carries the hash rather than arbitrary search flags.
+  consumeRevertDirectDeepLink();
   ui.init();
-  applyShellLocaleFromHash();
+  // Query/hash flags outrank the server preference, which in turn outranks the
+  // stored/browser default read by ui.init(). No React tree may render before
+  // the selected dictionary is registered, including the workflow sidebar.
+  const initialShellLocale = readShellLocale();
+  if (initialShellLocale && initialShellLocale !== ui.locale) ui.setLocale(initialShellLocale);
   const host = document.getElementById('app-root');
   if (!host) throw new Error('missing dashboard app root');
   appRoot = createRoot(host);
@@ -2130,7 +2062,10 @@ void (async () => {
   // 会话快照：那些接口对群成员本就是 401，探了只会盖上登录浮层。权限完全由页面自己的只读接口判。
   const workflowSidebar = parseWorkflowSidebarHash(location.search, location.hash);
   if (workflowSidebar) {
-    const { WorkflowSidebarPage } = await import('./workflow-sidebar-page.js');
+    const [, { WorkflowSidebarPage }] = await Promise.all([
+      ensureDashboardLocale(ui.locale),
+      loadDashboardRouteWithRetry(() => import('./workflow-sidebar-page.js')),
+    ]);
     appRoot.render(
       <div className="workbench-route-host" data-workbench-surface="workflow">
         <main id="root"><WorkflowSidebarPage target={workflowSidebar} fetcher={origFetch} /></main>
@@ -2138,6 +2073,32 @@ void (async () => {
     );
     return;
   }
+  // Start the matched page module beside the settings/auth read. Its renderer is
+  // still mounted only by route(), after auth visibility has been established.
+  void preloadDashboardRoute(location.hash || '#/');
+  // Normally /api/settings answers fast and supplies the server locale; waiting
+  // for it before first paint avoids a wrong-language flash (locked by the
+  // locale bootstrap e2e, which gates the server dictionary and asserts the root
+  // stays empty until it lands). A HUNG settings read in a tunnel must not
+  // white-screen the app, so bound that wait and fall back to the
+  // hash/query/stored/browser locale. The local dictionary is still awaited so
+  // the first committed shell has complete strings.
+  const authStateReady = loadAuthState().catch(() => undefined);
+  let firstPaintGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  const firstPaintGrace = new Promise<void>(resolve => {
+    firstPaintGraceTimer = setTimeout(resolve, FIRST_PAINT_AUTH_GRACE_MS);
+  });
+  await Promise.race([authStateReady, firstPaintGrace]);
+  if (firstPaintGraceTimer) clearTimeout(firstPaintGraceTimer);
+  await ensureDashboardLocale(ui.locale).catch(() => { /* fallback keys/zh */ });
+  renderShell({ sync: true });
+  // Route/bootstrap keep the baseline auth-gated ordering: resolve identity
+  // before runDashboardStartup mounts a route. The optimistic `isAuthed=true`
+  // default must not let a management deep-link mount while identity is still
+  // unknown (the grace path painted the shell early). The shell is already on
+  // screen, so a hung settings read blocks only route content, not the whole
+  // dashboard; once identity lands, re-render and mount the correct gate.
+  await authStateReady;
   renderShell();
 
   ui.on(() => {
@@ -2149,14 +2110,12 @@ void (async () => {
   });
   dashboardVersionStatus.subscribe(renderVersionStatus);
 
-  await loadAuthState();
-  renderShell();
   window.addEventListener(PLUGIN_PINS_CHANGED_EVENT, () => { void loadPinnedPluginNavItems(); });
   // Keep Overview's configuredBotCount & group snapshot fresh even when onboarding
   // finishes while the user is on another route (e.g. #/bot-defaults or #/settings).
   window.addEventListener(BOT_ONBOARDING_COMPLETED_EVENT, () => {
     if (isAuthed) void ui.refreshConfiguredBotCount(origFetch);
-    void loadGroupsSnapshot({ force: true }).then(renderShell);
+    void loadGroupsSnapshot({ force: true }).then(() => renderShell());
   });
   // Bot 配置里开关管家后会发这个事件，侧边栏随之出现 / 消失。
   window.addEventListener(DECISION_BOARD_CHANGED_EVENT, () => { void loadDecisionBoardNav(); });
@@ -2189,12 +2148,27 @@ void (async () => {
   window.addEventListener('hashchange', createHashChangeHandler({
     applyLocale: applyShellLocaleFromHash,
     route: () => { void route(); },
+    // `#/bot-defaults` 的 bot/tab query 变化由已挂载页面自行同步，避免整页 dispose/重挂；
+    // 带 section/field/open 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
+    // 来源条目也必须干净：若来源仍带一次性参数，说明旧 deepLinkRef 尚未消费，保留挂载页会让
+    // 旧落点在数据到达后覆盖新分类，因此来源不干净时同样整页重挂。
+    canSyncSameRoute: (from, to, mounted) =>
+      findDashboardRoute(to)?.syncQueryInPlace === true
+      && botDefaultsQueryTransitionSyncable(from, to, mounted),
+    syncSameRoute: (_from, to) => {
+      activeHash = to;
+      renderShell();
+    },
   }));
   // 企业微信名册跟着看板快照走：快照说有企业微信连接才拉企业微信名单（见 wecom-roster-sync.ts）。
   const roster = startWecomRosterSync({ canRead: () => ui.authed, onUpdate: renderShell });
   wecomRoster = roster;
-  const dingRoster = startDingtalkRosterSync({ canRead: () => ui.authed && ui.hostTerminal, onUpdate: renderShell });
-  dingtalkRoster = dingRoster;
+  // Plugin summaries and their provider roster belong to the SPA, not Overview:
+  // deep links and route changes must retain the same deployment capabilities.
+  pluginSummaryRoster = startPluginDashboardSummarySync({
+    canRead: () => ui.authed && ui.hostTerminal,
+    hidden: () => document.hidden,
+  });
   // Mount the selected page immediately. Its shell/skeleton and independent
   // Bot configuration reads must not wait for global session/schedule data.
   await runDashboardStartup({
@@ -2209,7 +2183,6 @@ void (async () => {
       // 企业微信会话只对本机管理身份可见：服务端有变化时只给这种身份的 /events 推提示帧，
       // 收到才读一次（见 store.ts 的 readProviderSessions）；纯飞书部署收不到提示，不发这条请求。
       canReadProviderSessions: () => ui.authed,
-      onBoardSnapshot: dingRoster.onSessionSnapshot,
       onSessionSnapshot: roster.onSessionSnapshot,
     }),
     afterNextPaint,
@@ -2218,8 +2191,8 @@ void (async () => {
       void loadDecisionBoardNav();
       void checkUpdateBadge();
       initOwnerAvatar();
-      void loadNameMaps().then(renderShell);
-      void loadGroupsSnapshot().then(renderShell);
+      void loadNameMaps().then(() => renderShell());
+      void loadGroupsSnapshot().then(() => renderShell());
     },
     onBotsChanged: listener => { store.onBotsChanged(listener); },
     reloadNameMaps: () => {
@@ -2237,7 +2210,7 @@ void (async () => {
   });
   // 空闲时预取 ⌘K 面板 chunk，首次唤起不等网络；无边框工作台壳不挂面板，不白取。
   if (!framelessWorkbenchSurface(location.hash || '#/')) {
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(preloadCommandPalette, { timeout: 5_000 });
-    else window.setTimeout(preloadCommandPalette, 3_000);
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(idlePreloadCommandPalette, { timeout: 5_000 });
+    else window.setTimeout(idlePreloadCommandPalette, 3_000);
   }
 })();

@@ -10,18 +10,26 @@
 import type { BotConfig } from '../bot-registry.js';
 import {
   requestCredentialAuthorization,
+  credentialRequestAuthorizeUrl,
   type CredentialRequest,
   type CredentialRequestMetadata,
+  type CredentialRequestReplyAnchor,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
 import { withHardTimeout } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credential-source.js';
+import {
+  activePlatformCredentialBindingKey,
+  activePlatformCredentialUrl,
+  platformBindingUrlForTransport,
+  platformUnionIdFor,
+} from './platform-credential-source.js';
+import { rememberPlatformScopeFallback } from './lark-scope-fallback.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
+import { frozenReplyContextForTurn } from './reply-target.js';
 
 export interface PlatformAuthorizationReadyReceipt {
  appId:string;openId?:string;unionId:string;tools:readonly TriggerUserAuthTool[];scopes:readonly string[];
@@ -34,8 +42,9 @@ export function observePlatformAuthorizationReady(observer:(receipt:PlatformAuth
 }
 
 export type PlatformAuthorizationRequestResult =
-  /** The platform sent the card (`deduped`: an earlier card still covers this). */
-  | ({ kind: 'sent'; deduped: boolean } & CredentialRequestMetadata)
+  /** The card was sent (`delivery: in_place` means the direct Bot delivered its
+   * requester-only card, not that the platform bot sent a DM). */
+  | ({ kind: 'sent'; deduped: boolean; delivery?: 'in_place'; autoContinue?: boolean } & CredentialRequestMetadata)
   /** The person lacks nothing on this machine. */
   | ({ kind: 'ready' } & CredentialRequestMetadata)
   /** The platform could not deliver the card to the person (`repeat`: already reported within the last minutes). */
@@ -44,6 +53,9 @@ export type PlatformAuthorizationRequestResult =
   | { kind: 'legacy' }
   /** Several cards were already sent to the person today; nothing was sent. */
   | { kind: 'request_cap'; repeat?: true }
+  /** The platform app cannot enable these Lark scopes. A mixed-tool request was
+   * rejected atomically, so any non-Lark tools were retried without scopes. */
+  | { kind: 'scope_not_enabled'; notEnabledScopes: string[]; otherToolsResult?: PlatformAuthorizationRequestResult }
   /** The platform did not take the request; nothing was sent. `guardRefused`
    * distinguishes a caller's turn fence from a platform/lookup failure so a
    * different, still-valid caller sharing the request can try on its own. */
@@ -54,6 +66,9 @@ export interface PlatformAuthorizationRequestArgs {
   /** Hosted source binding; direct callers may omit both. */
   sessionId?: string;
   turnId?: string;
+  /** Daemon-frozen inbound reply position. This is a delivery hint, never a
+   * substitute for the platform's authoritative HostedTurn record. */
+  replyAnchor?: CredentialRequestReplyAnchor;
   /** The person's open_id for this bot's app; its union_id is looked up unless given. */
   openId?: string;
   unionId?: string;
@@ -66,6 +81,44 @@ export interface PlatformAuthorizationRequestArgs {
   stillAllowed?: () => boolean;
   /** Recheck the caller and its authorization policy after resolving union_id. */
   isCurrent?: () => boolean;
+  /** Direct Bot only: create the request with skipDm=true and deliver its safe
+   * request URL in the current conversation. A throw automatically retries the
+   * same platform-deduped request with skipDm=false for the platform DM fallback. */
+  inPlaceDelivery?: {
+    (request: CredentialRequestMetadata & {
+      requestId: string; authorizeUrl: string; tools: readonly TriggerUserAuthTool[];
+      unionId?: string; unionEpoch?: number;
+    }): Promise<{ autoContinue: boolean } | void>;
+    /** 绑定 Lark 在解析 union_id 前就已冻结身份，发卡和降级私信都须核对。 */
+    acceptsAuthority?: (unionId: string, unionEpoch: number) => boolean;
+  };
+}
+
+/** Project only the exact turn's daemon-frozen Lark position into optional
+ * credential-request wire hints. Synthetic turns without a Lark anchor omit it. */
+export function platformAuthorizationReplyAnchorFor(
+  ds: Parameters<typeof frozenReplyContextForTurn>[0],
+  turnId: string | undefined,
+): CredentialRequestReplyAnchor | undefined {
+  if (!turnId) return undefined;
+  const context = frozenReplyContextForTurn(ds, turnId);
+  const validMessageId = (value: unknown): value is string =>
+    typeof value === 'string' && /^om_[A-Za-z0-9_-]{1,200}$/.test(value);
+  const target = context.target;
+  const rootMessageId = target.mode !== 'plain' && validMessageId(target.rootMessageId)
+    ? target.rootMessageId : undefined;
+  const replyToMessageId = validMessageId(context.sourceMessageId) ? context.sourceMessageId
+    : validMessageId(turnId) ? turnId : rootMessageId;
+  if (!replyToMessageId && !rootMessageId) return undefined;
+  const replyInThread = target.mode === 'thread'
+    ? (rootMessageId ? true : undefined)
+    : target.mode === 'quote' ? false
+      : context.inThread ?? (ds.scope === 'chat' ? false : undefined);
+  return {
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(replyInThread !== undefined ? { replyInThread } : {}),
+  };
 }
 
 interface Deps {
@@ -124,9 +177,11 @@ export async function askPlatformToAuthorize(
     const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
-    const hostedSource = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
-    if (hostedSource === null) return unavailable('hosted turn source unavailable');
-    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes, hostedSource?.turnGrantId ?? null]);
+    // A platform-DM card is shared across turns. An in-place card belongs to the
+    // exact conversation/turn that must receive it and later continue, so its
+    // cache and in-flight request must never be shared with another turn.
+    const deliveryScope = args.inPlaceDelivery ? ['in-place', args.sessionId ?? '', args.turnId ?? ''] : ['platform'];
+    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes, deliveryScope]);
     const now = d.now();
     const hit = recent.get(key);
     if (hit && now - hit.at < LINK_RESEND_MS) return asRepeat(hit.answer);
@@ -145,7 +200,7 @@ export async function askPlatformToAuthorize(
       return result;
     }
     let dispatched=false;
-    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, hostedSource, d,
+    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, d,
       ()=>{dispatched=true;}), ASK_TIMEOUT_MS)
       .catch(() => unavailable(`no answer within ${ASK_TIMEOUT_MS}ms`,dispatched));
     inFlight.set(key, pending);
@@ -161,7 +216,11 @@ export async function askPlatformToAuthorize(
 
 async function ask(
   args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[],
-  hostedSource: CredentialRequest['hostedTurn'] | null, d: Deps,onDispatch:()=>void,
+  d: Deps,onDispatch:()=>void, forcePlatformDm = false,
+  /** Frozen authority snapshot carried into the platform-DM fallback so a
+   * revocation or machine rebind during its re-resolution cannot re-baseline
+   * the epoch/binding fence. */
+  frozenAuthority?: { epoch: number; unionEpoch: number; bindingKey: string | undefined },
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -172,25 +231,79 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
-  const bindingKey=activePlatformCredentialBindingKey(),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
+  const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
+  // The DM fallback re-enters this frame: pin the first frame's binding key so
+  // a machine rebind during its second union lookup cannot become the baseline.
+  const bindingKey = frozenAuthority ? frozenAuthority.bindingKey : activePlatformCredentialBindingKey(selectedPlatformUrl);
+  const epoch = frozenAuthority?.epoch ?? readCliAuthEpoch(args.openId ?? '');
+  const unionEpoch = frozenAuthority?.unionEpoch ?? readCliAuthEpoch(unionId);
+  const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
+    && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
+  // The DM fallback re-enters ask() after the in-place card threw. Re-check
+  // the original frozen snapshot after its re-resolution and before issuing
+  // the skipDm=false request; otherwise a revocation/rebind inside the
+  // fallback's second union lookup is read as the new baseline and the DM
+  // bypasses the fence. The first request is already gated by its delivery checks.
+  if (forcePlatformDm) {
+    // For a frozen fallback, compare the binding exactly: a missing baseline
+    // must not relax into a binding that appeared during the fallback await.
+    const bindingCurrent = frozenAuthority
+      ? bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl)
+      : !bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl);
+    if (!callerAllowed(args) || !bindingCurrent || !authorityStillCurrent()) {
+      return { kind: 'unavailable', guardRefused: true };
+    }
+  }
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
     ...(scopes.length ? { scopes } : {}),
     ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     ...(args.turnId ? { turnId: args.turnId } : {}),
+    ...(args.inPlaceDelivery ? { skipDm: true } : forcePlatformDm ? { skipDm: false } : {}),
+    ...(args.replyAnchor ? { replyAnchor: args.replyAnchor } : {}),
     ...(args.botConfig.larkTransport?.mode === 'hosted' ? { platformUrl: args.botConfig.larkTransport.platformUrl } : {}),
-    ...(hostedSource ? { hostedTurn: hostedSource } : {}),
   });
   if (result.ok) {
     const metadata: CredentialRequestMetadata = {
       ...(result.requestId ? { requestId: result.requestId } : {}),
+      ...(result.authorizeUrl ? { authorizeUrl: result.authorizeUrl } : {}),
       ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
       ...(result.turnGrantId ? { turnGrantId: result.turnGrantId } : {}),
       ...(result.hostedTurn ? { hostedTurn: result.hostedTurn } : {}),
     };
     switch (result.status) {
-      case 'sent': return { kind: 'sent', deduped: result.deduped, ...metadata };
+      case 'sent': {
+        if (!args.inPlaceDelivery) return { kind: 'sent', deduped: result.deduped, ...metadata };
+        const { acceptsAuthority } = args.inPlaceDelivery;
+        const deliveryAllowed = () => callerAllowed(args)
+          && (!acceptsAuthority || (authorityStillCurrent() && acceptsAuthority(unionId, unionEpoch)));
+        const platformUrl = activePlatformCredentialUrl(selectedPlatformUrl);
+        const authorizeUrl = result.authorizeUrl ?? (result.requestId && platformUrl
+          ? credentialRequestAuthorizeUrl(result.requestId, platformUrl) : undefined);
+        try {
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
+          if (!result.requestId || !authorizeUrl) throw new Error('request metadata missing');
+          const delivered = await args.inPlaceDelivery({
+            ...metadata, requestId: result.requestId, authorizeUrl, tools,
+            ...(acceptsAuthority ? { unionId, unionEpoch } : {}),
+          });
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
+          return {
+            kind: 'sent', deduped: result.deduped, delivery: 'in_place', ...metadata, authorizeUrl,
+            ...(delivered ? { autoContinue: delivered.autoContinue } : {}),
+          };
+        } catch (error) {
+          logger.warn(`[platform-auth] in-place authorization card not delivered: ${error instanceof Error ? error.message : String(error)}`);
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
+          // The platform deduplicates this person/app/tools/scopes request for
+          // ten minutes, so the second call reuses requestId and adds its DM.
+          // Carry the first frame's frozen epochs and binding key; the
+          // recursive ask re-checks them before the skipDm=false request.
+          return await ask({ ...args, inPlaceDelivery: undefined }, tools, scopes, d, onDispatch, true,
+            { epoch, unionEpoch, bindingKey });
+        }
+      }
       case 'ready': {
         if(!callerAllowed(args))return{kind:'unavailable',guardRefused:true};
         const now=d.now();
@@ -209,6 +322,35 @@ async function ask(
   switch (result.reason) {
     case 'not_deployed': return { kind: 'legacy' };
     case 'request_cap': return { kind: 'request_cap' };
+    case 'scope_not_enabled': {
+      // Only a scoped Lark request has a meaningful fallback. In particular, a
+      // non-Lark-only response must never recurse into the identical tool set.
+      if (!tools.includes('lark-cli') || scopes.length === 0) return unavailable('invalid scope_not_enabled response');
+      if (!callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      const remember = () => rememberPlatformScopeFallback({
+        platformUrl: activePlatformCredentialUrl(selectedPlatformUrl),
+        appId: args.botConfig.larkAppId,
+        ...(args.openId ? { openId: args.openId } : {}),
+        unionId,
+      }, scopes, result.notEnabledScopes, d.now());
+      logger.info(`[platform-auth] platform app has not enabled Lark scopes: ${result.notEnabledScopes.join(' ')}`);
+      const otherTools = tools.filter(tool => tool !== 'lark-cli');
+      if (otherTools.length === 0) {
+        remember();
+        return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes };
+      }
+      // Phase 1 rejects the whole mixed request before storing it or sending any
+      // card. Preserve the other tools with a scope-free request under the same
+      // caller fence; never drop them with Lark's fallback.
+      const otherToolsResult = await ask(
+        { ...args, unionId, tools: otherTools, scopes: [] },
+        otherTools, [], d, onDispatch,
+      );
+      if ((otherToolsResult.kind === 'unavailable' && otherToolsResult.guardRefused)
+        || !callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      remember();
+      return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes, otherToolsResult };
+    }
     case 'unbound': return unavailable('machine is not bound to a platform');
     case 'failed': return unavailable(result.detail,!!result.writeOutcomeUnknown);
   }

@@ -1,10 +1,15 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
-vi.mock('../src/services/session-store.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
-  updateSession: vi.fn(),
-}));
+vi.mock('../src/services/session-store.js', function () {
+  type SessionStore = typeof import('../src/services/session-store.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/services/session-store.js') as SessionStore,
+    { updateSession: vi.fn() },
+  );
+});
 
 import {
   buildFollowUpCliInput,
@@ -184,12 +189,39 @@ describe('Codex App clean prompt sidecar', () => {
       sender: { type: 'user', openId: 'ou_a', name: 'A' },
       locale: 'zh',
     });
-    expect(built.content).toContain('<botmux_reminder>');
+    expect(built.content).not.toContain('<botmux_reminder>');
     expect(built.content).not.toContain('<botmux_formatting>');
     expect(built.codexAppInput?.text).toBe('继续看一下');
     expect(JSON.stringify(built.codexAppInput?.additionalContext)).not.toContain('botmux_reminder');
     expect(built.codexAppInput?.additionalContext?.botmux_formatting).toBeUndefined();
     expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/readme.md');
+  });
+
+  it.each(['zh', 'en'] as const)('keeps automatic replies when turn/start falls back to the legacy envelope (%s)', locale => {
+    const built = buildFollowUpCliInput('Check this', 'sid-follow-up', {
+      cliId: 'codex-app', locale, solo: true,
+      sender: { type: 'user', openId: 'ou_sender', name: 'Alice' },
+      messageLocation: { messageId: 'om_origin' },
+      substituteTrigger: { target: { openId: 'ou_target' }, disclosure: 'none' },
+    });
+    for (const structuredDisabled of [false, true]) {
+      const turn = buildCodexAppTurnStartParams({
+        threadId: 'thr', cwd: '/tmp/work', legacyContent: built.content,
+        codexAppInput: built.codexAppInput, codexVersion: parseCodexVersion('codex-cli 0.135.0'),
+        structuredDisabled,
+      });
+      expect(turn.structured).toBe(!structuredDisabled);
+      const input = JSON.stringify(turn.params);
+      expect(input).not.toContain('--response-kind final');
+      expect(input).toContain('ou_sender');
+      expect(input).toContain('ou_target');
+    }
+    expect(built.content).toContain('om_origin');
+  });
+
+  it.each([{ chatId: 'http_wait_test' }, { turnId: 'trg_duty_test' }])('keeps the private reply contract for %o', context => {
+    const built = buildFollowUpCliInput('Check this', 'sid-private', { cliId: 'codex-app', locale: 'zh', ...context });
+    expect(built.content).toContain(t('ai.followup.reminder_no_transport', undefined, 'zh'));
   });
 
   it('injects no formatting block for codex-app follow-ups even when hideLocalAddresses is enabled (#4068 rule removed)', () => {
@@ -223,6 +255,7 @@ describe('Codex App clean prompt sidecar', () => {
       threadId: 'thr-attention', cwd: '/tmp/work', legacyContent: built.content,
       codexAppInput: built.codexAppInput!, codexVersion: parseCodexVersion('codex-cli 0.135.0'),
     });
+    expect(built.content).toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
     expect(structured.structured).toBe(true);
     expect(structured.params.additionalContext?.botmux_attention_policy).toEqual({
       kind: 'application',
@@ -601,6 +634,28 @@ describe('Codex App clean prompt sidecar', () => {
 
     expect(ds.lastCodexAppInput?.text).toBe('visible');
     expect(ds.session.lastCodexAppInput?.text).toBe('visible');
+  });
+
+  it('persists a Codex RPC structured sidecar for hidden-context retry', () => {
+    registerBot({
+      larkAppId: 'clean-persist-codex-rpc',
+      larkAppSecret: 's',
+      cliId: 'codex',
+      codexRpcInput: true,
+    });
+    const ds: any = {
+      larkAppId: 'clean-persist-codex-rpc',
+      session: { sessionId: 'sid-codex-rpc', cliId: 'codex', backendType: 'tmux' },
+    };
+    const payload = buildFollowUpCliInput('rpc hidden retry', 'sid-codex-rpc', {
+      cliId: 'codex', larkAppId: 'clean-persist-codex-rpc', sessionBackendType: 'tmux',
+    });
+
+    rememberLastCliInput(ds, 'rpc hidden retry', payload, 'om_rpc_retry');
+
+    expect(payload.codexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.lastCodexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.session.lastCodexAppInput?.text).toBe('rpc hidden retry');
   });
 
   it('persists input ownership with the payload and clears it for an uncorrelated input', () => {

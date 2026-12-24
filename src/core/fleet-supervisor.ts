@@ -14,8 +14,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
-import { closeSync, mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { resolveBotStartSlot, type BotStartSlotResolution } from './bot-entry-disabled.js';
+import { botProcessName } from '../setup/bot-config-editor.js';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
@@ -36,6 +38,11 @@ import {
   type FleetProcessIdentityRuntime,
   type FleetProcessInspection,
 } from './fleet-process-identity.js';
+import {
+  isLegacyDingtalkFleetMemberName,
+  legacyDingtalkFleetCommandEvidenceMatches,
+  legacyDingtalkFleetRetirementSpec,
+} from './legacy-dingtalk-fleet.js';
 import {
   decideCrashExit,
   decideExternalPolicyExit,
@@ -67,9 +74,9 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
  * members are addressable by `start-member` / `stop-member`, and only they are
  * added or removed by {@link FleetSupervisor.reconcileGroup}.
  */
-export type FleetMemberGroup = 'wecom' | 'dingtalk';
+export type FleetMemberGroup = 'wecom';
 
-export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
+export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom'];
 
 /** Delay between cold-start spawns when the fleet boots more than
  *  {@link START_STAGGER_MIN} bots at once. See `start()` for why. */
@@ -168,7 +175,7 @@ export interface FleetBotSpec {
      * command/args above are the current resolved launch; these inputs let the
      * supervisor refresh them after linked builds and before crash recovery. */
     runtime?: {
-      resolveOnSpawn: 'shebang';
+      resolveOnSpawn: 'shebang' | 'javascript';
       pluginId: string;
       script: string;
       args: string[];
@@ -381,8 +388,14 @@ export class FleetSupervisor {
   }
 
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
-    if (!spec.external?.runtime) return spec;
-    if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+    if (!spec.external) return spec;
+    if (!this.opts.resolveExternalSpec) {
+      if (spec.external.runtime) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+      return spec;
+    }
+    // Historical JIT records have no runtime metadata. Always offer them to
+    // the plugin resolver so crash/restart and recovery normalize once and
+    // retain runtime for every subsequent JIT↔AOT transition.
     return this.opts.resolveExternalSpec(spec);
   }
 
@@ -493,10 +506,12 @@ export class FleetSupervisor {
       const configured = this.specForProc(p);
       // A bot removed while its supervisor was down may still be online or
       // partway through retirement. With no configured member, allow only a fresh
-      // built-in command match: the daemon's, or the topic indexer's for the
-      // reserved topic-index row. Never infer plugin/dashboard ownership.
+      // built-in command match (the daemon's, or the topic indexer's reserved row),
+      // or the retired DingTalk launcher's narrowly re-hashed config path. Never
+      // infer plugin/dashboard ownership.
       const retireOnly = !configured && (p.status === 'online' || p.status === 'launching') && p.pid > 1;
-      const spec = configured ?? (retireOnly
+      const legacyRetirement = retireOnly ? legacyDingtalkFleetRetirementSpec(p) : undefined;
+      const spec = configured ?? legacyRetirement ?? (retireOnly
         ? { name: p.name, appId: p.appId, botIndex: -1, ...(p.name === 'topic-index' ? { entry: 'topic-indexer' as const } : {}) }
         : undefined);
       if (spec && (p.status === 'online' || (p.status === 'launching' && p.pid > 1)) && !this.children.has(p.name)) {
@@ -735,10 +750,18 @@ export class FleetSupervisor {
       return cur;
     });
     const expected = spec.external;
+    const legacyDingtalkRetirement = retireOnly && !!expected && isLegacyDingtalkFleetMemberName(spec.name);
+    let legacyCommandArgv: readonly string[] | undefined;
     const inspection = inspectFleetProcess(proc.pid, proc.processStart, undefined,
-      command => expected
-        ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
-        : builtinFleetEntryMatches(spec.entry ?? 'daemon', command),
+      command => {
+        if (!legacyDingtalkRetirement) {
+          return expected
+            ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
+            : builtinFleetEntryMatches(spec.entry ?? 'daemon', command);
+        }
+        legacyCommandArgv = runtime.readArgv?.(proc.pid);
+        return legacyDingtalkFleetCommandEvidenceMatches(spec.name, command, legacyCommandArgv);
+      },
       runtime, /* removed members must re-prove their built-in command */ retireOnly);
     if (inspection.status === 'unverifiable') throw new Error(`cannot verify unowned ${proc.name} (pid ${proc.pid})`);
     if (shouldBlockRemovedStaleProcess(proc, inspection, retireOnly, runtime)) {
@@ -746,20 +769,36 @@ export class FleetSupervisor {
     }
     if (inspection.status === 'exact') {
       const target = inspection.attestation;
-      signalAttestedFleetProcess(target, 'SIGTERM', runtime);
-      const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
-      let escalated = false;
-      for (;;) {
+      if (legacyDingtalkRetirement && legacyCommandArgv !== undefined) {
+        // Carry the exact evidence into the signal-side revalidation too; the
+        // flattened command remains only a secondary compatibility check.
+        target.commandArgv = legacyCommandArgv;
+      }
+      const signalled = signalAttestedFleetProcess(target, 'SIGTERM', runtime);
+      if (!signalled) {
+        // A transient identity/argv read failure must never skip TERM and later
+        // turn into a direct KILL when evidence becomes readable again. Only a
+        // fresh proof that the original process is already gone may finish.
         const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
           () => true, runtime, /* verifyPersistedCommand */ false);
-        if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
-        if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
-        if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
-        if (!escalated && Date.now() >= killAt) {
-          signalAttestedFleetProcess(target, 'SIGKILL', runtime);
-          escalated = true;
+        if (current.status !== 'stale' && !(current.status === 'exact' && isLinuxZombie(proc.pid))) {
+          throw new Error(`fleet: SIGTERM attestation failed for unowned ${proc.name}`);
         }
-        await new Promise<void>(resolve => setTimeout(resolve, 50));
+      } else {
+        const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
+        let escalated = false;
+        for (;;) {
+          const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
+            () => true, runtime, /* verifyPersistedCommand */ false);
+          if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
+          if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
+          if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
+          if (!escalated && Date.now() >= killAt) {
+            signalAttestedFleetProcess(target, 'SIGKILL', runtime);
+            escalated = true;
+          }
+          await new Promise<void>(resolve => setTimeout(resolve, 50));
+        }
       }
     }
     mutateFleetState(this.opts.statePath, cur => {
@@ -878,7 +917,7 @@ export class FleetSupervisor {
    *  `botmux start-bot`. Idempotent: a no-op if that bot is already online+alive.
    *  Registers the spec so a later exit is handled with the right identity, and
    *  clears any explicit-stop mark (an explicit start overrides a prior stop). */
-  startOneBot(spec: FleetBotSpec): void {
+  startOneBot(spec: FleetBotSpec, startCommandId?: string): void {
     if (this.stopping) return;
     spec = this.resolveDaemonSpec(spec);
     const occupant = this.knownSpecs.get(spec.name);
@@ -912,7 +951,7 @@ export class FleetSupervisor {
       this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
       return;
     }
-    this.spawnBot(spec, /* isRestart */ false, error => { throw error; });
+    this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
   }
 
   /** Replace one external definition only after its previous child has exited.
@@ -1033,6 +1072,26 @@ export class FleetSupervisor {
     await this.stopOne(name, child);
   }
 
+  /**
+   * Re-read the raw `bots.json` next to fleet-state.json and decide whether a
+   * queued start-bot targets a slot that is currently `disabled: true`. A
+   * durable command can outlive the disabling edit. An unreadable/absent config
+   * fails open here so a transient read issue never blocks a healthy start; the
+   * exact-index daemon loader remains fail-closed for a genuinely disabled slot.
+   */
+  private resolveStartCommandSlot(spec: FleetBotSpec, cmd: FleetCommand): BotStartSlotResolution | undefined {
+    const botsPath = join(dirname(this.opts.statePath), 'bots.json');
+    let entries: unknown;
+    try {
+      entries = JSON.parse(readFileSync(botsPath, 'utf-8'));
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(entries)) return undefined;
+    const botIndex = Number.isInteger(spec.botIndex) ? spec.botIndex : cmd.botIndex;
+    return resolveBotStartSlot(entries, { appId: spec.appId || cmd.appId, botIndex });
+  }
+
   /** Drain + execute queued single-bot commands (SIGHUP handler). Each command is
    *  resolved to a spec (queue carries name/appId/botIndex, so no config re-read
    *  is required) and applied via startOneBot/stopOneBot.
@@ -1072,10 +1131,32 @@ export class FleetSupervisor {
       // member in knownSpecs, so use that and fall back to the payload only for
       // a name we have never seen.
       const known = this.knownSpecs.get(cmd.name);
-      const spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
+      let spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
       if (cmd.op === 'start-bot') {
+        const slot = this.resolveStartCommandSlot(spec, cmd);
+        if (slot?.action === 'discard') {
+          // The start intent was enqueued before the slot was disabled/removed.
+          // Spawning it would make the exact-slot loader refuse the row (or a
+          // different App) and could crash-restart forever.
+          this.log(`start-bot ${spec.name}: target is ${slot.reason} in bots.json; discarding queued start`);
+          this.acknowledgeCommandSafely(cmd.id);
+          continue;
+        }
+        if (slot?.action === 'defer') {
+          // Index drift plus duplicate App IDs cannot be resolved safely. Keep
+          // the command durable instead of spawning under a stale index.
+          this.log(`start-bot ${spec.name}: cannot resolve a unique current bots.json slot; keeping queued start`);
+          continue;
+        }
+        if (slot?.action === 'start') {
+          spec = {
+            ...spec,
+            botIndex: slot.botIndex,
+            name: botProcessName(slot.entry, slot.botIndex),
+          };
+        }
         try {
-          this.startOneBot(spec);
+          this.startOneBot(spec, cmd.startCommandId);
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
@@ -1328,11 +1409,12 @@ export class FleetSupervisor {
   private spawnBot(
     spec: FleetBotSpec, isRestart: boolean,
     rejectAdmission: (error: unknown) => void = error => this.log(`scheduled start of ${spec.name} failed: ${error}`),
+    startCommandId?: string,
   ): void {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
-    if (spec.external?.runtime) {
+    if (spec.external) {
       try {
         // Crash/backoff and linked restarts must re-read the entry, not reuse
         // the runtime decision persisted for an older file generation.
@@ -1354,7 +1436,7 @@ export class FleetSupervisor {
         // The same cancellable start slot covers recovery and crash backoff.
         const timer = setTimeout(() => {
           this.restartTimers.delete(spec.name);
-          this.spawnBot(spec, isRestart);
+          this.spawnBot(spec, isRestart, undefined, startCommandId);
         }, 100);
         this.restartTimers.set(spec.name, timer);
       } else {
@@ -1391,7 +1473,7 @@ export class FleetSupervisor {
       // restartTimers, so a requested shutdown still drains normally.
       const timer = setTimeout(() => {
         this.restartTimers.delete(spec.name);
-        this.spawnBot(spec, isRestart);
+        this.spawnBot(spec, isRestart, undefined, startCommandId);
       }, 1000);
       this.restartTimers.set(spec.name, timer);
       return;
@@ -1515,9 +1597,13 @@ export class FleetSupervisor {
         // "running and current". Only external members have one.
         if (spec.external?.configHash !== undefined) existing.configHash = spec.external.configHash;
         else delete existing.configHash;
+        if (startCommandId) existing.startCommandId = startCommandId;
+        else delete existing.startCommandId;
         if (child.pid) existing.processStart = readFleetDurableProcessIdentity(child.pid);
       } else {
-        cur.procs.push({ ...freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash) });
+        const fresh = freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash);
+        if (startCommandId) fresh.startCommandId = startCommandId;
+        cur.procs.push(fresh);
         if (child.pid) cur.procs[cur.procs.length - 1].processStart = readFleetDurableProcessIdentity(child.pid);
       }
       generation = existing?.generation ?? cur.procs[cur.procs.length - 1].generation;

@@ -1,6 +1,12 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../../src/services/reply-footer.js';
+import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
+import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
+import { privateReplyEnabled } from '../../src/core/private-reply.js';
+import { fallbackTurnId } from '../../src/core/reply-target.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
+import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
@@ -11,12 +17,17 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
+import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
-import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
+import { decideCodexAppSettlementActivationToken, isOrdinaryImExecutionConsumed } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
+import { blocksAdoptRestart, isExternalTerminalAdoptSession, isRestartableSharedClient } from '../../src/core/shared-adopt.js';
+import { isRemoteBackendSession } from '../../src/core/persistent-backend.js';
+import { traexHomeFromSpawn } from '../../src/services/transcript-resolver.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
 import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
@@ -25,9 +36,16 @@ import { resetStartingCardHealth } from '../../src/core/starting-card-health.js'
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
+import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
+import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
+import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
+import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
+import { ordinaryTurnRecoveryArmed } from '../../src/services/ordinary-turn-recovery.js';
+import { sessionCardSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -38,6 +56,8 @@ import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-tu
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
+import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
+import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -60,7 +80,9 @@ import {
   maskAntigravityEmail,
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
-import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
+import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
 import { bridgePostText } from '../../src/services/bridge-fallback-gate.js';
 
@@ -89,10 +111,28 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // tests have no capacity token, so a fresh empty map makes the real closure
   // resolve and no-op instead of throwing ReferenceError.
   executionCapacityOwnerReceipts: () => new WeakMap<object, any>(),
+  // isWorkerReadyForSuspend (PR #5377) consults the module-private retirement
+  // set when re-verifying an uncertain suspend; sliced closures erase module
+  // scope, so each fixture gets a fresh empty set (no worker is retiring).
+  lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
+  latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
   if (key in scope) return scope[key as string];
+  if (key === 'beginDelivery') return beginDelivery;
+  if (key === 'observeDelivery') return observeDelivery;
+  if (key === 'deliveryRows') return deliveryRows;
+  if (key === 'latestDeliveryMatches') return latestDeliveryMatches;
+  if (key === 'messageDeliveryCliSupported') return messageDeliveryCliSupported;
+  if (key === 'pendingCancellation') return pendingCancellation;
+  if (key === 'deliveryAttemptCurrent') return deliveryAttemptCurrent;
+  if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
+  if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
+  if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
+  // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
+  // scopes that do not model a restart have none in flight.
+  if (key === 'isSessionRestartInFlight') return () => false;
   if (typeof key === 'string' && key in WORKER_POOL_WEAK_CONTAINERS) {
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }
@@ -100,6 +140,15 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'recordInternalWorkerOutputException') return recordInternalWorkerOutputException;
   if (key === 'internalTaskWorkerBotConfig') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerBotConfig', scope);
   if (key === 'internalTaskWorkerInitFlags') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerInitFlags', scope);
+  // PR #5814: isNativeWakeDirectSubmit is a top-level worker-pool helper called
+  // inside the sliced handleWorkerMessage closure. Source slicing erases the
+  // module binding, so wire the real pure predicate or the with(scope) Proxy
+  // resolves it to undefined (bun shard + direct vitest harness both throw).
+  if (key === 'isNativeWakeDirectSubmit') return scope[key] ??= loadWorkerPoolFunction('isNativeWakeDirectSubmit', scope);
+  // PR #5828: ordinaryTurnRecoveryEligible/secret injection now use the
+  // identity-aware predicate; source slicing erases the lark-tool-binding import,
+  // so wire the real pure predicate or the Proxy resolves it to undefined.
+  if (key === 'larkToolIdentityEnabled') return larkToolIdentityEnabled;
   if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;
@@ -113,6 +162,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'getDaemonBootId') return scope[key] ??= () => 'worker-pool-test-boot';
   if (key === 'controllerForSession') return controllerForSession;
   if (key === 'recordSubstituteRouteReply') return recordSubstituteRouteReply;
+  // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
+  // module imports, so wire the real decision/transport/error bindings. Fixtures
+  // without substituteOwnerSession resolve to not_requested and never send.
+  if (key === 'substituteOwnerDeliveryDecision') return substituteOwnerDeliveryDecision;
+  if (key === 'sendSubstituteOwnerFinal') return sendSubstituteOwnerFinal;
+  if (key === 'SubstituteOwnerSendError') return SubstituteOwnerSendError;
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
@@ -138,6 +193,17 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
   if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
+  if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
+  if (key === 'sessionPromptInjection') return sessionPromptInjection;
+  if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
+  if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
+  if (key === 'resolveReplyFooterPolicy') return resolveReplyFooterPolicy;
+  if (key === 'replyFooterPresentation') return replyFooterPresentation;
+  if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
+  if (key === 'privateReplyEnabled') return privateReplyEnabled;
+  if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
@@ -149,11 +215,26 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+  if (key === 'codexAppSteerFields') return codexAppSteerFields;
+  if (key === 'isProviderRecoveryCli') return isProviderRecoveryCli;
+  // R7 #5/#4: eligibility's capability guard and the running-owner attach
+  // preserve branch erase module imports/bindings under source slicing; wire the
+  // real pure capability predicate and registry armed check.
+  if (key === 'hasStructuredBridgeTurnTerminal') return hasStructuredBridgeTurnTerminal;
+  if (key === 'ordinaryTurnRecoveryArmed') return ordinaryTurnRecoveryArmed;
+  if (key === 'sessionCardSandboxMode') return sessionCardSandboxMode;
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text is delivered standalone. Source-sliced delivery harnesses use
+  // minimal ds fixtures without commentary state; no-op the helper here (the
+  // real removal is covered through the full handler in recall-frozen-cards).
+  if (key === 'discardPublicCommentaryText') return () => false;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
   if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
+  if (key === 'isOrdinaryImExecutionConsumed') return isOrdinaryImExecutionConsumed;
   if (typeof key === 'string' && [
     'ownsCodexAppSettlementActivation',
     'matchCodexAppSettlementActivationToken',
@@ -165,6 +246,17 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
   if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
+  if (key === 'blocksAdoptRestart') return blocksAdoptRestart;
+  if (key === 'isExternalTerminalAdoptSession') return isExternalTerminalAdoptSession;
+  if (key === 'isRestartableSharedClient') return isRestartableSharedClient;
+  if (key === 'isRemoteBackendSession') return isRemoteBackendSession;
+  if (key === 'isPreRestartExit' || key === 'noteWorkerRestartEpisode') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
+  if (key === 'traexHomeFromSpawn') return traexHomeFromSpawn;
+  if (key === 'isAdoptedActiveSession' || key === 'isTraexActiveSession') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   // PR #4740: sessionAgentConfig/latestPinEffortForRespawn call the Qoder
   // intent resolver; sliced worker-pool functions lose the import, so provide
   // the real binding for harness scopes (terminal-effort-writeback cold launch).
@@ -176,8 +268,18 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'resolveNextForkLaunchFacts') return resolveNextForkLaunchFacts;
   if (key === 'cliModelMayKeepReasoningEffort') return cliModelMayKeepReasoningEffort;
   if (key === 'config') return { terminalEffortWriteback: false, session: { dataDir: getHarnessDataDir() } };
+  // finalOnly 发送前守卫被 deliverFinalOutput / output-control 切片引用；源切片
+  // 抹掉模块导入，接真实绑定。夹具 dataDir 为空（无 superagent.sqlite）且普通
+  // turnId 不带 sa-relay 前缀时立即放行，不改变既有夹具行为。
+  if (key === 'checkFinalOnlyRouterDelivery') return checkFinalOnlyRouterDelivery;
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
+  // #5563: the plugin_result_delivery slice computes host readProtection via
+  // these policy helpers; source slicing erases the module import, so wire the
+  // real bindings instead of falling back to globalThis (undefined call hung
+  // the upload-intervention harness until its timeout).
+  if (key === 'protectedResultEgressPolicy') return protectedResultEgressPolicy;
+  if (key === 'protectedResultReadPolicy') return protectedResultReadPolicy;
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;
@@ -203,6 +305,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // worker-pool.ts); sliced requestSessionRestart references it, so the AST
   // closure needs a fresh per-scope Map instead of a globalThis miss.
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
+  // Confirmed-home restart receipts use the same per-attempt lifecycle.
+  if (key === 'pendingRestartTraeHome') return scope.pendingRestartTraeHome ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // Qoder startup-mode durability is a session-store side effect of the real
   // fork/restart closures; sliced harnesses exercise admission/contract
@@ -228,12 +332,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.
   if (key === 'noteDirectInputSubmission') return () => false;
+  if (key === 'noteNextStepDirectSubmit') return noteNextStepDirectSubmit;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
   if (key === 'cliAutoTitlePoller') return scope[key] ??= { trigger: () => {}, dispose: () => {} };
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
     'guardRecoveredImOutput', 'recoveryOutputId', 'recoveryTurnIsCurrent',
-    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
+    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'workerCommitKey', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
     'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',
@@ -243,14 +348,18 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
-    'canSafelyReplaceIdleWorker',
+    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
     // module-local lifecycle clearer; sliced legacy handlers erase the module
     // scope, so resolve the real extracted function (its dashboardEventBus
     // publish is best-effort wrapped and resolves through the same proxy).
-    'clearQoderLiveMetadata'].includes(key)) {
+    'clearQoderLiveMetadata',
+    // PR #5766: admission watermark is recorded at the physical send boundary;
+    // sliced send closures reference these locals, so resolve the real slices.
+    'deliveryAttemptCliSupported', 'noteDispatchedDeliveryAttempt', 'sessionCliId',
+    'antigravityStructuredTerminalAvailable'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];
@@ -297,7 +406,7 @@ export function getWorkerPoolSourceFile(): ts.SourceFile {
   return workerPoolSourceFile;
 }
 
-function createPoolScopeProxy(scope: Record<string, any>): Proxy<Record<string, any>> {
+function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
   return new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => resolvePoolDependency(target, key),

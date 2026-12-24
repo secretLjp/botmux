@@ -383,9 +383,7 @@ function gatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   };
 }
 
-/** The `botmux` MCP server definition, identical to the one `ensureClaudeEntry`
- *  writes into the CLI config file. Callers building a strict `--mcp-config`
- *  payload use it so the gateway survives when no other config is loaded. */
+/** Claude 会话参数和同族 CLI 的全局配置共用同一份网关定义。 */
 export function botmuxGatewayServerConfig(entry: GatewayEntry = defaultGatewayEntry()): Record<string, unknown> {
   return gatewayJsonValue(entry);
 }
@@ -417,6 +415,21 @@ function atomcodeGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> 
       [MCP_GATEWAY_OWNER_ENV]: '1',
     },
     timeout_ms: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
+  };
+}
+
+function onlyloopsGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+  return {
+    args: entry.args,
+    command: entry.command,
+    disabled: false,
+    env: {
+      // OnlyLoops stdio MCP children inherit the owning CLI process env.
+      // Keep forwarded session/socket keys unset here so standalone runs stay clean
+      // while managed Botmux sessions inherit the live gateway env automatically.
+      [MCP_GATEWAY_OWNER_ENV]: '1',
+    },
+    timeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
   };
 }
 
@@ -656,6 +669,18 @@ function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
   }
 }
 
+function ensureOnlyLoopsEntry(path: string, entry: GatewayEntry): boolean {
+  const desired = onlyloopsGatewayJsonValue(entry);
+  const precheck = readJsonConfigSnapshot(path, true);
+  if (precheck.raw !== undefined) {
+    const servers = managedJsonServers(precheck.data);
+    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
+  return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
+}
+
 function qoderGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   return {
     command: entry.command,
@@ -805,6 +830,15 @@ function isOwnedJsonEntry(value: unknown): boolean {
     && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1';
 }
 
+/** 仅移除带安装标记的旧网关，保留用户同名 server 和其他配置。 */
+export function removeOwnedClaudeGateway(servers: unknown): boolean {
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+  const entries = servers as Record<string, unknown>;
+  if (!isOwnedJsonEntry(entries.botmux)) return false;
+  delete entries.botmux;
+  return true;
+}
+
 function isOwnedEnabledJsonEntry(value: unknown): boolean {
   return isOwnedJsonEntry(value) && (value as Record<string, unknown>).disabled !== true;
 }
@@ -823,6 +857,7 @@ export function ensureGatewayEntry(
 ): GatewayEntryReport {
   const spec = adapter.mcpGateway;
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
+  if (spec.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
   const path = configPath(spec);
   try {
     let changed: boolean;
@@ -841,6 +876,9 @@ export function ensureGatewayEntry(
         break;
       case 'qoder-json':
         changed = ensureQoderEntry(path, entry);
+        break;
+      case 'onlyloops-json':
+        changed = ensureOnlyLoopsEntry(path, entry);
         break;
       default: {
         const _exhaustive: never = spec.format;
@@ -863,6 +901,7 @@ export function inspectGatewayEntry(
 ): GatewayEntryReport {
   const spec = adapter.mcpGateway;
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
+  if (spec.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
   const path = configPath(spec);
   try {
     let configured: boolean;
@@ -879,7 +918,8 @@ export function inspectGatewayEntry(
           && isOwnedJsonEntry((servers as Record<string, unknown>).botmux);
         break;
       }
-      case 'antigravity-json': {
+      case 'antigravity-json':
+      case 'onlyloops-json': {
         const snap = readJsonConfigSnapshot(path, true);
         if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
         const servers = managedJsonServers(snap.data);
@@ -1140,4 +1180,24 @@ export function ensureQoderGatewayForAcpSession(
 ): GatewayEntryReport | undefined {
   if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
   return ensureQoderGatewayForEnv(adapter, env, entry);
+}
+
+/**
+ * Build the stdio ACP `mcpServers` entry for Botmux's live session MCP Gateway
+ * when the worker froze a gateway host for this session (`BOTMUX_MCP_GATEWAY_REQUIRED=1`).
+ */
+export function resolveFrozenAcpGatewayServer(env: NodeJS.ProcessEnv): {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+} | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  const entry = frozenAcpGatewayEntry(env);
+  return {
+    name: 'botmux',
+    command: entry.command,
+    args: [...entry.args],
+    env: [{ name: MCP_GATEWAY_OWNER_ENV, value: '1' }],
+  };
 }

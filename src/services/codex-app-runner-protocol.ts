@@ -14,6 +14,7 @@ export interface CodexAppRunnerInput {
    * an already-active Codex App turn. Missing/false ⇒ forced serial (start its
    * own turn only when the runner is idle). */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
 }
 
 export interface CodexAppFinalMarker {
@@ -65,8 +66,15 @@ export type CodexAppLifecycleEvent =
     queueLength: number;
   })
   | (CodexAppLifecycleBase & {
-    kind: 'turn_started' | 'steer_attempt' | 'steer_accepted';
+    kind: 'turn_started' | 'steer_attempt';
     appTurnId: string;
+  })
+  | (CodexAppLifecycleBase & {
+    kind: 'steer_accepted';
+    appTurnId: string;
+    /** Batch member acknowledgement for card projection only: never emit the
+     * ordinary per-turn chat acknowledgement for this marker. */
+    deliveryOnly?: true;
   })
   | (CodexAppLifecycleBase & {
     kind: 'steer_rejected_fallback';
@@ -117,7 +125,7 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
   if (!isRecord(value) || value.type !== 'message' || typeof value.content !== 'string') {
     return undefined;
   }
-  const allowedKeys = new Set(['type', 'content', 'codexAppInput', 'replyTurnId', 'codexAppSteerable']);
+  const allowedKeys = new Set(['type', 'content', 'codexAppInput', 'replyTurnId', 'codexAppSteerable', 'codexAppReceiveSteer']);
   if (Object.keys(value).some(key => !allowedKeys.has(key))) return undefined;
   if (value.replyTurnId !== undefined && optionalLifecycleId(value.replyTurnId) === undefined) {
     return undefined;
@@ -125,7 +133,9 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
   // Explicit positive only: the wire carries `true` or omits the field. Any
   // other value is a malformed control line and rejects the whole input rather
   // than silently downgrading a steer authorization.
-  if (value.codexAppSteerable !== undefined && value.codexAppSteerable !== true) {
+  if ((value.codexAppSteerable !== undefined && value.codexAppSteerable !== true)
+    || (value.codexAppReceiveSteer !== undefined && value.codexAppReceiveSteer !== true)
+    || (value.codexAppSteerable === true && value.codexAppReceiveSteer === true)) {
     return undefined;
   }
   if (value.codexAppInput !== undefined && !isCodexAppTurnInput(value.codexAppInput)) {
@@ -143,6 +153,7 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(value.codexAppSteerable === true ? { codexAppSteerable: true } : {}),
+    ...(value.codexAppReceiveSteer === true ? { codexAppReceiveSteer: true } : {}),
   };
 }
 
@@ -172,6 +183,7 @@ export function normalizeCodexAppLifecycleEvent(payload: unknown): CodexAppLifec
     'replyTurnId',
     'operation',
     'category',
+    'deliveryOnly',
   ]);
   if (Object.keys(payload).some(key => !allowedKeys.has(key))) return undefined;
   if (typeof payload.atMs !== 'number' || !Number.isFinite(payload.atMs) || payload.atMs < 0) {
@@ -186,12 +198,15 @@ export function normalizeCodexAppLifecycleEvent(payload: unknown): CodexAppLifec
   if (payload.replyTurnId !== undefined && optionalLifecycleId(payload.replyTurnId) === undefined) {
     return undefined;
   }
+  if ((payload.deliveryOnly !== undefined && payload.deliveryOnly !== true)
+    || (payload.deliveryOnly !== undefined && payload.kind !== 'steer_accepted')) return undefined;
 
   const base = {
     atMs: payload.atMs,
     ...(typeof payload.queueLength === 'number' ? { queueLength: payload.queueLength } : {}),
     ...(typeof payload.appTurnId === 'string' ? { appTurnId: payload.appTurnId } : {}),
     ...(typeof payload.replyTurnId === 'string' ? { replyTurnId: payload.replyTurnId } : {}),
+    ...(payload.deliveryOnly === true ? { deliveryOnly: true as const } : {}),
   };
   const appTurnId = optionalLifecycleId(payload.appTurnId);
 

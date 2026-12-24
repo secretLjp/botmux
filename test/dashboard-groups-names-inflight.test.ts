@@ -14,8 +14,10 @@
  * 发请求？那是我推理出来的，不是实测。所以这里直接数 fetch 次数。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 
 const NAMES_URL = '/api/groups?view=names';
+const FORCED_NAMES_URL = '/api/groups?view=names&refresh=1';
 const FULL_URL = '/api/groups';
 
 function payload() {
@@ -50,7 +52,7 @@ let urls: string[] = [];
 
 beforeEach(() => {
   urls = [];
-  vi.resetModules();
+  __testOnly_resetGroupsSnapshotCache();
   vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
     urls.push(String(url));
     // 真实网络有延迟：并发窗口必须张开，否则「第二个调用命中 in-flight」这件事
@@ -61,6 +63,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __testOnly_resetGroupsSnapshotCache();
   vi.unstubAllGlobals();
 });
 
@@ -71,6 +74,35 @@ describe('启动链只发一次请求（app.tsx 的 Promise.all 并发形态）'
     await api.fetchGroupsNamesSnapshot();
     // 若这条不是 1，说明 stub 没接上或缓存语义已变 —— 下面的断言就不可信
     expect(urls).toEqual([NAMES_URL]);
+  });
+
+  it('强制 names 刷新绕过 3s 缓存并传递 refresh=1', async () => {
+    const api = await import('../src/dashboard/web/groups-api.js');
+    await api.fetchGroupsNamesSnapshot();
+    await api.fetchGroupsNamesSnapshot({ force: true });
+    expect(urls).toEqual([NAMES_URL, FORCED_NAMES_URL]);
+  });
+
+  it('只有最新开始的强制 names 成功响应可以更新共享缓存', async () => {
+    const older = deferred<Response>();
+    const newer = deferred<Response>();
+    let forcedCount = 0;
+    vi.stubGlobal('fetch', vi.fn((url: unknown) => {
+      expect(String(url)).toBe(FORCED_NAMES_URL);
+      forcedCount += 1;
+      return forcedCount === 1 ? older.promise : newer.promise;
+    }));
+    const api = await import('../src/dashboard/web/groups-api.js');
+    const requestA = api.fetchGroupsNamesSnapshot({ force: true });
+    const requestB = api.fetchGroupsNamesSnapshot({ force: true });
+    const newerSnapshot = { chats: [{ chatId: 'oc_a', name: 'newer' }], bots: [] };
+    newer.resolve(jsonResponse(newerSnapshot));
+    await expect(requestB).resolves.toEqual(newerSnapshot);
+    older.resolve(jsonResponse({ chats: [{ chatId: 'oc_a', name: 'older' }], bots: [] }));
+    await requestA;
+
+    await expect(api.fetchGroupsNamesSnapshot()).resolves.toEqual(newerSnapshot);
+    expect(forcedCount).toBe(2);
   });
 
   it('两个并发的 names 调用共享 in-flight，只发一次 names、零 full', async () => {
@@ -133,7 +165,7 @@ describe('完整群组快照共享缓存顺序', () => {
     const requests: string[] = [];
     let forcedCount = 0;
 
-    vi.resetModules();
+    __testOnly_resetGroupsSnapshotCache();
     vi.stubGlobal('fetch', vi.fn((url: unknown) => {
       const requestUrl = String(url);
       requests.push(requestUrl);

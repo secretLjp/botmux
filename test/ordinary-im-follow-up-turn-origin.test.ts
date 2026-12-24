@@ -22,7 +22,7 @@ import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { logger } from '../src/utils/logger.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -163,7 +163,7 @@ function startScenario() {
   const boot = async () => {
     await scope.run(binding, () => toDaemon({ type: 'ready', port: 0, token: 'token' }));
     await scope.run(binding, () => toDaemon({ type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
-      cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) }));
+      cliPid: process.pid, cliProcStart: readAttestedProcessStartIdentity(process.pid) }));
     await scope.run(binding, () => toDaemon({ type: 'prompt_ready' }));
   };
   // The relay swaps its launcher pid for the real CLI pid and re-announces the
@@ -216,6 +216,43 @@ describe('ordinary IM follow-up turn origin', () => {
     expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: FOLLOW_UP, callerOpenId: 'ou_follow_up_sender' });
     // The worker's commit ACK for the follow-up settles the tracked delivery.
     expect(workerPool.hasPendingOrdinaryImDelivery(s.ds)).toBe(false);
+  });
+
+  it('ACKs an exact managed origin only after applying it and rejects a stale worker generation', async () => {
+    const s = scenario = startScenario();
+    const ackObservations: Array<{ message: any; liveOrigin: unknown }> = [];
+    s.worker.send = vi.fn((message: any) => {
+      if (message.type === 'managed_turn_origin_applied') {
+        ackObservations.push({ message, liveOrigin: structuredClone(s.ds.managedTurnOrigin) });
+      }
+      s.toWorker.push(message);
+      return true;
+    });
+    s.scope.enterTurn(OPENING);
+    await s.scope.run(s.binding, () => s.toDaemon({
+      type: 'managed_turn_origin', sessionId: SESSION, requestId: 'origin-applied', workerGeneration: 1,
+      capability: 'capability-acked', turnId: OPENING, trustedCaller: caller('ou_opening_sender'),
+    }));
+    expect(ackObservations).toHaveLength(1);
+    expect(ackObservations[0]).toEqual({
+      message: {
+        type: 'managed_turn_origin_applied', sessionId: SESSION, requestId: 'origin-applied', workerGeneration: 1,
+        turnId: OPENING, capability: 'capability-acked', ok: true,
+      },
+      liveOrigin: expect.objectContaining({ turnId: OPENING, capability: 'capability-acked' }),
+    });
+    expect(admitSessionCommand('managed_turn_origin_applied', undefined, s.binding.runtime)).toEqual({ allowed: true });
+
+    await s.scope.run(s.binding, () => s.toDaemon({
+      type: 'managed_turn_origin', sessionId: SESSION, requestId: 'origin-stale', workerGeneration: 2,
+      capability: 'capability-stale', turnId: OPENING, trustedCaller: caller('ou_opening_sender'),
+    }));
+    expect(ackObservations).toHaveLength(2);
+    expect(ackObservations[1].message).toMatchObject({
+      requestId: 'origin-stale', workerGeneration: 2, turnId: OPENING,
+      capability: 'capability-stale', ok: false, error: 'stale_worker_generation',
+    });
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: OPENING, capability: 'capability-acked' });
   });
 
   it.each([false, true])(
@@ -298,7 +335,7 @@ describe('ordinary IM follow-up turn origin', () => {
     }
     await publication;
 
-    const peer = { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! };
+    const peer = { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! };
     const actor = await resolveDaemonCurrentActor({
       sessionId: SESSION, peer, findSession: id => id === SESSION ? s.ds : undefined,
       resolveIdentity: async (_appId, openId) => ({ openId, type: 'user', email: `${openId}@example.test` }) as any,

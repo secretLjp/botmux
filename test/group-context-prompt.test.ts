@@ -22,7 +22,7 @@ describe('group background input lookup', () => {
 
   it('binds frozen context without claiming the model received it', async () => {
     await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
-    writePreparedGroupContext({ ...input, createdAt: Date.now(), body: '<shared_group_context>source</shared_group_context>', includedSeqs: [4], throughSeq: 9, incomplete: true }, dataDir);
+    writePreparedGroupContext({ ...input, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body: '<shared_group_context>source</shared_group_context>', includedSeqs: [], throughSeq: 0, incomplete: true }, dataDir);
     const result = groupContextForPrompt(input, dataDir);
     expect(result?.body).toContain('source');
     expect(readGroupContextDeliveryBinding('cli_a', 'oc_room', 'om_now', dataDir)).toEqual(input);
@@ -31,7 +31,7 @@ describe('group background input lookup', () => {
 
   it('never borrows another app’s prepared messages and reports the gap', async () => {
     await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
-    writePreparedGroupContext({ ...input, createdAt: Date.now(), body: 'APP A PRIVATE OBSERVATION', includedSeqs: [4], throughSeq: 4, incomplete: false }, dataDir);
+    writePreparedGroupContext({ ...input, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body: 'APP A PRIVATE OBSERVATION', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
     const result = groupContextForPrompt({ ...input, appId: 'cli_b' }, dataDir);
     expect(result?.body).not.toContain('APP A PRIVATE OBSERVATION');
     expect(result?.incomplete).toBe(true);

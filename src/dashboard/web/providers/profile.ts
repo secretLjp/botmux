@@ -22,6 +22,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
+    ...(caps.provider === 'lark' ? ['overview' as const] : []),
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
     ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
@@ -78,16 +79,22 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   hideClosedCardResumeCommand: ['botDefaults.hideClosedCardResumeCommand'],
   goalStatusCard: ['botDefaults.goalStatusCard'],
   cotEnabled: ['botDefaults.cotEnabled', 'botDefaults.replyCardTools'],
+  cotShowThinking: ['botDefaults.cotShowThinking'],
   replyCardShowTools: ['botDefaults.replyCardShowTools'],
   replyCardNativeCot: ['botDefaults.cotEnabled'],
   pinStreamingCard: ['botDefaults.pinStreamingCard'],
   replyFooterEnabled: ['botDefaults.replyFooterEnabled'],
   replyFooterBrand: ['botDefaults.replyFooterBrand'],
+  replyFooterConsole: ['botDefaults.replyFooterConsole'],
   replyFooterModel: ['botDefaults.replyFooterModel'],
   replyFooterEffortSource: ['botDefaults.replyFooterEffortSource'],
   replyFooterUsage: ['botDefaults.replyFooterUsage'],
+  replyFooterTokens: ['botDefaults.replyFooterTokens'],
+  replyFooterTemplate: ['botDefaults.replyFooterTemplate'],
   replyFooterRecipients: ['botDefaults.replyFooterRecipients'],
+  replyFooterSession: ['botDefaults.replyFooterSession'],
   replyFooterVoice: ['botDefaults.replyFooterVoice'],
+  replyFooterCompact: ['botDefaults.replyFooterCompact'],
   showReplyTiming: ['botDefaults.footerTiming'],
   usageDisplay: ['botDefaults.usageDisplay'],
   writableTerminalLinkInCard: ['botDefaults.writableLink'],
@@ -184,7 +191,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
       supportedButtons: caps.cardButtons,
     },
     backend: {
-      supportedValues: caps.backendExtended ? undefined : ['pty', 'tmux'] as const,
+      supportedValues: caps.backendExtended ? undefined : ['tmux', 'hc'] as const,
     },
   };
 }

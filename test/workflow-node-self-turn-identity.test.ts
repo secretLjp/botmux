@@ -15,7 +15,7 @@ let tempDir: string;
 vi.mock('../src/config.js', () => ({
   config: {
     session: { get dataDir() { return tempDir; } },
-    daemon: { backendType: 'pty', workingDir: '~', workingDirs: ['~'] },
+    daemon: { backendType: 'tmux', workingDir: '~', workingDirs: ['~'] },
   },
 }));
 
@@ -23,16 +23,12 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
-const order = vi.hoisted(() => [] as string[]);
-const wp = vi.hoisted(() => ({
+vi.mock('../src/core/worker-pool.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/core/worker-pool.js')>()),
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn((_ds: unknown, _prompt: unknown, turnId: unknown) => { order.push(`fork:${String(typeof turnId === 'object' ? (turnId as any).turnId : turnId)}`); }),
   sendWorkerInput: vi.fn((_ds: unknown, _payload: unknown, turnId: unknown) => { order.push(`send:${String(turnId)}`); return true; }),
-}));
-
-vi.mock('../src/core/worker-pool.js', () => ({
-  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
-  forkWorker: wp.forkWorker,
-  sendWorkerInput: wp.sendWorkerInput,
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
   withActiveSessionKeyLock: vi.fn(async (_map: Map<string, any>, _key: string, action: () => any) => action()),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, key: string, ds: any) => {
@@ -70,6 +66,10 @@ vi.mock('../src/core/session-activity.js', () => ({
 import { deliverWorkflowNodeTurn } from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
+import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
+
+const order: string[] = [];
+const wp = { forkWorker: vi.mocked(forkWorker), sendWorkerInput: vi.mocked(sendWorkerInput) };
 
 const MARKER = {
   runId: 'r', nodeId: 'write', attemptId: 'write#001/attempts/001', handoffMessageId: 'om_handoff',

@@ -19,7 +19,7 @@
 
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 
-export type CliStartupBlockerKind = 'folder_trust' | 'login' | 'update' | 'terms' | 'api_key' | 'permission_mode';
+export type CliStartupBlockerKind = 'folder_trust' | 'folder_restricted' | 'login' | 'update' | 'terms' | 'api_key' | 'permission_mode';
 
 export interface CliStartupBlocker {
   kind: CliStartupBlockerKind;
@@ -32,6 +32,9 @@ export interface CliStartupBlocker {
 interface StartupBlockerRule {
   rule: string;
   kind: CliStartupBlockerKind;
+  /** Rules with identical wording must be disambiguated by the actual CLI.
+   *  When present, a missing or different cliId skips the rule. */
+  cliIds?: readonly string[];
   /** Every pattern must match somewhere on the screen. */
   all: readonly RegExp[];
   /** Pattern whose line is followed by the folder path, when shown. */
@@ -45,6 +48,15 @@ function dialogLine(text: string): RegExp {
   // `[ \t]`, never `\s`: the prefix must not run across a line break.
   return new RegExp(String.raw`^[ \t│┃]*(?:[❯›●○◉][ \t]*)?(?:\d+[.)][ \t]*)?` + text, 'm');
 }
+
+/**
+ * The "Opening will not change saved trust." assurance line. Word gaps are
+ * `\s+` (not single spaces) because narrow terminals wrap the sentence:
+ * measured on codex 0.177.4 at 80 columns the break is before "trust.", at
+ * 40 columns after "Opening". A literal-space match silently failed both the
+ * send-authorisation and the blocker card on common narrow viewports.
+ */
+const CODEX_RESTRICTED_TRUST_ASSURANCE = /Opening\s+will\s+not\s+change\s+saved\s+trust\./;
 
 const RULES: readonly StartupBlockerRule[] = [
   {
@@ -65,17 +77,21 @@ const RULES: readonly StartupBlockerRule[] = [
     folderAfter: /Do you trust the contents of this directory\?/,
   },
   {
-    // Claude Code 2.1.x / Seed / Genius (wording in the 2.1.310 binary). The
-    // worker's TRUST_DIALOG_PATTERN normally accepts it within a second; this
-    // only reports one that is still up at the first-prompt timeout.
+    // Claude Code and its Claude-family forks (Seed / Genius / Relay, all built
+    // via createClaudeFamilyAdapter). Newer builds use "Trust this folder?"
+    // (including the session-only $HOME form) instead of "Quick safety check".
+    // Antigravity shares the newer wording, so rule order is not an identity
+    // signal: cliIds (and a missing-id refusal) keeps both attributions exact.
     rule: 'claude-folder-trust',
     kind: 'folder_trust',
-    all: [/Quick safety check: Is this a project you created or one you trust\?/, dialogLine('Yes, I trust this folder')],
+    cliIds: ['claude-code', 'seed', 'genius', 'relay'],
+    all: [/(?:Quick safety check: Is this a project you created or one you trust\?|Trust this folder\?)/, dialogLine('Yes, I trust this folder')],
   },
   {
     // Antigravity agy 1.4.6 (binary strings).
     rule: 'antigravity-folder-trust',
     kind: 'folder_trust',
+    cliIds: ['antigravity'],
     all: [/Trust this folder\?/, dialogLine('Yes, I trust this folder')],
   },
   {
@@ -90,6 +106,19 @@ const RULES: readonly StartupBlockerRule[] = [
     rule: 'codex-family-folder-trust',
     kind: 'folder_trust',
     all: [/Do you trust the contents of this directory\?/, dialogLine('(?:Yes, continue|Trust and continue)')],
+  },
+  {
+    // Codex ≥0.177 when the active config explicitly denies the cwd/git root
+    // (the cwd-trust override is withheld). The default row opens the folder
+    // RESTRICTED and never changes saved trust; the worker auto-presses it. This
+    // rule is only the backstop card if that deferred Enter is ever dropped.
+    rule: 'codex-folder-access-restricted',
+    kind: 'folder_restricted',
+    all: [
+      /^[ \t]*Folder access[ \t]*$/m,
+      dialogLine(String.raw`Open restricted`),
+      CODEX_RESTRICTED_TRUST_ASSURANCE,
+    ],
   },
   {
     // Pi 1.3.0, only when the project carries its own .pi config (binary strings).
@@ -210,18 +239,76 @@ function folderAfter(screen: string, anchor: RegExp): string | undefined {
   return undefined;
 }
 
-export function detectCliStartupBlocker(rawScreen: string): CliStartupBlocker | null {
+export function detectCliStartupBlocker(rawScreen: string, cliId?: string): CliStartupBlocker | null {
   // The default tmux backend captures with `capture-pane -e`: every line can
   // open with SGR colour codes, which would break the line-start anchors and
   // can split a phrase. Rules see the rendered text only.
   const screen = stripAnsiScreenText(rawScreen ?? '');
   if (!screen) return null;
   for (const rule of RULES) {
+    if (rule.cliIds && (!cliId || !rule.cliIds.includes(cliId))) continue;
     if (!rule.all.every(pattern => pattern.test(screen))) continue;
     const folder = rule.folderAfter ? folderAfter(screen, rule.folderAfter) : undefined;
     return { kind: rule.kind, rule: rule.rule, ...(folder ? { folder } : {}) };
   }
   return null;
+}
+
+/**
+ * Codex ≥0.177 "Folder access" gate shown when the active config has an
+ * explicit `trust_level = "untrusted"` for the exact cwd or its git root
+ * (captured on standalone codex 0.177.4; the same screen is reachable from
+ * the PR's denial guard, which deliberately does not inject a trusted `-c`).
+ *
+ * Its highlighted default row is `1. Open restricted`, and the screen states
+ * "Opening will not change saved trust." Enter therefore opens the folder with
+ * project config/hooks/exec policies disabled WITHOUT granting trust — the safe
+ * opposite of the older "Trust and continue" dialog, whose Enter persists a
+ * grant. Botmux auto-selects this default so an explicit denial still yields a
+ * working restricted session instead of stranding the first turn on a modal
+ * that no detector recognised.
+ *
+ * Deliberately keyed on both the title and the unique option line: the older
+ * codex-family trust dialog also carries a "Folder access" title (see the
+ * traex-0.213 fixture) but offers "Yes, continue", not "Open restricted".
+ */
+const CODEX_RESTRICTED_GATE_OPTION = dialogLine(String.raw`Open restricted`);
+
+/** The gate's anchored option row alone (any list position / highlight). The
+ * PTY stream can split a frame across chunks, so the live auto-accept uses
+ * this only as a coarse arming trigger; the actual Enter is authorised later by
+ * {@link codexRestrictedGateReadyToConfirm} on the authoritative viewport. */
+export function codexRestrictedGateOptionPresent(rawScreen: string): boolean {
+  return CODEX_RESTRICTED_GATE_OPTION.test(stripAnsiScreenText(rawScreen ?? ''));
+}
+
+export function isCodexRestrictedFolderGateScreen(rawScreen: string): boolean {
+  const screen = stripAnsiScreenText(rawScreen ?? '');
+  if (!screen) return false;
+  return /^[ \t]*Folder access[ \t]*$/m.test(screen)
+    && CODEX_RESTRICTED_GATE_OPTION.test(screen);
+}
+
+/** The highlighted default row of the real gate: a selection marker followed
+ * by option `1. Open restricted`. Matching an unhighlighted `2. Open
+ * restricted` is unsafe — Enter would confirm whichever row IS highlighted
+ * (e.g. `1. Trust and continue`) and grant trust. */
+const CODEX_RESTRICTED_DEFAULT_ROW = /^[ \t│┃]*[❯›●○◉][ \t]*1[.)][ \t]*Open restricted\b/m;
+
+/**
+ * Send-time authorisation for the deferred Enter: the authoritative viewport
+ * must still show the complete restricted gate with "Open restricted" as the
+ * highlighted default and the "does not change saved trust" assurance. This is
+ * re-checked immediately before the key is sent so a human who moved off the
+ * gate inside the 400 ms window (or a non-gate menu that merely quotes the
+ * label) never receives a stray Enter.
+ */
+export function codexRestrictedGateReadyToConfirm(rawScreen: string): boolean {
+  const screen = stripAnsiScreenText(rawScreen ?? '');
+  if (!screen) return false;
+  return /^[ \t]*Folder access[ \t]*$/m.test(screen)
+    && CODEX_RESTRICTED_DEFAULT_ROW.test(screen)
+    && CODEX_RESTRICTED_TRUST_ASSURANCE.test(screen);
 }
 
 /** Identity of a blocker for "notify once" bookkeeping. */

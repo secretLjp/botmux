@@ -37,7 +37,16 @@ export const DAEMON_ENV_KEYS = [
   // Platform-specific discovery belongs in the deployment layer.
   'BOTMUX_TERMINAL_ROUTE_HOST',
   'BOTMUX_TERMINAL_ROUTE_PORT',
+  'BOTMUX_DSH_WEB_URL',
+  'BOTMUX_DSH_WEB_API_URL',
+  'BOTMUX_DSH_WEB_TOKEN_FILE',
   'BOTMUX_DAEMON_IPC_BASE_PORT',
+  // Optional loopback port range for hosted lark-cli's per-invocation proxy.
+  // Non-secret and consumed in the session runner, so it must survive both the
+  // fleet lifecycle snapshot and the worker/pane transport. In particular, a
+  // session-origin restart must re-read an edited ~/.botmux/.env value and must
+  // clear a removed one rather than retaining the old daemon's port range.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_DASHBOARD_PUBLIC_READONLY',
   // Closed local companion control surface. The values are lifecycle settings:
   // start/restart flags override them in inherited env; ~/.botmux/.env keeps
@@ -153,6 +162,13 @@ export const DAEMON_ENV_KEYS = [
   // unwrapped. An unset key resolves to '' and runtimePluginSetting() treats
   // blank as off.
   'BOTMUX_RUNTIME_PLUGIN',
+  // Integrated hc (herdr-core) provisioning knobs (setup/ensure-hc.ts,
+  // setup/hc-prebuilt.ts). BOTMUX_HC_BIN is an exclusive absolute-path override
+  // and BOTMUX_HC_OFFLINE forbids runtime download; both are non-secret and
+  // consumed by the worker, so an edit in ~/.botmux/.env must survive a
+  // session-origin restart and a removed value must be cleared.
+  'BOTMUX_HC_BIN',
+  'BOTMUX_HC_OFFLINE',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

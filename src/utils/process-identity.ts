@@ -2,7 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
+import {
+  darwinReadLiveProcessBsdInfo,
+  darwinReadProcessLstart,
+  darwinReadProcessStartIdentity,
+  darwinReadUserExecutableImages,
+  formatDarwinProcessLstart,
+  readPosixSystemTimeZone,
+} from './darwin-libproc.js';
 import { isPrivateDarwinRuntimeDirectory, isPrivateDarwinRuntimeFile } from './darwin-runtime-directory.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
@@ -156,6 +163,118 @@ export function readProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  // The current process's birth instant cannot change, but legacy POSIX lstart
+  // is rendered in the host timezone. Cache native identities directly, and on
+  // Darwin cache only the kernel birth instant for rendering in the current zone.
+  const isSelf = pid === process.pid;
+  const platform = process.platform;
+  if (isSelf && selfStartIdentity?.pid === pid && selfStartIdentity.platform === platform) {
+    if (selfStartIdentity.platform === 'darwin') {
+      const timeZone = readPosixSystemTimeZone();
+      if (timeZone) {
+        try {
+          return formatDarwinProcessLstart(selfStartIdentity.startTvsec, timeZone);
+        } catch {
+          // An invalid host zone falls back to the original ps/libproc path.
+        }
+      }
+    } else {
+      return selfStartIdentity.value;
+    }
+  }
+  if (!isSelf && platform === 'darwin') return readOtherDarwinProcessStartIdentity(pid, timeoutMs);
+  const value = readProcessStartIdentityUncached(pid, timeoutMs);
+  // Only successful reads are cached so a transient failure is retried next time.
+  // Never pin a legacy local-time rendering without a canonical birth instant.
+  if (isSelf && value && platform === 'darwin') {
+    let kernelStart: string | undefined;
+    try {
+      kernelStart = darwinReadProcessStartIdentity(pid);
+    } catch {
+      // A successful ps read still stands when canonical birth data is unavailable.
+    }
+    const seconds = kernelStart ? /^(\d+)\.\d{6}$/.exec(kernelStart) : undefined;
+    if (seconds) selfStartIdentity = { pid, platform, startTvsec: BigInt(seconds[1]) };
+  } else if (isSelf && value && (platform === 'linux' || platform === 'win32')) {
+    selfStartIdentity = { pid, platform, value };
+  }
+  return value;
+}
+
+let selfStartIdentity: {
+  pid: number;
+  platform: 'darwin';
+  startTvsec: bigint;
+} | {
+  pid: number;
+  platform: 'linux' | 'win32';
+  value: string;
+} | undefined;
+
+/** Test isolation hook: forget every cached process start identity. */
+export function _resetSelfStartIdentityCacheForTest(): void {
+  selfStartIdentity = undefined;
+  otherDarwinStartIdentities.clear();
+}
+
+const OTHER_DARWIN_START_IDENTITY_LIMIT = 256;
+const otherDarwinStartIdentities = new Map<number, { birth: string; timeZone: string; value: string }>();
+
+/** Microsecond kernel birth. In-process only: the Node bridge would spawn a
+ *  helper, which costs more than the ps this check is meant to avoid. */
+function readDarwinKernelBirthInProcess(pid: number): string | undefined {
+  try {
+    const info = darwinReadLiveProcessBsdInfo(pid, { allowNodeBridge: false });
+    return info ? `${info.startTvsec}.${info.startTvusec}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when a captured lstart rendering is exactly the kernel birth rendered
+ *  in the bracketed zone. Rejects an ABA zone toggle inside the ps window,
+ *  where the zone name matches on both sides but ps rendered in another zone. */
+function darwinRenderingMatchesBirth(value: string, birth: string, timeZone: string): boolean {
+  const dot = birth.indexOf('.');
+  if (dot <= 0) return false;
+  try {
+    return formatDarwinProcessLstart(BigInt(birth.slice(0, dot)), timeZone) === value;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pollers re-read the same live process every second, and ps is a synchronous
+ * spawn. Reuse the ps rendering while the kernel still reports the same
+ * microsecond birth for that PID; anything else (PID reuse, exit, zombie, no
+ * in-process libproc, changed host zone) takes the original ps/libproc path.
+ */
+function readOtherDarwinProcessStartIdentity(pid: number, timeoutMs: number): string | undefined {
+  const birth = readDarwinKernelBirthInProcess(pid);
+  const timeZone = birth ? readPosixSystemTimeZone() : undefined;
+  if (!birth || !timeZone) return readProcessStartIdentityUncached(pid, timeoutMs);
+  const cached = otherDarwinStartIdentities.get(pid);
+  if (cached?.birth === birth && cached.timeZone === timeZone) return cached.value;
+  otherDarwinStartIdentities.delete(pid);
+  const value = readProcessStartIdentityUncached(pid, timeoutMs);
+  // The PID may have been recycled, or the host zone switched (including an
+  // ABA toggle inside ps), while ps ran: keep only a rendering bracketed by
+  // the same kernel birth and zone and matching that zone's canonical format.
+  if (value
+    && readDarwinKernelBirthInProcess(pid) === birth
+    && readPosixSystemTimeZone() === timeZone
+    && darwinRenderingMatchesBirth(value, birth, timeZone)) {
+    if (otherDarwinStartIdentities.size >= OTHER_DARWIN_START_IDENTITY_LIMIT) otherDarwinStartIdentities.clear();
+    otherDarwinStartIdentities.set(pid, { birth, timeZone, value });
+  }
+  return value;
+}
+
+function readProcessStartIdentityUncached(
+  pid: number,
+  timeoutMs: number,
+): string | undefined {
   if (process.platform === 'linux') {
     try {
       return procStatStartTime(readFileSync(`/proc/${pid}/stat`, 'utf8'));
@@ -206,23 +325,30 @@ function readPosixProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  // Preserve the legacy ps rendering whenever it works. The Darwin fallback
+  // separately reproduces ps's scrubbed-TZ local-time contract.
   const ps = systemPsBin();
-  if (!ps) return undefined;
-  try {
-    const started = execFileSync(
-      ps,
-      ['-o', 'lstart=', '-p', String(pid)],
-      {
-        encoding: 'utf-8',
-        timeout: timeoutMs,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(timeZone ? { TZ: timeZone } : {}) },
-      },
-    ).trim();
-    return started || undefined;
-  } catch {
-    return undefined;
+  if (ps) {
+    try {
+      const started = execFileSync(
+        ps,
+        ['-o', 'lstart=', '-p', String(pid)],
+        {
+          encoding: 'utf-8',
+          timeout: timeoutMs,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(timeZone ? { TZ: timeZone } : {}) },
+        },
+      ).trim();
+      if (started) return started;
+    } catch {
+      // Fall through to Darwin libproc bridge when setuid /bin/ps fails (e.g. sandbox-exec EPERM).
+    }
   }
+  if (process.platform === 'darwin') {
+    return darwinReadProcessLstart(pid, timeZone, { allowNodeBridge: true });
+  }
+  return undefined;
 }
 
 function systemPsBin(): string | undefined {

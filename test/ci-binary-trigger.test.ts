@@ -193,8 +193,12 @@ describe('ci-binary-trigger path classification', () => {
     ['src/core/botmux-wrapper.ts', 'standalone-runtime-and-musl'],
     ['src/core/plugins/service-manager.ts', 'standalone-runtime-and-musl'],
     ['src/utils/pty.ts', 'native-loaders-and-embedded-assets'],
-    ['src/adapters/backend/pty-backend.ts', 'native-loaders-and-embedded-assets'],
-    ['src/cli/pty-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/adapters/backend/hc-backend.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/terminal-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/hc-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt-manifest.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-embedded-asset.ts', 'native-loaders-and-embedded-assets'],
     ['src/cli/screenshot-smoke.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/screenshot-renderer.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/darwin-libproc.ts', 'native-loaders-and-embedded-assets'],
@@ -1074,6 +1078,10 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(targetedEmptyStep?.run).toContain('0 allowlist files affected');
     expect(targetedTests?.run).toContain('--files-from "$RUNNER_TEMP/vitest-target-files.txt"');
     expect(unitShard?.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
+    // A fully migrated [] allowlist is successful in full/master mode too;
+    // match the positive flag itself rather than accepting '=false'.
+    expect(unitShard?.run).toMatch(/--passWithNoTests(?:=true)?(?:\s|$)/);
+    expect(unitShard?.run).not.toContain('--passWithNoTests=false');
     expect(docTests?.run).toBeTruthy();
     for (const docTest of DOCS_CONSISTENCY_TESTS) {
       expect(docTests!.run).toContain(docTest);
@@ -1176,7 +1184,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
 
     const bunShardIndexes = ci.jobs['bun-test-shards'].strategy?.matrix?.shard ?? [];
-    expect(bunShardIndexes).toEqual([1, 2, 3]);
+    expect(bunShardIndexes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
     // Docs-only PR skips every shard completely.
     for (const shard of bunShardIndexes) {
@@ -1303,14 +1311,27 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     },
   );
 
-  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with single allowlist Vitest shard', () => {
+  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with bounded shard timeouts', () => {
     expect(ci.jobs.build.name ?? 'build').toBe('build');
     expect(ci.jobs['test-ok']?.name).toBe('test');
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
-    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1]);
-    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(30);
-    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3]);
-    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
+    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2]);
+    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(10);
+    expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(20);
+    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(10);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeLessThanOrEqual(25);
+  });
+
+  it('keeps the test fan-out inside self-hosted and GitHub-hosted concurrency budgets', () => {
+    const vitestShards = ci.jobs.test.strategy?.matrix?.shard?.length ?? 0;
+    const bunShards = ci.jobs['bun-test-shards'].strategy?.matrix?.shard?.length ?? 0;
+    // Build + both test matrices start together on the self-hosted pool.
+    // Aggregators need all their shards and therefore replace, rather than add
+    // to, that peak. The two Linux binary jobs start only after build finishes;
+    // with both test matrices still running, hosted Linux peaks at this sum.
+    expect(1 + vitestShards + bunShards).toBeLessThanOrEqual(32);
+    expect(vitestShards + bunShards + 2).toBeLessThanOrEqual(20);
   });
 
   it('runs the standalone partition completeness checker as a required build step (R2 coverage gate)', () => {
@@ -1354,7 +1375,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'src/config/foo.ts',
       'src/utils/logger.ts',
       'src/core/worker-pool.ts',
-      'src/adapters/backend/pty-backend.ts',
+      'src/adapters/backend/hc-backend.ts',
       'src/adapters/backend/sandbox.ts',
       'src/index-daemon.ts',
       'src/standalone-entry.ts',
@@ -1616,7 +1637,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.bunPartitionTests).not.toContain('test/companion-types-only.test.ts');
   });
 
-  it('auto-falls back to full on high fan-out (>120 tests), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
+  it('auto-falls back to full on high fan-out (over the cap), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
     writeRel(root, 'src/dashboard/orphan.ts', 'export const orphan = 1;\n');
@@ -1663,8 +1684,14 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     );
     const graph = buildReverseDependencyGraph(ROOT);
     const dashRes = classifyVitestTestMode(['src/dashboard/web/bot-defaults-page.tsx'], { cwd: ROOT, graph });
-    expect(dashRes.vitestMode).toBe('targeted');
-    expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    if (allowlistSet.size === 0) {
+      expect(dashRes.vitestMode).toBe('targeted-empty');
+      expect(dashRes.vitestTargetFiles).toEqual([]);
+      expect(dashRes.bunPartitionTests.length).toBeGreaterThan(0);
+    } else {
+      expect(dashRes.vitestMode).toBe('targeted');
+      expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    }
     // Every Vitest target MUST be in test/vitest-only-allowlist.json; zero Bun-compatible tests duplicated.
     expect(dashRes.vitestTargetFiles.every((file) => allowlistSet.has(file))).toBe(true);
     // Every non-allowlist affected test and every core canary MUST land in bunPartitionTests.

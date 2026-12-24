@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
@@ -17,17 +18,24 @@ import { config } from '../src/config.js';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { forgetProvenIdentityContent, recallProvenIdentityContent, rememberProvenIdentityContent } from '../src/core/cli-identity.js';
+import { bumpCliAuthEpoch, readCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
 import { buildDocCommentTurnInput } from '../src/core/doc-comment-prompt.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations, rememberOwnerReadTurnDelegation, type OwnerReadTurnIdentity } from '../src/core/owner-read-delegation.js';
+import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { Client } from '@larksuiteoapi/node-sdk';
 import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import { __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { platformAuthorizationContinuation } from '../src/core/platform-authorization-continuation.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { t } from '../src/i18n/index.js';
 import * as schedulerModule from '../src/core/scheduler.js';
@@ -54,6 +62,7 @@ function markHeadless() {
   session.session.headless = { id: headlessId, source: 'cli' };
 }
 beforeEach(async () => {
+  platformAuthorizationContinuation.resetForTest();
   dir = mkdtempSync(join(tmpdir(), 'ipc-lark-tool-')); previousDataDir = config.session.dataDir; config.session.dataDir = dir;
   binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'tool-session', appId: 'cli_bound' });
   session = {
@@ -64,24 +73,41 @@ beforeEach(async () => {
     managedTurnOrigin: { turnId: 'om_turn', capability: 'cap', callerOpenId: 'ou_sender',
       preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] },
   };
+  // This fixture names the current process as its attested CLI root. Resolve
+  // that peer directly; the cross-process cases below restore the real scan.
+  useCurrentProcessPeerFixture();
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 'tool-session' ? session : undefined);
   vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret' } } as any);
   botToken.mockReset().mockResolvedValue('bound-bot-token');
   vi.spyOn(bots, 'getBotClient').mockReturnValue({ tokenManager: { getTenantAccessToken: botToken } } as unknown as Client);
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue({ openId: 'ou_sender', type: 'user' } as any);
   vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue('bound-user-token');
+  vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_auth_card');
+  vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
   setIpcAuthSecret('host-test-key');
   ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
 afterEach(async () => {
+  platformAuthorizationContinuation.close();
   clearLarkToolDelegations(dir, 'tool-session');
   await ipc?.close(); ipc = undefined; config.session.dataDir = previousDataDir;
+  __testOnly_resetUserAuthorizationCards();
   setIpcAuthSecret(null); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true });
 });
 async function request(mode: string, accessKey = binding.accessKey) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': accessKey },
     body: JSON.stringify({ mode }),
+  });
+}
+function useCurrentProcessPeerFixture() {
+  const procStart = readAttestedProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('current process start identity unavailable');
+  // Replace only the host-wide /proc socket-owner scan, which can exceed its
+  // 5s budget on a busy test host. The route still runs the real session,
+  // generation, turn lineage, delegation and post-await stability checks.
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+    ok: true, peer: { pid: process.pid, procStart },
   });
 }
 function useRunAsTurn(allowedUsers: string[]) {
@@ -98,6 +124,50 @@ function useRunAsTurn(allowedUsers: string[]) {
   return botConfig;
 }
 describe('session application identity route', () => {
+  it('returns hosted transport instead of an SDK-local tenant token', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: {
+      mode: 'hosted', platformUrl: 'https://platform.example', hostedBotId: 'hosted-bound', credentialRef: '/private/credential',
+    } } } as any);
+    const response = await request('bot');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, appId: 'cli_bound', mode: 'bot', hosted: true });
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it('forwards bound hosted API bytes while keeping transport credentials on the host', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } } } as any);
+    const forward = vi.fn().mockResolvedValue({ status: 201, data: Buffer.from('{"code":0,"data":{"message_id":"om_created"}}'),
+      headers: { 'content-type': 'application/json', 'x-tt-logid': 'fixture-log' } });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'POST', path: '/open-apis/im/v1/messages?receive_id_type=chat_id',
+        headers: { 'content-type': 'application/json' }, body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') } }),
+    });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.botResponse.status).toBe(201);
+    expect(Buffer.from(result.botResponse.body, 'base64').toString()).toContain('om_created');
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ method: 'POST',
+      url: 'https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id', data: Buffer.from('{"receive_id":"oc_chat"}') }));
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it.each(['withheld', 'disabled', 'closed'])('withholds hosted API results after the live session becomes %s during the request', async change => {
+    const cfg: any = { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } };
+    vi.mocked(bots.getBot).mockImplementation(() => ({ config: cfg }) as any);
+    const forward = vi.fn().mockImplementation(async () => {
+      if (change === 'withheld') cfg.assistantMode = true;
+      if (change === 'disabled') cfg.larkToolBinding = false;
+      if (change === 'closed') session.session.status = 'closed';
+      return { status: 200, data: Buffer.from('private-result'), headers: {} };
+    });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET', path: '/open-apis/im/v1/chats', headers: {}, body: '' } }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain('private-result');
+  });
   it.each([
     [{}, undefined, 200], [{ sandboxWithholdBotSecret: true }, true, 403], [{ assistantMode: true }, true, 403],
   ])('keeps loader-derived protected-result credentials separate from explicit withholding: %j', async (extra, expectedWithhold, botStatus) => {
@@ -223,6 +293,7 @@ describe('session application identity route', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('accepts a signed original peer through the trusted loopback proxy and binds it to the live turn', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     const cliRoot: ChildProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
       stdio: 'ignore',
     });
@@ -358,6 +429,7 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
   it('rechecks the delegated user token and reports missing authorization to the source task', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const response = await request('user');
@@ -365,6 +437,7 @@ describe('session application identity route', () => {
     expect(response.status).toBe(403);
   });
   it('refuses BOTMUX_AS in a delegated run, on the identity route and on the authorization requests', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     const post = (path: string, body: object) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${path}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey }, body: JSON.stringify(body),
@@ -378,28 +451,37 @@ describe('session application identity route', () => {
     }
   });
   it('authorizes the delegated human through the bound tool and retries with the target app token', async () => {
+    useCurrentProcessPeerFixture();
+    session.session.rootMessageId = 'om_root';
     await delegate();
-    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    // Keep late card polls from overwriting the next test's resolver.
+    let delegatedToken: string | null = null;
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async () => delegatedToken);
     expect(await (await request('user')).json()).toMatchObject({
       ok: false, error: expect.stringContaining('botmux auth request'),
     });
     const poll = vi.fn().mockImplementation(async () => {
-      vi.mocked(tokens.resolveUserToken).mockResolvedValue('target-app-grant');
-      return { status: 'ready', token: 'target-app-grant' };
+      delegatedToken = 'target-app-grant';
+      return { status: 'ready', token: delegatedToken };
     });
     vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
-      scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
+      flow: 'device_code', scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
     });
     const auth = (action: string, body: object) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${action}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify(body),
     });
     const grant = await (await auth('auth-request', { scopes: ['im:chat:read'] })).json();
-    expect(grant).toMatchObject({ ok: true, authUrl: expect.stringContaining('accounts.feishu.cn') });
+    expect(grant).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(typeof grant.requestId).toBe('string');
+    expect(grant.authUrl).toBeUndefined();
+    expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_bound', 'om_root',
+      expect.stringContaining('user_code=delegated'), 'interactive', true);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
       'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
+    expect(vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5]()).toBe(true);
     expect(await (await auth('auth-status', { requestId: grant.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-app-grant' });
     expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
@@ -673,6 +755,7 @@ describe('session application identity route', () => {
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'bound-user-token' });
   });
   it('authorizes the same app on macOS through the installed session entry', async () => {
+    session.session.rootMessageId = 'om_root';
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_sender', type: 'user', source: 'sender' } as any);
     const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'authorized-token' }));
@@ -851,7 +934,15 @@ describe('session application identity route', () => {
       expect(await response.text()).not.toContain('late-token');
     },
   );
-  it.skipIf(process.platform !== 'linux')('rejects a new tool child of an old shell after another user takes over', async () => {
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('rejects a new tool child of an old shell after another user takes over', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
+    if (process.platform === 'darwin') {
+      session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
+      const rootBirth = readAttestedProcessStartIdentity(process.pid);
+      expect(rootBirth).toBeTruthy();
+      session.localProcessAttestation.cliProcStart = rootBirth;
+      session.managedTurnOrigin.preexistingProcessIdentities = [`${process.pid}:${rootBirth}`];
+    }
     const url = `http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`;
     const source = `const response = await fetch(${JSON.stringify(url)}, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': ${JSON.stringify(binding.accessKey)} },
@@ -872,14 +963,84 @@ describe('session application identity route', () => {
       session.managedTurnOrigin = { ...session.managedTurnOrigin, turnId: 'om_new', callerOpenId: 'ou_new',
         capability: 'new-capability', preexistingProcessIdentities: [
           ...session.managedTurnOrigin.preexistingProcessIdentities,
-          `${shell.pid}:${readProcessStartIdentity(shell.pid!)}`,
+          `${shell.pid}:${readAttestedProcessStartIdentity(shell.pid!)}`,
         ] };
       const finished = new Promise<number | null>(resolve => shell.once('close', resolve));
       shell.send('run');
       expect(await finished).toBe(0);
       expect(JSON.parse(output)).toEqual({ status: 403, body: { ok: false, error: 'current_execution_unverified' } });
       expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+      vi.mocked(identities.resolveVerifiedUserIdentity).mockResolvedValue({ openId: 'ou_new', type: 'user' } as any);
+      vi.mocked(tokens.resolveUserToken).mockResolvedValue('bound-new-user-token');
+      const current = await request('user');
+      expect(current.status).toBe(200);
+      expect(await current.json()).toMatchObject({ credential: 'bound-new-user-token' });
     } finally { shell.kill(); }
+  });
+  it.skipIf(process.platform !== 'darwin')('withholds an in-flight single credential after the worker reports proven', async () => {
+    const started = Promise.withResolvers<void>();
+    const credential = Promise.withResolvers<string>();
+    vi.mocked(tokens.resolveUserToken).mockImplementation(() => {
+      started.resolve();
+      return credential.promise;
+    });
+    const pending = request('user');
+    await started.promise;
+    session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
+    credential.resolve('single-credential-must-not-leak');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('single-credential-must-not-leak');
+  });
+  it('refuses personal credentials while a sticky identity decision conflict is unresolved on Darwin', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // ABA: the worker reported proven while the bot binding was disabled, so
+    // the daemon recorded a conflict and normalized the stored model to single.
+    // Re-enabling the binding does not clear the sticky conflict until a live
+    // worker re-reports; the route must not drop back to key-only attestation.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    expect(session.reportedIdentityModel.model).toBe('single');
+    // Operator re-enables the binding before the worker reports again.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    const response = await request('user');
+    expect(response.status).not.toBe(200);
+    expect(await response.text()).not.toContain('bound-user-token');
+  });
+  it('withholds a personal credential when a conflict forms while the token is in flight', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const started = Promise.withResolvers<void>();
+    const credential = Promise.withResolvers<string>();
+    vi.mocked(tokens.resolveUserToken).mockImplementation(() => {
+      started.resolve();
+      return credential.promise;
+    });
+    const pending = request('user');
+    await started.promise;
+    // Conflict forms after admission but before the token resolves: a proven
+    // report arrives while binding is disabled, is normalized to single and
+    // keeps a sticky conflict; binding is restored without a worker re-report.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    credential.resolve('in-flight-conflict-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('in-flight-conflict-token');
   });
   it.each([false, true])('runs the real tool process with only the selected application credentials (headless=%s)', async headless => {
     if (headless) {
@@ -916,7 +1077,42 @@ describe('session application identity route', () => {
     expect(await run(['docs', '+fetch', '--as=user'])).toMatchObject({ code: user.code, out: user.out });
     expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
+  it.skipIf(process.platform !== 'linux')('shows transient non-reauthorization guidance through the real lark-tool runner on scan timeout', async () => {
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(async input => {
+      input.onRefusal?.('scan_budget_exceeded');
+      return { ok: false, reason: 'peer_unresolved' };
+    });
+    const real = join(dir, 'real-lark');
+    writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript());
+    chmodSync(real, 0o755);
+    binding.realBinary = real;
+    writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
+    const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+      '--binding', larkToolBindingPath(dir, 'tool-session'), '--', 'docs', '+fetch', '--as=user',
+    ], {
+      env: { ...process.env, BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout!.on('data', chunk => { out += chunk; });
+    child.stderr!.on('data', chunk => { err += chunk; });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect(code, err).toBe(77);
+    expect(out).toBe('');
+    expect(err).toContain('current_execution_unverified [reason=peer_scan_timeout]');
+    expect(err.trim().split('\n')).toHaveLength(3);
+    expect(err).not.toMatch(/\/login|auth request|OAuth/i);
+    expect(err).not.toContain('No current requesting user');
+    expect(err).not.toContain('scan_budget_exceeded');
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+  });
+
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
+    useCurrentProcessPeerFixture();
+    session.session.rootMessageId = 'om_root';
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user'], allowSpeakerSwitch: true }) } } as any);
@@ -952,6 +1148,7 @@ describe('session application identity route', () => {
     }
   });
   it('BOTMUX_AS is refused where lark-cli --as user runs natively, and the refusal after a named call keeps the prefix', async () => {
+    useCurrentProcessPeerFixture();
     const call = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ mode: 'user', ...(as ? { as } : {}) }),
@@ -1008,6 +1205,7 @@ describe('platform-issued user credentials in a bound session', () => {
   beforeEach(() => {
     grants = [];
     __resetPlatformAuthorizationRequestForTest();
+    __resetPlatformScopeFallbackForTest();
     platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
       .mockResolvedValue({ ok: true, status: 'sent', requestId: 'cr_1', deduped: false });
     __setPlatformCredentialDepsForTest({
@@ -1024,6 +1222,7 @@ describe('platform-issued user credentials in a bound session', () => {
   afterEach(() => {
     __setPlatformCredentialDepsForTest(null);
     __resetProviderAuthForTest();
+    __resetPlatformScopeFallbackForTest();
   });
   const runTool = (args: string[], port: number, extraEnv: Record<string, string> = {}) => new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
     const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), ['--binding', larkToolBindingPath(dir, 'tool-session'), '--', ...args], {
@@ -1038,6 +1237,10 @@ describe('platform-issued user credentials in a bound session', () => {
     binding.realBinary = real; delete (binding as any).ipcPort;
     writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
   };
+  const scopedAuthRequest = (scopes: string[]) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+    body: JSON.stringify({ scopes }),
+  });
 
   it('serves a person without a bot-app grant from the platform, under the platform application', async () => {
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
@@ -1047,6 +1250,255 @@ describe('platform-issued user credentials in a bound session', () => {
       credential: 'platform-user-token', issuer: 'platform' });
     expect(grants[0]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_turn' });
   });
+  function setupMixedBotTurn() {
+    const bot = platformBot('platform');
+    bot.triggerUserAuth.tools.push('bytedcli');
+    vi.mocked(bots.getBot).mockReturnValue({ config: bot, resolvedAllowedUsers: ['ou_sender'] } as any);
+    session.session.larkAppId = session.larkAppId;
+    session.session.replyTargets.om_turn.participants = [{ openId: 'ou_sender', isBot: false }];
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_card');
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined);
+    vi.spyOn(workerPool, 'prepareFailedTurnRecoveryIdentity').mockResolvedValue(undefined);
+    const send = vi.spyOn(workerPool, 'sendWorkerInput').mockReturnValue(true);
+    return { bot, dm, send };
+  }
+
+  it('replaces a wide wait with the ByteCloud split from a second scoped auth request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    const { dm } = setupMixedBotTurn();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_split', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'pending', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const split = await scopedAuthRequest([required]);
+      expect([wide.status, split.status]).toEqual([409, 409]);
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([
+        ['lark-cli', 'bytedcli'], ['lark-cli', 'bytedcli'], ['bytedcli'],
+      ]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, true]);
+      expect(dm.mock.calls[1][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(await split.json()).toMatchObject({
+        error: 'platform_scope_not_enabled', message: expect.stringContaining(t('provider_auth.platform_in_place')),
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_split', 'cr_split']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['group', 'p2p'])('keeps the wide wait and sends a non-promising second card (%s)', async chatType => {
+    session.chatType = chatType;
+    const { dm, send } = setupMixedBotTurn();
+    dm.mockResolvedValueOnce('om_wide').mockResolvedValueOnce('om_lark');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_card');
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    platformRequest.mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_lark', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    let wideReady = false;
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: requestId === 'cr_wide' && !wideReady ? 'pending' : 'ready',
+      expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const narrow = await request('user');
+      expect([wide.status, narrow.status]).toEqual([409, 403]);
+      expect(await wide.json()).toMatchObject({ message: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(await narrow.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place_manual')) });
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([['lark-cli', 'bytedcli'], ['lark-cli']]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, false]);
+      const cards = chatType === 'group' ? ephemeral.mock.calls.map(call => call[3]) : dm.mock.calls.map(call => call[2]);
+      expect(cards).toHaveLength(2);
+      const hints = cards.map(card => JSON.parse(card as string).elements.at(-1).text.content);
+      expect(hints[0]).toBe(t('card.platform_authorization.pending_hint'));
+      expect(hints[1]).toBe(t('card.platform_authorization.manual_hint'));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide']);
+      expect(send).not.toHaveBeenCalled();
+      expect(platformAuthorizationContinuation.size()).toBe(1);
+
+      // 宽请求仍须两份 proven 证据。模拟两项身份都已恢复，再让平台返回 ready。
+      for (const tool of ['lark-cli', 'bytedcli'] as const) {
+        rememberProvenIdentityContent(dir, 'tool-session', 'om_turn', tool, "BOTMUX_IDENTITY_MODE='user'");
+      }
+      wideReady = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide', 'cr_wide']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      if (chatType === 'group') {
+        expect(ephemeral).toHaveBeenCalledTimes(3);
+        expect(ephemeral.mock.calls[2][3]).toContain(t('card.platform_authorization.done_body'));
+      } else {
+        expect(larkClient.updateMessage).toHaveBeenCalledOnce();
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][1]).toBe('om_wide');
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+    } finally {
+      vi.useRealTimers();
+      forgetProvenIdentityContent(dir, 'tool-session', 'om_turn');
+    }
+  });
+
+  it('stops an in-flight bound Lark request when only the union epoch changes', async () => {
+    const { dm, send } = setupMixedBotTurn();
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    const openEpoch = readCliAuthEpoch('ou_sender');
+    platformRequest.mockImplementationOnce(async () => {
+      bumpCliAuthEpoch('on_sender');
+      return { ok: true, status: 'sent', requestId: 'cr_revoked', deduped: false };
+    });
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(readCliAuthEpoch('ou_sender')).toBe(openEpoch);
+      expect(platformRequest).toHaveBeenCalledOnce();
+      expect(dm).not.toHaveBeenCalled();
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_unavailable')) });
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(status).not.toHaveBeenCalled();
+      expect(larkClient.updateMessage).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    'granted', 'reauthorized', 'not_authorized', 'revoked', 'person_revoked', 'binding_disabled',
+  ] as const)('requests and rechecks only bound Lark on a mixed bot (%s)', async result => {
+    const { bot, dm, send } = setupMixedBotTurn();
+    if (result === 'reauthorized') bumpCliAuthEpoch('on_sender');
+    let ready = false;
+    vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => {
+      ready = true;
+      return { ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000 };
+    });
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async req => {
+        grants.push(req);
+        if (!ready || result === 'not_authorized' || req.tool !== 'lark-cli') {
+          return { ok: false, reason: 'not_authorized', error: 'credential_not_found' };
+        }
+        if (result === 'revoked') bumpCliAuthEpoch('ou_sender');
+        if (result === 'person_revoked') bumpCliAuthEpoch('on_sender');
+        if (result === 'binding_disabled') {
+          vi.mocked(bots.getBot).mockReturnValue({ config: { ...bot, larkToolBinding: false },
+            resolvedAllowedUsers: ['ou_sender'] } as any);
+        }
+        return { ok: true, value: { tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 60_000,
+          variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' } } };
+      },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(dm.mock.calls[0][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ready).toBe(true);
+      const resumed = result === 'granted' || result === 'reauthorized';
+      expect(send).toHaveBeenCalledTimes(resumed ? 1 : 0);
+      if (resumed) {
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+      expect(platformRequest.mock.calls[0][0].tools).toEqual(['lark-cli']);
+      expect(grants).toHaveLength(2);
+      expect(grants[1]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound',
+        sessionId: 'tool-session', turnId: 'om_turn' });
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+  it('uses a selected steered speaker\'s own turn for the platform credential grant', async () => {
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    const config = platformBot();
+    (config.triggerUserAuth as any).allowSpeakerSwitch = true;
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'user', as: 'ou_other' }),
+    });
+    expect(response.status).toBe(200);
+    expect(grants).toHaveLength(1);
+    expect(grants[0]).toMatchObject({
+      tool: 'lark-cli', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_steer_b',
+    });
+  });
+
+  it('sends independent hosted authorization requests for the principal and a steered speaker', async () => {
+    const base = platformBot('platform');
+    const config = {
+      ...base,
+      larkTransport: { mode: 'hosted' as const, platformUrl: PLATFORM.platformUrl, hostedBotId: 'hb_test' },
+      triggerUserAuth: { ...base.triggerUserAuth, allowSpeakerSwitch: true },
+    };
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    session.scope = 'thread';
+    session.session.rootMessageId = 'om_root';
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    session.session.turnReplyContexts = {
+      om_turn: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_turn' },
+      om_steer_b: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_steer_b' },
+    };
+    vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_notice');
+    const post = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ provider: 'lark-cli', ...(as ? { as } : {}) }),
+    });
+    expect((await post()).status).toBe(200);
+    expect((await post('ou_other')).status).toBe(200);
+    const scoped = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ scopes: ['im:chat:read'], as: 'ou_other' }),
+    });
+    expect(scoped.status).toBe(409);
+    expect(platformRequest).toHaveBeenCalledTimes(3);
+    for (const [index, turnId] of [[0, 'om_turn'], [1, 'om_steer_b']] as const) {
+      expect(platformRequest.mock.calls[index][0]).toMatchObject({
+        appId: 'cli_bound', sessionId: 'tool-session', turnId,
+        platformUrl: PLATFORM.platformUrl,
+        replyAnchor: { replyToMessageId: turnId, rootMessageId: 'om_root', replyInThread: true },
+      });
+    }
+    expect(platformRequest.mock.calls[2][0]).toMatchObject({
+      sessionId: 'tool-session', turnId: 'om_steer_b', scopes: ['im:chat:read'],
+      replyAnchor: { replyToMessageId: 'om_steer_b', rootMessageId: 'om_root', replyInThread: true },
+    });
+  });
+
   it('keeps the bot-app grant for a person who has one, without asking the platform', async () => {
     const response = await request('user');
     expect(await response.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
@@ -1118,10 +1570,11 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', credential: 'still-local-lark-token' });
   });
-  it('a refused --as user asks the platform for a card: no link reaches the agent, a DM or the group', async () => {
+  it('a refused --as user sends a requester-only in-place card without exposing its URL to the agent or group', async () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
     const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
     __setPlatformCredentialDepsForTest({
       readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
@@ -1134,9 +1587,55 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(JSON.stringify(body)).not.toContain('https://');
     expect(body.error).toContain('[reason=platform_not_authorized]');
     expect(platformRequest).toHaveBeenCalledTimes(1);
-    expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn' });
+    expect(platformRequest.mock.calls[0][0]).toEqual({
+      unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn', skipDm: true,
+      replyAnchor: { replyToMessageId: 'om_turn' },
+    });
     expect(dm).not.toHaveBeenCalled();
+    expect(ephemeral).toHaveBeenCalledOnce();
+    expect(ephemeral.mock.calls[0]![3]).toContain('https://platform.example.test/credentials?request=cr_1');
     expect(reply.mock.calls.map(c => String(c[2])).join('')).not.toContain('https://');
+  });
+  it.each([
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: undefined, autoContinue: true, status: 403 },
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: 'ou_other', autoContinue: false, status: 403 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: undefined, autoContinue: true, status: 409 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: 'ou_other', autoContinue: false, status: 409 },
+  ])('$route with AS=$as arms auto-continuation=$autoContinue', async ({ route, body: input, as, autoContinue, status }) => {
+    session.chatType = 'group';
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    const config = platformBot();
+    (config.triggerUserAuth as any).allowSpeakerSwitch = true;
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM,
+      resolveUnionId: async (_app, openId) => openId === 'ou_other' ? 'on_other' : 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found', authorizeUrl: 'https://platform.example.test/credentials' }) as any,
+    });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
+
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${route}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ ...input, ...(as ? { as } : {}) }),
+    });
+    expect(response.status).toBe(status);
+    const result = await response.json() as { error?: string; message?: string };
+    const selected = as ?? 'ou_sender';
+    expect(register).toHaveBeenCalledOnce();
+    expect(register.mock.calls[0][0].openId).toBe(selected);
+    expect(register.mock.calls[0][0].autoContinue).toBe(autoContinue);
+    expect(ephemeral).toHaveBeenCalledOnce();
+    expect(ephemeral.mock.calls[0].slice(0, 3)).toEqual(['cli_bound', 'oc_chat', selected]);
+    const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
+    expect(result.message ?? result.error).toContain(expectedMessage);
+    expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
+      ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint'));
   });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();
@@ -1210,6 +1709,7 @@ describe('platform-issued user credentials in a bound session', () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
     vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
     const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
     const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
@@ -1221,10 +1721,223 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(body).toMatchObject({ ok: false, error: 'platform_authorization_required' });
     expect(JSON.stringify(body)).not.toContain('https://');
     expect(platformRequest).toHaveBeenCalledTimes(1);
-    expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'], scopes: ['search:docs:read'] });
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'], scopes: ['search:docs:read'], skipDm: true });
     expect(dm).not.toHaveBeenCalled();
+    expect(ephemeral).toHaveBeenCalledOnce();
     expect(deviceFlow).not.toHaveBeenCalled();
   });
+  it('auto scope refusal completes local Bot OAuth and the retry uses that token without another platform request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const poll = vi.fn().mockResolvedValue({ status: 'pending' });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
+      scopes: [required, 'offline_access'], expiresIn: 600, poll,
+      flow: 'authorization_code', state: 'c'.repeat(64),
+    });
+    installFakeTool();
+    writeFileSync(binding.realBinary, '#!/usr/bin/env node\n' + fakeLarkHelpScript()
+      + `if (process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN === 'platform-user-token') { process.stderr.write(JSON.stringify({ code: 99991679, error: { missing_scopes: [${JSON.stringify(required)}] } }) + '\\n'); process.exit(1); }\n`
+      + 'process.stdout.write([process.env.LARKSUITE_CLI_APP_ID,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].join("|"));\n');
+    const first = await runTool(['docs', '+fetch', '--as=user'], ipc!.port);
+    expect(first.code).toBe(1);
+    expect(first.err).toContain('99991679');
+    expect(first.err).toContain(required);
+    expect(grants).toHaveLength(1);
+
+    session.session.rootMessageId = 'om_root';
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(200);
+    const issued = await response.json() as any;
+    expect(issued).toMatchObject({ ok: true, delivery: 'inline', scopes: [required, 'offline_access'] });
+    expect(typeof issued.requestId).toBe('string');
+    expect(issued.requestId.length).toBeGreaterThan(0);
+    expect(issued.authUrl).toBeUndefined();
+    expect(issued.message).toContain(required);
+    const card = vi.mocked(larkClient.replyMessage).mock.calls.at(-1)?.[2] as string;
+    expect(card).toContain('local-fallback');
+    expect(card).toContain(required);
+    expect(card).toContain('当前 Bot 自有应用');
+    expect(deviceFlow.mock.calls[0]?.slice(0, 5)).toEqual(['cli_bound', 'bound-secret', 'feishu', [required], 'ou_sender']);
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+
+    poll.mockResolvedValue({ status: 'ready', token: 'local-scoped-token' });
+    const completed = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-status`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ requestId: issued.requestId }),
+    });
+    expect(await completed.json()).toMatchObject({ ok: true, status: 'ready' });
+
+    // requestUserAuthorization persists this grant in production. Model the
+    // completed store at its existing seam, then exercise the real CLI retry.
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-scoped-token');
+    const retry = await runTool(['docs', '+fetch', '--as=user'], ipc!.port);
+    expect(retry.code, retry.err).toBe(0);
+    expect(retry.out).toBe('cli_bound|local-scoped-token|docs +fetch --as user');
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(grants).toHaveLength(1);
+  });
+
+  it('an auto mixed-tool scope refusal continues ByteCloud without scopes and issues local Lark OAuth', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'] }),
+    } } as any);
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', deduped: false, requestId: 'cr_byted' });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    session.session.rootMessageId = 'om_root';
+    vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_private');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(200);
+    expect(platformRequest.mock.calls.map(call => call[0])).toMatchObject([
+      { tools: ['lark-cli', 'bytedcli'], scopes: [required], skipDm: true },
+      { tools: ['bytedcli'], skipDm: true },
+    ]);
+    expect(platformRequest.mock.calls[1][0].scopes).toBeUndefined();
+    expect((await response.json() as any).message).toContain(required);
+  });
+
+  it('explicit platform reports disabled scopes and never falls back to the local Bot app', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(bots.getBot).mockReturnValue({ config: platformBot('platform') } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'platform_scope_not_enabled', notEnabledScopes: [required] });
+    expect(body.message).toContain('auto / local');
+    expect(deviceFlow).not.toHaveBeenCalled();
+
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-token-that-must-not-be-used');
+    expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_platform', credential: 'platform-user-token' });
+    expect(grants).toHaveLength(1);
+  });
+
+  it('auto names the disabled scopes when the Bot has no local OAuth authority', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(bots.getBot).mockReturnValue({ config: { ...platformBot(), larkAppSecret: '' } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'local_oauth_unavailable', notEnabledScopes: [required] });
+    expect(body.message).toContain(required);
+    expect(deviceFlow).not.toHaveBeenCalled();
+  });
+
+  it('local mode never asks the platform for a scoped authorization', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: platformBot('local') } as any);
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-only',
+      scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
+    });
+    session.session.rootMessageId = 'om_root';
+    expect((await scopedAuthRequest(['im:chat:read'])).status).toBe(200);
+    expect(platformRequest).not.toHaveBeenCalled();
+    expect(deviceFlow).toHaveBeenCalledTimes(1);
+  });
+
+  it('a transient platform failure does not enter the local scope fallback', async () => {
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest(['im:chat:read']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
+    expect(deviceFlow).not.toHaveBeenCalled();
+  });
+
+  it('an unattended auto scope refusal privately delivers the local Bot OAuth entry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-unattended',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'unattended_turn' });
+    expect(body.message).toContain(required);
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('local-unattended');
+    expect(dm.mock.calls[0][2]).not.toContain('platform.example.test/credentials');
+  });
+
+  it('an unattended mixed-tool follow-up failure is visible beside the local Lark entry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto' }),
+    } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-unattended-mixed',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'unattended_turn' });
+    expect(body.message).toContain('bytedcli');
+    expect(platformRequest).toHaveBeenCalledTimes(2);
+    expect(platformRequest.mock.calls[1][0]).toMatchObject({ tools: ['bytedcli'] });
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('local-unattended-mixed');
+    expect(dm.mock.calls[0][2]).toContain('bytecloud');
+    expect(dm.mock.calls[0][2]).toContain('https://platform.example.test/credentials');
+  });
+
+  it('local Lark readiness does not hide an unattended mixed-tool follow-up failure', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto' }),
+    } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({ state: 'ready', grantedScopes: [required], missingScopes: [] });
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    expect((await response.json() as any).message).toContain('bytedcli');
+    expect(deviceFlow).not.toHaveBeenCalled();
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('bytecloud');
+    expect(dm.mock.calls[0][2]).toContain('https://platform.example.test/credentials');
+    expect(dm.mock.calls[0][2]).not.toContain('local-unattended');
+  });
+
   it('auth request on a platform without the endpoint DMs the incremental credentials page', async () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
@@ -1281,6 +1994,7 @@ describe('platform-issued user credentials in a bound session', () => {
       writeFileSync(binding.realBinary, '#!/usr/bin/env node\nif (process.argv[2] === "auth" && process.argv[3] === "status") { require("fs").appendFileSync(__filename + ".status", process.env.HOME + "\\n"); process.stdout.write(JSON.stringify({ userName: "机器\\u001b[0m用户" })); process.exit(0); }\n' + fakeLarkHelpScript() + 'process.stdout.write([process.env.HOME,process.env.LARKSUITE_CLI_CONFIG_DIR,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].map(x=>x||"").join("|"));\n');
     };
     it.skipIf(process.platform !== 'linux')('bytecloud only: the CLI uses a machine token and isolated config, without trigger-user authorization', async () => {
+      useCurrentProcessPeerFixture();
       withBot({ enabled: true, capabilities: ['bytecloud'] });
       installHomeTool();
       const fixture = machineLarkFixture(dir);
@@ -1395,6 +2109,7 @@ describe('platform-issued user credentials in a bound session', () => {
     });
 
     it('the scope request of an unattended turn keeps upstream behaviour when per-person auth is off or there is no policy', async () => {
+      session.session.rootMessageId = 'om_root';
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
       vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
         authUrl: 'https://accounts.example/device?code=X', scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
@@ -1406,7 +2121,9 @@ describe('platform-issued user credentials in a bound session', () => {
           body: JSON.stringify({ scopes: ['im:chat:read'] }),
         });
         expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({ ok: true, authUrl: 'https://accounts.example/device?code=X' });
+        const body = await response.json() as Record<string, unknown>;
+        expect(body).toMatchObject({ ok: true, delivery: 'inline' });
+        expect(body.authUrl).toBeUndefined();
       }
       expect(dm).not.toHaveBeenCalled();
     });
@@ -1461,6 +2178,7 @@ describe('unattended lark-cli turn on a platform-bound host', () => {
     ['a failure', { ok: false, reason: 'failed', detail: 'http 503' }],
     ['an undeliverable card', { ok: true, status: 'undeliverable', detail: 'x' }],
   ])('a platform answering with %s is reported as the platform not sending its card, with the credentials page', async (_name, answer) => {
+    useCurrentProcessPeerFixture();
     platformRequest.mockResolvedValue(answer as any);
     bind(async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }));
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -1488,8 +2206,9 @@ describe('unattended lark-cli turn on a platform-bound host', () => {
     expect(await (await ask()).json()).toMatchObject({ error: 'unattended_turn' });
     expect(platformRequest).toHaveBeenCalledTimes(2);
     for (const [req] of platformRequest.mock.calls) {
-      expect(req).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], scopes: ['im:chat:read'] });
+      expect(req).toMatchObject({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], scopes: ['im:chat:read'] });
     }
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({ sessionId: 'tool-session', turnId: 'trg_abc12345' });
     expect(dm).not.toHaveBeenCalled();
   });
 });
@@ -1839,5 +2558,392 @@ describe('lark-cli --as user in a turn nobody started uses the bot owner (larkUs
     expect(tokenCallsFor(OWNER)).toHaveLength(0);
     session.session.assistantOwnerOpenId = OWNER;
     expect(await (await request('user')).json()).toMatchObject({ credential: 'owner-token' });
+  });
+});
+
+describe('Owner read delegation for collaborating workers', () => {
+  const OWNER = 'ou_owner';
+  const MANAGED_OWNER = 'ou_managed_owner';
+  const OWNER_UNION = 'on_owner';
+  const MANAGED_APP = 'cli_managed';
+  const TURN = 'sa-init:T-30:1000';
+  let managedConfig: Record<string, unknown>;
+  let apiServer: Server | undefined;
+  let apiBase = '';
+  let apiRequests: Array<{ method?: string; url?: string; authorization?: string; body: string }> = [];
+
+  const identity = (overrides: Partial<OwnerReadTurnIdentity> = {}): OwnerReadTurnIdentity => ({
+    workerAppId: 'cli_bound', ownerOpenId: OWNER, ownerUnionId: OWNER_UNION,
+    routerAppId: 'cli_router', routerTurnId: 'om_router_turn', ticketId: 'T-30', turnId: TURN,
+    workerChatId: 'oc_chat', managedProfileAppId: MANAGED_APP, issuedAt: Date.now(), source: 'delegated', ...overrides,
+  });
+  const remember = (overrides: Partial<OwnerReadTurnIdentity> = {}) =>
+    rememberOwnerReadTurnDelegation(dir, 'tool-session', overrides.turnId ?? TURN, identity(overrides));
+  const setOrigin = (patch: Record<string, unknown> = {}) => {
+    const preexisting = session.managedTurnOrigin.preexistingProcessIdentities;
+    session.managedTurnOrigin = { turnId: TURN, identityTurnId: TURN, capability: 'cap',
+      trustedCaller: null, speakers: [], preexistingProcessIdentities: preexisting, ...patch };
+  };
+  let policyVersion = 0;
+  const writePolicy = (ownerReadDelegation: unknown) => {
+    const path = join(dir, `global-config-${++policyVersion}.json`);
+    writeFileSync(path, JSON.stringify({ ownerReadDelegation }));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', path);
+  };
+  const post = (body: Record<string, unknown>, signal?: AbortSignal) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+    body: JSON.stringify(body), ...(signal ? { signal } : {}),
+  });
+  const managedTokenCalls = () => vi.mocked(tokens.resolveUserToken).mock.calls.filter(call => call[0] === MANAGED_APP);
+  const auditLines = () => vi.mocked(logger.info).mock.calls.map(call => String(call[0]))
+    .filter(line => line.startsWith('[owner-read:audit]'));
+
+  beforeEach(async () => {
+    apiRequests = [];
+    apiServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization,
+        body: Buffer.concat(chunks).toString() });
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('x-tt-logid', 'managed-log');
+      res.end(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_owner_read' }] } }));
+    });
+    await new Promise<void>(resolve => apiServer!.listen(0, '127.0.0.1', resolve));
+    apiBase = `http://127.0.0.1:${(apiServer.address() as { port: number }).port}`;
+    managedConfig = { larkAppId: MANAGED_APP, larkAppSecret: 'managed-secret', brand: 'feishu',
+      allowedUsers: [OWNER_UNION], openApiBaseUrl: apiBase };
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([OWNER_UNION]),
+      admins: [OWNER_UNION], exact: true, owner: OWNER_UNION, updatedAt: Date.now() });
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER } } as any);
+    vi.spyOn(bots, 'getOwnerOpenId').mockImplementation(app => app === 'cli_bound' ? OWNER : undefined);
+    vi.spyOn(bots, 'ownerUnionIdVerdict').mockReturnValue('lookup');
+    vi.spyOn(bots, 'loadBotConfigsCached').mockReturnValue([managedConfig] as any);
+    vi.spyOn(larkClient, 'resolveUnionIdFromOpenId').mockImplementation(async (_app, openId) =>
+      openId === OWNER || openId === MANAGED_OWNER ? OWNER_UNION : null);
+    vi.spyOn(larkClient, 'resolveTargetAppOpenIdWithConfig').mockResolvedValue({ status: 'resolved', openId: MANAGED_OWNER } as any);
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) =>
+      app === MANAGED_APP && person === MANAGED_OWNER ? 'managed-owner-token' : null);
+    vi.spyOn(logger, 'info');
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    setOrigin();
+    remember();
+  });
+  afterEach(async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    vi.unstubAllEnvs();
+    if (apiServer?.listening) await new Promise<void>(resolve => apiServer!.close(() => resolve()));
+    apiServer = undefined;
+  });
+
+  it('grants a delegated read descriptor and proxies only the read without returning the Owner token', async () => {
+    const descriptor = await post({ mode: 'user', ownerReadOnly: true });
+    expect(descriptor.status).toBe(200);
+    const descriptorBody = await descriptor.json();
+    expect(descriptorBody).toMatchObject({ ok: true, mode: 'user', ownerReadDelegated: true,
+      appId: MANAGED_APP, brand: 'feishu', actingAs: 'owner' });
+    expect(descriptorBody.credential).toBeUndefined();
+    expect(JSON.stringify(descriptorBody)).not.toContain('managed-owner-token');
+
+    const proxied = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/messages?container_id=oc_x&container_id_type=chat',
+      headers: { accept: 'application/json' }, body: '' } });
+    expect(proxied.status).toBe(200);
+    const proxiedBody = await proxied.json();
+    expect(proxiedBody).toMatchObject({ ok: true, mode: 'user', ownerReadDelegated: true,
+      ownerReadResponse: { status: 200 } });
+    expect(JSON.stringify(proxiedBody)).not.toContain('managed-owner-token');
+    expect(Buffer.from(proxiedBody.ownerReadResponse.body, 'base64').toString()).toContain('om_owner_read');
+    expect(apiRequests).toEqual([{ method: 'GET',
+      url: '/open-apis/im/v1/messages?container_id=oc_x&container_id_type=chat',
+      authorization: 'Bearer managed-owner-token', body: '' }]);
+    expect(managedTokenCalls()).toEqual([[MANAGED_APP, 'managed-secret', 'feishu', MANAGED_OWNER,
+      undefined, apiBase, undefined]]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-read') && line.includes('result=granted'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-read-proxy') && line.includes('result=granted'))).toBe(true);
+  });
+
+  it('allows a direct human Owner turn through the same read-only path', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ turnId: 'om_direct_owner', identityTurnId: 'om_direct_owner', callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER, senderType: 'user' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const descriptor = await post({ mode: 'user', ownerReadOnly: true });
+    expect(descriptor.status).toBe(200);
+    expect(await descriptor.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP, actingAs: 'owner' });
+    const proxied = await post({ mode: 'user', ownerReadRequest: { method: 'POST',
+      path: '/open-apis/docs_ai/v1/documents/abc/fetch', headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"mode":"markdown"}').toString('base64') } });
+    expect(proxied.status).toBe(200);
+    expect(apiRequests[0]).toMatchObject({ method: 'POST', url: '/open-apis/docs_ai/v1/documents/abc/fetch',
+      authorization: 'Bearer managed-owner-token' });
+  });
+
+  it('requires a signed delegation for Super-Agent synthetic Owner provenance', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER, senderType: 'user' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_unavailable' });
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:delegation_mismatch'))).toBe(true);
+  });
+
+  it.each([
+    { name: 'a different explicit union Owner', profile: { ownerUnionId: 'on_other',
+      allowedUsers: [OWNER_UNION, 'on_other'] } },
+    { name: 'conflicting explicit open and union Owners', profile: { ownerOpenId: MANAGED_OWNER, ownerUnionId: 'on_other',
+      allowedUsers: [OWNER_UNION, MANAGED_OWNER, 'on_other'] } },
+  ])('refuses $name despite requester allowlist membership', async ({ profile }) => {
+    Object.assign(managedConfig, profile);
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('profile_owner_mismatch'))).toBe(true);
+  });
+
+  it('does not treat allowedUsers membership as Owner proof without an explicit or snapshot Owner', async () => {
+    managedConfig.allowedUsers = [OWNER_UNION, 'on_other'];
+    // The beforeEach snapshot is for [OWNER_UNION], so this edit invalidates it.
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('revokes an explicit $shape Owner removed from the resolved allowlist', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('resolves an ownerOpenId-only managed profile with the managed app itself', async () => {
+    Object.assign(managedConfig, { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP });
+    expect(larkClient.resolveUnionIdFromOpenId).toHaveBeenCalledWith(MANAGED_APP, MANAGED_OWNER);
+  });
+
+  it('gives a matching explicit Owner priority over a stale snapshot Owner', async () => {
+    Object.assign(managedConfig, { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION, 'on_other'] });
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([OWNER_UNION, 'on_other']),
+      admins: [OWNER_UNION, 'on_other'], exact: true, owner: 'on_other', updatedAt: Date.now() });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP });
+  });
+
+  it('explicitly refuses native-lark Owner reads without changing the policy-off native path', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], capabilities: [] } } } as any);
+    let response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_native_unsupported' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:native_worker'))).toBe(true);
+
+    writePolicy({ enabled: false, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ native: true });
+  });
+
+  it('refuses a write request through the Owner read proxy before resolving the Owner token', async () => {
+    const response = await post({ mode: 'user', ownerReadRequest: { method: 'POST',
+      path: '/open-apis/im/v1/messages', headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ ok: false,
+      error: expect.stringContaining('read-only') });
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:write_request'))).toBe(true);
+  });
+
+  it('does not delegate for a non-Owner direct turn, a non-allowlisted worker, or a mismatched delegation', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ callerOpenId: 'ou_sender',
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: 'ou_sender', senderType: 'user' },
+      speakers: [{ openId: 'ou_sender', turnId: 'om_sender' }] });
+    let response = await post({ mode: 'user', ownerReadOnly: true });
+    let text = await response.text();
+    expect(text).not.toContain('ownerReadDelegated');
+    expect(text).not.toContain('managed-owner-token');
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:other_speaker'))).toBe(true);
+
+    // The Owner's delegated turn still fails when the worker is outside the allowlist.
+    setOrigin();
+    remember();
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_other'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    text = await response.text();
+    expect(text).not.toContain('ownerReadDelegated');
+    expect(managedTokenCalls()).toEqual([]);
+
+    // A delegation bound to another chat, turn, or session is refused.
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ workerChatId: 'oc_other' });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    remember();
+    setOrigin({ turnId: 'sa-init:T-30:2000', identityTurnId: 'sa-init:T-30:2000' });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    setOrigin();
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    rememberOwnerReadTurnDelegation(dir, 'other-session', TURN, identity());
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('revalidates the live Worker Owner after a deferred token lookup before any upstream read', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    vi.mocked(bots.getOwnerOpenId).mockReturnValue('ou_replacement_owner');
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:request_changed'))).toBe(true);
+  });
+
+  it('revalidates the managed profile Owner after a deferred token lookup before any upstream read', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    Object.assign(managedConfig, { ownerUnionId: 'on_replacement_owner', allowedUsers: [OWNER_UNION, 'on_replacement_owner'] });
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+  });
+
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('rechecks explicit $shape Owner allowlist membership after a deferred token lookup', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('rechecks the live Worker union verdict after a deferred token lookup', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    vi.mocked(bots.ownerUnionIdVerdict).mockReturnValue('mismatch');
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('rechecks managed credential configuration after a deferred token lookup', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    managedConfig.larkAppSecret = 'rotated-managed-secret';
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('propagates client cancellation to the in-flight managed upstream request', async () => {
+    apiServer!.removeAllListeners('request');
+    let upstreamClosed = false;
+    apiServer!.on('request', (req, res) => {
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: '' });
+      res.once('close', () => { upstreamClosed = true; });
+      // Hold the upstream response until the caller disconnects.
+    });
+    const client = new AbortController();
+    try {
+      const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+        path: '/open-apis/im/v1/chats', headers: {}, body: '' } }, client.signal);
+      await vi.waitFor(() => expect(apiRequests).toHaveLength(1), { timeout: 5_000 });
+      client.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(upstreamClosed).toBe(true), { timeout: 5_000 });
+      await vi.waitFor(() => expect(auditLines().some(line => line.includes('result=cancelled'))).toBe(true), { timeout: 5_000 });
+    } finally { apiServer!.closeAllConnections(); }
+  });
+
+  it('fails closed when policy is off, the Owner grant is unavailable, or the live turn changes mid-request', async () => {
+    writePolicy({ enabled: false, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    let response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_unavailable' });
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:owner_read_unavailable'))).toBe(true);
+
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ ok: false,
+      error: expect.stringContaining('Owner read authorization is unavailable') });
+    expect(apiRequests).toEqual([]);
+
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) =>
+      app === MANAGED_APP && person === MANAGED_OWNER ? 'managed-owner-token' : null);
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      session.session.status = 'closed';
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":0,"data":{"secret":"should-not-return"}}');
+    });
+    response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(409);
+    const text = await response.text();
+    expect(text).toContain('The current requesting user changed');
+    expect(text).not.toContain('should-not-return');
+    expect(text).not.toContain('managed-owner-token');
   });
 });

@@ -36,7 +36,7 @@ describe('managed lark-cli binding', () => {
     expect(GRANT_ROUTE_CLIENT_TIMEOUT_MS).toBeGreaterThan(TOTAL_BUDGET_MS);
   });
 
-  it('is default ON unless explicitly disabled (larkToolBinding: false); leaves adopt/remote/workflow alone', () => {
+  it('is default ON unless explicitly disabled (larkToolBinding: false); leaves adopt/remote/ordinary workflow alone', () => {
     const config = { sessionId: 'session-a', larkAppId: 'cli_current', chatId: 'oc_chat', backendType: 'pty' as const };
     // Default on
     expect(usesLarkToolBinding(config, dir)).toBe(true);
@@ -52,6 +52,8 @@ describe('managed lark-cli binding', () => {
     expect(usesLarkToolBinding({ ...config, backendType: 'riff' }, dir)).toBe(false);
     expect(usesLarkToolBinding({ ...config, apiOnly: true }, dir)).toBe(false);
     expect(usesLarkToolBinding(config, dir, true)).toBe(false);
+    expect(usesLarkToolBinding(config, dir, 'v3-ephemeral')).toBe(true);
+    expect(usesLarkToolBinding({ ...config, larkToolBinding: false }, dir, 'v3-ephemeral')).toBe(false);
   });
 
   it('/login routing: decided from configuration before the first spawn, from the file once a worker runs', () => {
@@ -296,6 +298,14 @@ describe('managed lark-cli binding', () => {
       const binding = prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'auth-session', appId: defaults.appId });
       const requests: unknown[] = [];
       const server = createServer(async (req, res) => {
+        // External host health checks use GET / with an empty body. Keep them
+        // out of the JSON business-request assertions and avoid an unhandled
+        // JSON.parse rejection after this test has completed.
+        if (req.method === 'GET' && req.url === '/') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{}');
+          return;
+        }
         let body = '';
         for await (const chunk of req) body += chunk;
         requests.push(JSON.parse(body));

@@ -12,6 +12,8 @@
  * Run: bun run test -- test/card-handler-close.test.ts
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
+import { t } from '../src/i18n/index.js';
 
 // ─── Mocks (before importing the module under test) ───────────────────────
 
@@ -22,6 +24,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: vi.fn(),
   sendUserMessage: vi.fn(),
   sendEphemeralCard: vi.fn(async () => 'om_eph'),
+  deleteEphemeralCard: vi.fn(async () => true),
   getMessageDetail: vi.fn(),
   isHumanOpenId: vi.fn(() => true),
   MessageWithdrawnError: class MessageWithdrawnError extends Error {},
@@ -68,12 +71,17 @@ vi.mock('../src/services/session-store.js', () => ({
 
 const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false }));
 const deliverEphemeralOrReplyMock = vi.fn(async (_ds: any, _who: string, card: string) => card);
+const buildStreamingCardJsonMock = vi.fn(() => '{"elements":[]}');
 const requestSessionRestartMock = vi.fn();
 
 vi.mock('../src/core/worker-pool.js', () => ({
   forkWorker: vi.fn(),
   killWorker: vi.fn(),
   closeSession: (...args: any[]) => closeSessionMock(...(args as [])),
+  hasPendingOrdinaryImInput: vi.fn(() => false),
+  hasUnsettledAcceptedInput: vi.fn(() => false),
+  rawInputSettled: vi.fn(() => true),
+  sessionHasLiveWorkAfterTerminal: vi.fn(() => false),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   scheduleCardPatch: vi.fn(),
   parkStreamCard: vi.fn(),
@@ -95,7 +103,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   isSessionTransferring: vi.fn(() => false),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
-  buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
+  buildStreamingCardJson: (...args: any[]) => buildStreamingCardJsonMock(...(args as [])),
   substituteCardControlFor: vi.fn(() => undefined),
   dshRuntimeForSession: vi.fn(() => undefined),
 }));
@@ -138,14 +146,32 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readGlobalConfigBestEffort: vi.fn(() => ({})),
+}));
+
+const legacyDelivery = vi.hoisted(() => ({
+  deliver: vi.fn(async () => 'delivered' as const),
+  schedule: vi.fn(),
+}));
+vi.mock('../src/core/legacy-tmates-delivery.js', () => ({
+  deliverLegacyTMatesNoticeWithFallback: legacyDelivery.deliver,
+  scheduleLegacyTMatesRetirementRetry: legacyDelivery.schedule,
 }));
 
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import {
+  replyMessage,
+  sendEphemeralCard,
+  sendMessage,
+  sendUserMessage,
+  updateMessage,
+} from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 
@@ -187,6 +213,8 @@ function makeDs(overrides: Partial<DaemonSession> & { sessionOverrides?: Partial
     cliVersion: '1.0.0',
     lastMessageAt: Date.now(),
     hasHistory: true,
+    lastScreenStatus: 'idle',
+    workerReady: true,
     workingDir: session.workingDir,
     streamCardId: 'om_stream_card',
     displayMode: 'hidden',
@@ -200,6 +228,12 @@ function actionData(action: string, clicker: string, unionId?: string): any {
     action: { value: { action, root_id: ROOT, session_id: SID } },
     context: { open_message_id: 'om_clicked' },
   };
+}
+
+function currentCardCloseData(ds: DaemonSession): any {
+  const data = actionData('close', ADMIN);
+  data.context.open_message_id = ds.streamCardId;
+  return data;
 }
 
 function streamingRestartAction(clicker: string): any {
@@ -226,6 +260,35 @@ function depsWith(ds: DaemonSession | undefined) {
   } as any;
 }
 
+function mockRefreshedStreamingCard() {
+  buildStreamingCardJsonMock.mockImplementation((
+    current: DaemonSession,
+    _status?: Parameters<typeof buildStreamingCard>[5],
+    closeBusy?: Parameters<typeof buildStreamingCard>[30],
+  ) => buildStreamingCard(
+    SID, ROOT, 'https://example.com/term', 'Busy task', '', current.lastScreenStatus ?? 'idle',
+    'claude-code', 'hidden', undefined, undefined, false, false, 'zh', undefined, undefined,
+    false, undefined, undefined, undefined, undefined,
+    undefined, undefined, false, undefined, false, undefined, true,
+    undefined, undefined, undefined, closeBusy,
+  ));
+}
+
+function returnedCloseButton(result: any): any {
+  return result.card.data.elements
+    .filter((element: any) => element.tag === 'action')
+    .flatMap((element: any) => element.actions ?? [])
+    .find((button: any) => button.value?.action === 'close');
+}
+
+function expectZeroExtraMessages(deps: any) {
+  expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+  expect(deps.sessionReply).not.toHaveBeenCalled();
+  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+    expect(vi.mocked(mock)).not.toHaveBeenCalled();
+  }
+}
+
 function botWith(extraConfig: Record<string, unknown>) {
   vi.mocked(getBot).mockReturnValue({
     config: { ...BOT_CONFIG, ...extraConfig },
@@ -238,7 +301,14 @@ function botWith(extraConfig: Record<string, unknown>) {
 beforeEach(() => {
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
+  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+    vi.mocked(mock).mockClear();
+  }
+  buildStreamingCardJsonMock.mockReset();
+  buildStreamingCardJsonMock.mockReturnValue('{"elements":[]}');
   requestSessionRestartMock.mockClear();
+  legacyDelivery.deliver.mockClear();
+  legacyDelivery.schedule.mockClear();
   botWith({});
   vi.mocked(canTalk).mockReset();
   vi.mocked(canTalk).mockReturnValue(true);
@@ -293,6 +363,56 @@ describe('session tag card action', () => {
 // ─── close ────────────────────────────────────────────────────────────────
 
 describe('close card action', () => {
+  it('returns a warning and lets another topic in while earlier attachment preparation continues', async () => {
+    const ds = makeDs();
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
+    vi.useFakeTimers();
+    const result = vi.fn();
+    const close = handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID).then(result);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(result).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toast: { type: 'warning', content: expect.any(String) } }));
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(LARK_APP_ID, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+      expect(closeSessionMock).not.toHaveBeenCalled();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await close;
+    }
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+    expect(closeSessionMock).toHaveBeenCalledOnce();
+  });
+
+  it('bounds the adopt-card disconnect button the same way while preparation holds the gate', async () => {
+    const ds = makeDs({ adoptedFrom: 'tmux:botmux-src' });
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
+    vi.useFakeTimers();
+    const result = vi.fn();
+    const disconnect = handleCardAction(actionData('disconnect', ADMIN), depsWith(ds), LARK_APP_ID).then(result);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(result).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toast: { type: 'warning', content: expect.any(String) } }));
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(LARK_APP_ID, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+      expect(closeSessionMock).not.toHaveBeenCalled();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await disconnect;
+    }
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    await handleCardAction(actionData('disconnect', ADMIN), depsWith(ds), LARK_APP_ID);
+    expect(closeSessionMock).toHaveBeenCalledOnce();
+  });
+
   it('closes the session for a talk-only session owner and hands them the closed card', async () => {
     const ds = makeDs();
     const result = await handleCardAction(actionData('close', OWNER), depsWith(ds), LARK_APP_ID);
@@ -308,6 +428,21 @@ describe('close card action', () => {
     await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
 
     expect(closeSessionMock).toHaveBeenCalledWith(SID, expect.anything());
+  });
+
+  it('reconciles the legacy TMates outbox after a card close without treating the toast as an IM ack', async () => {
+    closeSessionMock.mockResolvedValueOnce({
+      ok: true,
+      outcome: 'closed_with_residual',
+      alreadyClosed: false,
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+    });
+
+    const result = await handleCardAction(actionData('close', ADMIN), depsWith(makeDs()), LARK_APP_ID);
+
+    expect(result).toMatchObject({ toast: { type: 'warning' } });
+    expect(legacyDelivery.schedule).toHaveBeenCalledExactlyOnceWith(SID);
+    expect(legacyDelivery.deliver).not.toHaveBeenCalled();
   });
 
   it('lets a direct-message user close the session they opened', async () => {
@@ -347,6 +482,143 @@ describe('close card action', () => {
     await handleCardAction(data, depsWith(makeDs()), LARK_APP_ID);
 
     expect(closeSessionMock).toHaveBeenCalledWith(SID, expect.anything());
+  });
+
+  it('closes a busy session immediately when the native dialog already confirmed it', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working', backgroundTaskCount: 2 });
+    const data = actionData('close', ADMIN);
+    data.action.value.confirm_busy = '1';
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledOnce();
+    expect(deliverEphemeralOrReplyMock.mock.calls[0][2]).not.toContain('确认关闭忙态会话');
+  });
+
+  it.each(['idle', 'working'] as const)('treats cancellation on an already-sent legacy card as a no-op while %s', async status => {
+    const ds = makeDs({ lastScreenStatus: status });
+    const deps = depsWith(ds);
+    const data = actionData('close', ADMIN);
+    data.action.value.busy_close_cancel = '1';
+    await handleCardAction(data, deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+  });
+
+  it('refreshes a stale idle-card click in place with a native-confirm close button and zero extra messages', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    expect(result.toast).toMatchObject({ type: 'warning' });
+    expect(result.toast.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+    const close = returnedCloseButton(result);
+    expect(close.value).toMatchObject({ action: 'close', confirm_busy: '1' });
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+  });
+
+  it('refreshes a background-only busy card without sending a confirmation card', async () => {
+    const ds = makeDs({ lastScreenStatus: 'idle', backgroundTaskCount: 3 });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    expect(result.toast.content).toContain(t('card.close_busy.reason_background', { count: 3 }, 'zh'));
+    const close = returnedCloseButton(result);
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_background', { count: 3 }, 'zh'));
+    expect(close.confirm.text.content).not.toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+  });
+
+  it('carries native confirmation onto the refreshed card when only daemon-queued input makes an idle screen busy', async () => {
+    const ds = makeDs({ lastScreenStatus: 'idle', pendingPrompt: 'queued follow-up' });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    const close = returnedCloseButton(result);
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_queued', undefined, 'zh'));
+  });
+
+  it('closes when the refreshed card is clicked again after native confirmation', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const first = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    const close = returnedCloseButton(first);
+
+    await handleCardAction({
+      operator: { open_id: ADMIN },
+      action: { value: close.value },
+      context: { open_message_id: 'om_clicked' },
+    }, deps, LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+  });
+
+  it('returns only a warning toast for an unconfirmed private snapshot, then honors native confirmation', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    const data = actionData('close', ADMIN);
+    data.action.value.visibility = 'private';
+    const result = await handleCardAction(data, deps, LARK_APP_ID);
+
+    expect(result.toast.type).toBe('warning');
+    expect(result.card).toBeUndefined();
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+
+    data.action.value.confirm_busy = '1';
+    await handleCardAction(data, deps, LARK_APP_ID);
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+  });
+
+  it('does not claim to patch an unmarked historical card whose delivery channel is unknown', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    const result = await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
+
+    expect(result.toast.type).toBe('warning');
+    expect(result.card).toBeUndefined();
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+  });
+
+  it('re-evaluates busy state after waiting for the turn-admission gate', async () => {
+    const ds = makeDs();
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
+    vi.useFakeTimers();
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const close = handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+    try {
+      await vi.advanceTimersByTimeAsync(500);
+      ds.lastScreenStatus = 'working';
+      file.resolve();
+      await preparing;
+      await vi.advanceTimersByTimeAsync(0);
+      const result = await close;
+      expect(result.toast.type).toBe('warning');
+      expect(returnedCloseButton(result).value.confirm_busy).toBe('1');
+      expect(closeSessionMock).not.toHaveBeenCalled();
+      expectZeroExtraMessages(deps);
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+    }
   });
 
   it('is silently blocked for a talk-only member who did not open the session', async () => {
@@ -403,6 +675,16 @@ describe('close card action', () => {
 
     expect(result).toBeUndefined();
     expect(closeSessionMock).not.toHaveBeenCalled();
+  });
+
+  it('shows the shared migration diagnostic when card resume refuses a legacy TMates row', async () => {
+    const { resumeSession } = await import('../src/core/session-manager.js');
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: false, error: 'legacy_tmates_retirement' });
+    const deps = depsWith(makeDs());
+
+    await handleCardAction(actionData('resume', ADMIN), deps, LARK_APP_ID);
+
+    expect(deps.sessionReply).toHaveBeenCalledExactlyOnceWith(ROOT, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID);
   });
 
   it('keeps restart operator-only for the session owner', async () => {

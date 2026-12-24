@@ -14,6 +14,10 @@
 import { messages as zhMessages } from './zh.js';
 import { messages as enMessages } from './en.js';
 import { type Locale, isLocale } from './types.js';
+import { currentPromptPreview } from './prompt-preview-context.js';
+
+export { runWithPromptPreview } from './prompt-preview-context.js';
+export type { PromptPreviewContext, PromptPreviewState } from './prompt-preview-context.js';
 
 export type { Locale } from './types.js';
 export { isLocale, SUPPORTED_LOCALES } from './types.js';
@@ -115,9 +119,35 @@ export function shippedText(key: string, locale?: Locale): string {
 export function t(key: string, params?: Record<string, string | number>, locale?: Locale): string {
   const loc = locale ?? defaultLocale;
   let tpl: string | undefined;
-  if (promptOverrideResolver) {
+  const preview = currentPromptPreview();
+  if (preview) {
+    tpl = preview.state.enabled ? preview.state.promptOverrides?.[loc]?.[key] : undefined;
+  } else if (promptOverrideResolver) {
     try { tpl = promptOverrideResolver(key, loc); } catch { tpl = undefined; }
   }
   if (tpl === undefined) tpl = dictionaries[loc]?.[key] ?? dictionaries.zh[key] ?? key;
-  return params ? interpolate(tpl, params) : tpl;
+  const rendered = params ? interpolate(tpl, params) : tpl;
+  preview?.onKey?.(key, rendered);
+  return rendered;
+}
+
+/**
+ * Return only the user customization override for an exact key/locale, or
+ * undefined when the key has no override (master switch off, preview disabled,
+ * resolver missing/throwing). Call sites that generate a richer default string
+ * (e.g. owner-specific mutation refusals) use this to preserve the priority of
+ * a legacy keyed override instead of silently dropping it.
+ */
+export function promptOverride(key: string, locale?: Locale): string | undefined {
+  const loc = locale ?? defaultLocale;
+  const preview = currentPromptPreview();
+  if (preview) {
+    return preview.state.enabled ? preview.state.promptOverrides?.[loc]?.[key] : undefined;
+  }
+  if (!promptOverrideResolver) return undefined;
+  try {
+    return promptOverrideResolver(key, loc);
+  } catch {
+    return undefined;
+  }
 }

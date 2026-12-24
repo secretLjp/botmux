@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import * as sessionStore from '../src/services/session-store.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { isRestartableSharedClient, isSharedAdoptSession } from '../src/core/shared-adopt.js';
+import { RestartCoordinator } from '../src/core/restart-coordinator.js';
 import {
   applyCliAutoTitleToSession,
   createCliAutoTitlePoller,
@@ -37,6 +44,131 @@ function setup() {
 }
 
 describe('fork identity acknowledgement', () => {
+  it('rolls back a failed native switch in SQLite, then keeps the first committed task boundary on replay', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-title-switch-'));
+    const appId = 'cli_title_switch';
+    vi.stubEnv('SESSION_DATA_DIR', dir);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    sessionStore.init(appId);
+    try {
+      const h = setup();
+      const session = sessionStore.createSession('oc_test', 'om_test', '开场', 'group', 'thread');
+      session.cliSessionId = 'parent';
+      sessionStore.updateSession(session);
+      Object.assign(h.ds, { session });
+      h.update.mockImplementation(sessionStore.updateSession);
+      const switchNative = () => h.handle({ type: 'cli_session_id', cliSessionId: 'replacement' });
+      const db = openDatabaseSyncNow(join(dir, 'session-stores', appId, 'sessions.db'))!;
+      try {
+        db.exec("CREATE TRIGGER reject_switch BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'switch blocked'); END");
+        expect(switchNative).toThrow(/switch blocked/);
+        expect(h.titlePatch).not.toHaveBeenCalled();
+        for (const row of [session, sessionStore.getSessionFresh(session.sessionId)!]) {
+          expect(row.cliSessionId).toBe('parent');
+          expect(row.dashboardTaskSinceMs).toBeUndefined();
+        }
+        db.exec('DROP TRIGGER reject_switch');
+      } finally { db.close(); }
+      const retriedAt = Date.now() + 15_000;
+      vi.setSystemTime(retriedAt);
+      switchNative();
+      expect(sessionStore.getSessionFresh(session.sessionId)).toMatchObject({
+        cliSessionId: 'replacement', dashboardTaskSinceMs: retriedAt,
+      });
+      vi.setSystemTime(retriedAt + 15_000);
+      switchNative();
+      expect(session.dashboardTaskSinceMs).toBe(retriedAt);
+      expect(sessionStore.getSessionFresh(session.sessionId)?.dashboardTaskSinceMs).toBe(retriedAt);
+      expect(h.titlePatch).toHaveBeenCalledTimes(1);
+    } finally {
+      sessionStore.init(appId, { owner: false });
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed after a real native-id rollback and recovers only after a successful replay', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-shared-native-rollback-'));
+    const appId = 'cli_shared_native_rollback';
+    const endpoint = 'unix:///tmp/shared-native-rollback.sock';
+    vi.stubEnv('SESSION_DATA_DIR', dir);
+    sessionStore.init(appId);
+    const coordinator = new RestartCoordinator({ timeoutMs: 60_000 });
+    try {
+      const session = sessionStore.createSession('oc_test', 'om_test', 'shared', 'group', 'thread');
+      Object.assign(session, {
+        cliId: 'codex', cliSessionId: 'native-before', existingAppServerEndpoint: endpoint,
+        backendType: 'tmux', status: 'active', larkAppId: appId,
+      });
+      sessionStore.updateSession(session);
+      const sent: any[] = [];
+      const ds: any = {
+        session, larkAppId: appId, workerGeneration: 1,
+        initConfig: { cliId: 'codex', cliSessionId: 'native-before', existingAppServerEndpoint: endpoint },
+        worker: { killed: false, send: (msg: any) => { sent.push(msg); return true; } },
+        workerReady: true, cliReady: true, hasHistory: true,
+      };
+      const handle = loadWorkerPoolMessageHandlers(['cli_session_id'], {
+        ds, workerGeneration: 1, effectiveCliId: 'codex', isLocalCliOpenReady: () => false, isSharedAdoptSession,
+        sessionStore: { updateSession: sessionStore.updateSession },
+        recordOwnershipForDaemonSession: () => {}, noteProjectAssociationChanged: () => {},
+        managedAuxUiSuppressed: () => true, syncAntigravityGroupTitle: () => {},
+        cliAutoTitlePoller: { trigger: () => {} }, scheduleStreamingCardTitlePatch: () => false,
+      });
+      const restartScope: any = {
+        RestartCoordinator, findActiveBySessionId: () => ds, controllerForSession: () => undefined,
+        isSessionTransferring: () => false, sessionContractPrimary: () => false,
+        isSessionLaunchModelBlockedError: () => false,
+        afterWorkerIpcBootstrap: (_worker: unknown, dispatch: () => void) => { dispatch(); return true; },
+        restartIpcReason: () => ({}), restartSessionEnvFields: () => ({}),
+        latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
+        latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined,
+        latestReplyDeliveryForRespawn: () => undefined, latestQoderPermissionModeForRespawn: () => undefined,
+        latestDisableCliBypassForRespawn: () => undefined, latestTriggerUserAuthForRespawn: () => undefined,
+        latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}),
+        latestClaudeAdvisorForRespawn: () => ({}),
+        callbacks: { getSessionWorkingDir: () => dir },
+        logger: { warn: () => {}, info: () => {}, error: () => {} }, tag: () => 'probe',
+        restartCoordinator: coordinator,
+      };
+      const requestRestart = loadWorkerPoolFunction<(subject: any, observer: any) => any>('requestSessionRestart', restartScope);
+      const db = openDatabaseSyncNow(join(dir, 'session-stores', appId, 'sessions.db'))!;
+      try {
+        db.exec("CREATE TRIGGER reject_native_switch BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'native switch blocked'); END");
+        expect(() => handle({ type: 'cli_session_id', cliSessionId: 'native-after' })).toThrow(/native switch blocked/);
+      } finally {
+        db.exec('DROP TRIGGER IF EXISTS reject_native_switch');
+        db.close();
+      }
+      // Real updateSession rollback re-pairs session/init to the OLD id. The
+      // independent failure marker must still stop the already-advanced worker.
+      expect(ds.session.cliSessionId).toBe('native-before');
+      expect(ds.initConfig.cliSessionId).toBe('native-before');
+      expect(sessionStore.getSessionFresh(session.sessionId)?.cliSessionId).toBe('native-before');
+      expect(ds.nativeCliSessionIdPersistenceFailed).toBe('native-after');
+      expect(isRestartableSharedClient(ds)).toBe(false);
+      const refused = requestRestart(ds, { source: 'slash', notify: () => {} });
+      expect(refused?.startFailure).toBeDefined();
+      expect(sent.filter(msg => msg?.type === 'restart')).toHaveLength(0);
+
+      handle({ type: 'cli_session_id', cliSessionId: 'native-after' });
+      expect(ds.session.cliSessionId).toBe('native-after');
+      expect(ds.initConfig.cliSessionId).toBe('native-after');
+      expect(ds.nativeCliSessionIdPersistenceFailed).toBeUndefined();
+      expect(isRestartableSharedClient(ds)).toBe(true);
+      const restarted = requestRestart(ds, { source: 'slash', notify: () => {} });
+      expect(restarted?.startFailure).toBeUndefined();
+      expect(sent.filter(msg => msg?.type === 'restart')).toHaveLength(1);
+      expect(sent.find(msg => msg?.type === 'restart')).toMatchObject({ reason: 'operator' });
+    } finally {
+      coordinator.reset();
+      sessionStore.init(appId, { owner: false });
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('an early observation of the parent cannot consume the persisted fork intent', () => {
     const h = setup();
     h.handle({ type: 'cli_session_id', cliSessionId: 'parent' });
@@ -68,6 +200,7 @@ describe('fork identity acknowledgement', () => {
     h.ds.initConfig.forkSession = false;
     h.handle({ type: 'cli_session_id', cliSessionId: 'replacement' });
     expect(h.ds.session).toMatchObject({
+      dashboardTaskSinceMs: expect.any(Number),
       cliSessionId: 'replacement', projectRouteRevision: 2, projectImportPending: false,
     });
     expect(h.update).toHaveBeenCalledExactlyOnceWith(h.ds.session);

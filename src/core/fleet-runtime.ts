@@ -30,15 +30,17 @@ import {
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
 import { resolveWecomFleetMembers } from './fleet-wecom-members.js';
-import { resolveDingtalkFleetMembers } from './fleet-dingtalk-members.js';
-import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../im/dingtalk/config/gateway-budgets.js';
-import { isDingtalkFleetMemberName } from '../im/dingtalk/contract/fleet-member.js';
+import {
+  isLegacyDingtalkFleetMemberName,
+  LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS,
+} from './legacy-dingtalk-fleet.js';
 import { WECOM_GATEWAY_KILL_TIMEOUT_MS } from '../im/wecom/config/gateway-budgets.js';
 import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
 import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdown-budgets.js';
 import type { FleetProcState, FleetState } from './fleet-supervisor-policy.js';
 import { FLEET_GRACEFUL_EXIT_CODE } from './fleet-supervisor-policy.js';
 import { botProcessName, parseBotConfigsJson } from '../setup/bot-config-editor.js';
+import { isBotEntryDisabled } from './bot-entry-disabled.js';
 import { resolveDaemonEnv } from '../cli/daemon-lifecycle-env.js';
 import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
@@ -318,9 +320,18 @@ export function resolveFleetBots(): FleetBotSpec[] {
 }
 
 /** Pure projection used by startup and regression tests. Cyclic handoff members
- * are intentionally absent; the dashboard is appended separately by
- * resolveFleetMembers(), so operators retain a recovery surface. */
-export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotSpec[] {
+ *  and explicitly disabled rows are intentionally absent; the dashboard is
+ *  appended separately by resolveFleetMembers(), so operators retain a
+ *  recovery surface. Raw array indexes are always preserved: a middle entry
+ *  being skipped must not shift later bots' BOTMUX_BOT_INDEX / process names.
+ *
+ *  `includeDisabled` is the raw-slot projection for stop-bot cleanup: it keeps
+ *  EVERY slot (including cyclic/retired rows), because a stop must be able to
+ *  address a process left over from before the row was disabled or retired. */
+export function resolveFleetBotsFromEntries(
+  list: readonly unknown[],
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec[] {
   const cyclicAppIds = new Set(findQuotaFallbackCycles(list as any[]).flat());
   // Rows on a removed CLI (gemini) are not started either: their daemon would
   // only exit on the same notice in a restart loop (see retired-cli.ts).
@@ -335,7 +346,10 @@ export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotS
       appId: typeof bot.larkAppId === 'string' ? bot.larkAppId : '',
       botIndex: index,
     };
-  }).filter(spec => !cyclicAppIds.has(spec.appId) && !retiredIndexes.has(spec.botIndex));
+  }).filter(spec => options.includeDisabled
+    || (!isBotEntryDisabled(list[spec.botIndex])
+      && !cyclicAppIds.has(spec.appId)
+      && !retiredIndexes.has(spec.botIndex)));
 }
 
 const LOG_DIR = join(CONFIG_DIR, 'logs');
@@ -399,18 +413,7 @@ export interface ResolveFleetMembersOptions {
  * keeps the Feishu bots or the dashboard from starting.
  */
 export function resolveFleetMembers(options: ResolveFleetMembersOptions = {}): FleetBotSpec[] {
-  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options), ...resolveDingtalkMembersOrNone(options)];
-}
-
-function resolveDingtalkMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
-  try {
-    const group = resolveDingtalkGroup(options.baseEnv ?? process.env);
-    for (const note of group.notes) options.log?.(`dingtalk: ${note}`);
-    return [...group.members];
-  } catch { options.log?.('dingtalk: configuration unavailable; connections not started'); return []; }
-}
-export function resolveDingtalkGroup(baseEnv: NodeJS.ProcessEnv): FleetGroupResolution & { notes: string[] } {
-  return resolveDingtalkFleetMembers({ distDir: fleetDistDir(), baseEnv });
+  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options)];
 }
 
 function resolveWecomMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
@@ -575,10 +578,10 @@ export const WECOM_FLEET_EXIT_WAIT_MS =
 export function fleetStopWaitMs(requestedMs: number, state: FleetState | null): number {
   const liveGateway = (state?.procs ?? []).some(p =>
     isWecomFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
-  const dingtalk = (state?.procs ?? []).some(p =>
-    isDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
+  const legacyDingtalk = (state?.procs ?? []).some(p =>
+    isLegacyDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
   return Math.max(requestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
-    dingtalk ? DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
+    legacyDingtalk ? LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
 }
 
 export interface StopFleetResult {
@@ -764,7 +767,10 @@ export interface WaitFleetOnlineResult {
   pending: string[];
 }
 
-function matchesFleetMember(member: string | FleetBotSpec, row: FleetStatusRow): boolean {
+function matchesFleetMember(
+  member: string | FleetBotSpec,
+  row: Pick<FleetStatusRow, 'name' | 'appId'>,
+): boolean {
   if (typeof member === 'string') return row.name === member;
   return !member.external && (member.entry ?? 'daemon') === 'daemon' && member.appId
     ? row.appId === member.appId
@@ -811,7 +817,7 @@ export function waitFleetOnline(
  *  restart or roll back an update. Their state is reported separately
  *  (wecomFleetMemberNames). */
 export function fleetHealthMembers(): FleetBotSpec[] {
-  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom' && m.group !== 'dingtalk');
+  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom');
 }
 
 /** Names of the WeCom members the supervisor is expected to run (desired
@@ -827,13 +833,27 @@ export function wecomFleetMemberNames(): string[] {
   }
 }
 
-/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json). */
-export function resolveFleetBotByAppId(appId: string): FleetBotSpec | null {
-  return resolveFleetBots().find((b) => b.appId === appId) ?? null;
+/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json).
+ *  Stop routing opts into disabled rows so a process left over from before the
+ *  operator set `disabled: true` can still be stopped by its stable slot. */
+export function resolveFleetBotByAppId(
+  appId: string,
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec | null {
+  const bots = options.includeDisabled
+    ? resolveFleetBotsFromEntries(readRawFleetBotEntries(), { includeDisabled: true })
+    : resolveFleetBots();
+  return bots.find((b) => b.appId === appId) ?? null;
+}
+
+function readRawFleetBotEntries(): readonly unknown[] {
+  const botsJson = join(CONFIG_DIR, 'bots.json');
+  if (!existsSync(botsJson)) return [];
+  return parseBotConfigsJson(readFileSync(botsJson, 'utf-8'), botsJson);
 }
 
 export type StartBotSupervisorResult =
-  | { ok: true; state: 'started' | 'already-online'; name: string }
+  | { ok: true; state: 'started' | 'already-online'; name: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'fleet_down' | 'timeout'; message: string; name?: string };
 
 export type StopBotSupervisorResult =
@@ -856,6 +876,7 @@ export function startBotViaSupervisor(
   idFactory: () => string,
   nowIso: () => string,
   timeoutMs = 30_000,
+  options: { requireFreshIncarnation?: boolean } = {},
 ): StartBotSupervisorResult {
   const spec = resolveFleetBotByAppId(appId);
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
@@ -868,8 +889,22 @@ export function startBotViaSupervisor(
   if (existing && existing.status === 'online' && existing.alive) {
     return { ok: true, state: 'already-online', name: existing.name };
   }
+  const commandId = idFactory();
+  const previousGenerations = options.requireFreshIncarnation
+    ? new Map(
+      (readFleetState(fleetStatePath())?.procs ?? [])
+        .filter(row => matchesFleetMember(spec, row))
+        .map(row => [row.name, row.generation] as const),
+    )
+    : new Map();
   enqueueFleetCommand(fleetCommandPath(), {
-    id: idFactory(), op: 'start-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
+    id: commandId,
+    op: 'start-bot',
+    name: spec.name,
+    appId: spec.appId,
+    botIndex: spec.botIndex,
+    at: nowIso(),
+    ...(options.requireFreshIncarnation ? { startCommandId: commandId } : {}),
   });
   if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
@@ -880,7 +915,21 @@ export function startBotViaSupervisor(
   for (;;) {
     const status = readFleetStatus();
     const online = status.supervisorAlive && status.rows.find(r => matchesFleetMember(spec, r) && r.status === 'online' && r.alive);
-    if (online) return { ok: true, state: 'started', name: online.name };
+    if (online) {
+      if (!options.requireFreshIncarnation) return { ok: true, state: 'started', name: online.name };
+      const recorded = readFleetState(fleetStatePath())?.procs
+        .find(row => row.name === online.name && row.pid === online.pid);
+      if (recorded && recorded.generation > (previousGenerations.get(recorded.name) ?? 0)
+        && recorded.startCommandId === commandId) {
+        return {
+          ok: true,
+          state: 'started',
+          name: online.name,
+          freshIncarnation: true,
+          generation: recorded.generation,
+        };
+      }
+    }
     if (Date.now() >= deadline) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内上线`, name: spec.name };
     sleepSyncMs(250);
   }
@@ -898,7 +947,7 @@ export function stopBotViaSupervisor(
   nowIso: () => string,
   timeoutMs = 15_000,
 ): StopBotSupervisorResult {
-  const spec = resolveFleetBotByAppId(appId);
+  const spec = resolveFleetBotByAppId(appId, { includeDisabled: true });
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
   const makeCommand = (): FleetCommand => ({
     id: idFactory(), op: 'stop-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),

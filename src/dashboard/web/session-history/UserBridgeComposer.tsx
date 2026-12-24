@@ -43,7 +43,6 @@ import {
   useAssistantDraft,
   type AssistantHistory,
 } from './AssistantComposer.js';
-import './UserBridgeComposer.css';
 
 export type {
   UserBridgeAttachment,
@@ -101,8 +100,8 @@ export interface UserBridgeComposerProps {
   /** Enables the in-shell private assistant mode when the session supports it. */
   assistantHistory?: AssistantHistory;
   assistantEnabled?: boolean;
-  assistantOwnerActions?: boolean;
   preferAssistant?: boolean;
+  assistantOwnerActions?: boolean;
 }
 
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];

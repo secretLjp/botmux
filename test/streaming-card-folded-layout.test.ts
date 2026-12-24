@@ -18,7 +18,7 @@ afterEach(() => {
 
 function build(options: {
   folded?: boolean;
-  cli?: 'codex' | 'claude-code' | 'traex' | 'mojo';
+  cli?: 'codex-app' | 'antigravity' | 'onlyloops' | 'codex' | 'claude-code' | 'traex' | 'mojo';
   mode?: 'hidden' | 'screenshot';
   status?: 'working' | 'idle' | 'limited';
   adopt?: boolean;
@@ -99,13 +99,60 @@ describe('streaming-card folded layout', () => {
     expect(build({ mode }).elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(true);
   });
 
-  it('restores the original direct action row and order without a More Actions panel', () => {
+  it.each(['codex-app', 'codex', 'traex', 'claude-code'] as const)(
+    'pins the compact %s terminal button first in the primary row, outside More Actions', cli => {
+      const card = build({ cli });
+      const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
+      const panel = moreActionsPanel(card);
+      const terminalButtons = buttons(card).filter(button => button.multi_url);
+      expect(terminalButtons).toHaveLength(1);
+      // First position of the primary action row, before execution details /
+      // retry / compact / stop / restart / close.
+      expect(primary.actions[0]).toBe(terminalButtons[0]);
+      expect(primary.actions[0].text.content).toBe('🖥️ 终端');
+      expect(primary.actions[0].type).toBe('primary');
+      // It must not also live in (or be duplicated into) the collapsed panel.
+      expect(panel).toBeDefined();
+      expect(buttons(panel)).not.toContain(terminalButtons[0]);
+      expect(buttons(panel).some(button => button.multi_url)).toBe(false);
+      expect(panel.expanded).toBe(false);
+      expect(terminalButtons[0].multi_url).toEqual(
+        buttons(build({ cli, folded: false })).find(button => button.multi_url).multi_url,
+      );
+    },
+  );
+
+  it('renders the English compact terminal label on the primary row', () => {
+    const card = JSON.parse(buildStreamingCard(
+      'session', 'root', 'https://terminal.example.test/s/session', 'Task', '', 'working', 'codex',
+      'hidden', 'nonce', undefined, false, true, 'en',
+    ));
+    const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
+    expect(primary.actions[0].text.content).toBe('🖥️ Terminal');
+  });
+
+  it.each([true, false])('keeps terminal visibility guards in folded=%s layout', folded => {
+    expect(buttons(build({ folded, hidden: ['terminal'] })).some(button => button.multi_url)).toBe(false);
+    expect(buttons(build({ folded, terminal: '' })).some(button => button.multi_url)).toBe(false);
+  });
+
+  it('keeps Codex App execution details directly accessible beside the primary controls', () => {
+    const card = build({ cli: 'codex-app', usage: { executionDetails: { token: 'opaque', count: 3 } } });
+    const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
+    expect(primary.actions.some((button: any) => button.value?.action === 'open_execution_details')).toBe(true);
+    expect(buttons(moreActionsPanel(card)).some(button => button.value?.action === 'open_execution_details')).toBe(false);
+  });
+
+  it('keeps the direct action row in classic layout with the terminal pinned first', () => {
     const card = build({ folded: false });
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
     expect(actions(card)).toEqual([
-      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
+      'terminal', 'toggle_display', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
     ]);
     expect(card.elements.find((element: any) => element.tag === 'action').layout).toBeUndefined();
+    const terminal = buttons(card).find(button => button.multi_url);
+    expect(terminal.type).toBe('primary');
+    expect(terminal.text.content).toBe('🖥️ 终端');
   });
 
   it.each(['codex', 'claude-code', 'traex', 'mojo'] as const)(
@@ -160,6 +207,43 @@ describe('streaming-card folded layout', () => {
     expect(actions(card)).not.toContain('terminal');
     expect(actions(card)).not.toContain('get_write_link');
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
+  });
+
+  it('offers OnlyLoops model selection and shows the pending session effort instead of the previous turn', () => {
+    const usage = reasoningUsage({ choices: ['low', 'medium', 'high'], selected: 'medium', pending: true, nextTurn: true, onlyloops: { modelPicker: true, currentModel: 'group/astra', models: ['group/astra', 'group/neon'] } });
+    const panel = moreActionsPanel(build({ cli: 'onlyloops', usage }));
+    const select = reasoningSelect(panel);
+    expect(select.initial_option).toBe('medium');
+    expect(select.options.map((o: any) => o.value)).toEqual(['low', 'medium', 'high']);
+    expect(select.value).toMatchObject({ expected_effort: 'medium', cli_id: 'onlyloops', card_nonce: 'nonce' });
+    const picker = panel.elements.find((e: any) => e.value?.action === 'session_model_pick');
+    expect(picker).toMatchObject({ tag: 'select_static', initial_option: 'group/astra', value: { expected_model: 'group/astra', card_nonce: 'nonce' } });
+    expect(picker.options.map((o: any) => o.value)).toEqual(['group/astra', 'group/neon']);
+    expect(walk(build({ cli: 'onlyloops', usage, adopt: true })).some(e => e.value?.action === 'session_model_pick')).toBe(false);
+  });
+
+  it.each([true, false])('shows OnlyLoops default or the observed effort with no session override (folded=%s)', folded => {
+    const usage = reasoningUsage({ selected: undefined, onlyloops: { modelPicker: true, currentModel: 'm', models: ['m', 'n'] } });
+    const render = () => build({ cli: 'onlyloops', folded, usage });
+    expect(reasoningSelect(render()).initial_option).toBe('high');
+    usage.reasoningEffort = undefined;
+    const card = render();
+    expect(reasoningSelect(card).placeholder.content).toContain('默认');
+    expect(reasoningSelect(card).initial_option).toBeUndefined();
+    expect(walk(card).filter(e => e.value?.action === 'session_model_pick')).toHaveLength(1);
+  });
+
+  it.each(['codex-app', 'antigravity'] as const)('omits the separate %s effort row in both layouts', cli => {
+    for (const folded of [true, false]) {
+      const usage = reasoningUsage({ selected: 'low', inline: { cli, model: 'm' } });
+      usage.model = 'provider/m';
+      usage.modelDisplayName = 'Alias';
+      usage.modelDisplayNameModel = usage.model;
+      const card = build({ cli, folded, usage });
+      expect(card.elements.some((e: any) => e.content?.includes('Alias'))).toBe(false);
+      expect(walk(card).filter(e => e.value?.action === 'set_reasoning_effort')).toHaveLength(0);
+      expect(reasoningSelect(build({ cli, folded, usage, adopt: true }))).toBeUndefined();
+    }
   });
 
   it('nests the reasoning selector and its scope note inside More Actions using native panel elements', () => {

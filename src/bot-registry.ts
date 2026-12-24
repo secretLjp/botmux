@@ -1,4 +1,5 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
+import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import {
   isQoderPermissionModeAllowed,
@@ -8,6 +9,8 @@ import {
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
+import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -30,6 +33,7 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
+import { isProtectedResultToolsConfig } from './core/plugins/mcp/protected-result-policy.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
@@ -74,15 +78,23 @@ import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
+import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
+import { normalizeTraceGroupSettings, type TraceScope } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
 import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
-import type { PricingOverrides } from './services/model-pricing.js';
+import {
+  DEFAULT_COST_DISPLAY,
+  isCostDisplayMode,
+  normalizePricingOverrides,
+  type CostDisplayMode,
+  type PricingOverrides,
+} from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
-import { normalizePricingOverrides } from './services/model-pricing.js';
+export { DEFAULT_COST_DISPLAY, type CostDisplayMode };
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
 import type { SessionTagConfig } from './services/session-tag-config.js';
 import { normalizeSessionTagConfig } from './services/session-tag-config-validation.js';
@@ -92,8 +104,9 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
+import { assertLarkClientAssertionConfig, clearClientAssertionCache, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { clearClientAssertionRegistry, clearTenantAccessTokenCache, syncClientAssertionApp } from './im/lark/lark-auth.js';
 import { parseCapture } from './services/knowledge-capture-config.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import {
   createDirectLarkClient,
   createHostedLarkClient,
@@ -105,8 +118,9 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
-import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
+import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
@@ -114,6 +128,7 @@ import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
+import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -139,6 +154,7 @@ import {
 import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-policy.js';
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
+import { normalizeTurnInactivityTimeoutMs } from './services/turn-inactivity-watchdog.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
@@ -1381,6 +1397,38 @@ export interface OncallChat {
 }
 
 /**
+ * Canonicalize raw `oncallChats` from bots.json / a committed RMW snapshot to
+ * the in-memory {@link OncallChat} shape: drop entries that are not objects
+ * with string `chatId`/`workingDir` and keep only those two fields (strips
+ * legacy extra keys). This is the single normalization boundary shared by
+ * `loadBotConfigs`, the mtime disk refresh, and post-commit memory publish, so
+ * a raw committed snapshot can never bypass loader filtering (#5885 review).
+ */
+export function normalizeOncallChats(raw: unknown): OncallChat[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OncallChat[] = [];
+  for (const c of raw) {
+    if (c && typeof c === 'object'
+      && typeof (c as { chatId?: unknown }).chatId === 'string'
+      && typeof (c as { workingDir?: unknown }).workingDir === 'string') {
+      out.push({ chatId: (c as { chatId: string }).chatId, workingDir: (c as { workingDir: string }).workingDir });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonicalize the auto-bind tombstone list to strings only. Mirrors the
+ * `loadBotConfigs` filter; a missing/non-array field normalizes to `[]` so a
+ * post-commit publish always represents the authoritative empty list instead
+ * of skipping the in-memory update (#5885 review).
+ */
+export function normalizeAutoboundChats(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string');
+}
+
+/**
  * Per-bot default for new group chats:
  *   - `enabled`     — when true, group chats first observed after `since` are
  *                     auto-bound to oncall on their first new-topic.
@@ -1396,8 +1444,16 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceGroupNameRegex?: string;
+  traceGroupNameRegexEnabled?: boolean;
+  traceScope?: TraceScope;
+  /** Set fail-closed when a persisted config contained a non-empty invalid traceScope. */
+  traceScopeInvalid?: true;
+  traceIncludePrivate?: boolean;
   traceRetentionDays?: number;
   traceBytedcli?: true;
+  traceThreadFollowup?: TraceFollowupSettings;
+  traceChatFollowup?: TraceFollowupSettings;
 }
 
 export interface SubstituteTarget {
@@ -1435,6 +1491,15 @@ export interface SubstituteModeConfig {
   excludedChats?: string[];
   /** When true, do not automatically DM the owner a control card for substitute-mode sessions. */
   disableControlCard?: boolean;
+  /** Send the generated final answer through an enabled im-user-bridge as the
+   *  authenticated owner. Default false preserves bot-identity delivery. */
+  replyAsOwner?: boolean;
+  /** Optional substitute-specific owner-send signature; absent inherits the
+   *  steward signature. One idempotent append layer prevents duplicate suffixes. */
+  ownerSendSignature?: string;
+  /** Hard read-only tool policy for dedicated substitute sessions. Default false
+   *  keeps the existing CLI/tool behaviour. */
+  readOnlyTools?: boolean;
   /** How the bot replies to a substitute-mode trigger:
    *  - 'thread' (default): reply in a Lark thread under the trigger message.
    *  - 'quote': quote-reply the trigger message without creating a new topic.
@@ -1609,6 +1674,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
   /**
+   * 持久化停用：该条目保留在 bots.json 原位置（不挪动后续 bot 的数组下标、
+   * 进程名与日志文件名），但 supervisor 的启动、重启和 watchdog 都不会拉起它，
+   * `botmux start-bot` 也不能覆盖该状态。与 {@link apiOnly} 不同：apiOnly 仍会
+   * 启动一个不连接飞书的 core-only daemon，disabled 不启动任何 bot daemon。
+   * 缺省 / false 保持原有行为。
+   */
+  disabled?: boolean;
+  /**
    * Core-only / headless 模式：该 bot 纯 HTTP 控制 API 驱动（trigger →
    * spawn → CLI → trigger-result），**不连接任何飞书**——boot 时跳过
    * open_id 探测、required-scope 校验、WSClient 事件订阅，也不投递飞书消息
@@ -1770,6 +1843,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   turnTimeoutMs?: number;
   /**
+   * Opt-in quiet-time watchdog for CLIs without a native turn timeout (for
+   * example Claude Code). The worker warns at half the threshold and settles
+   * an inactive turn as ambiguous at the threshold. Tool/transcript/output
+   * activity resets the window, so a continuously active long task is not
+   * killed. Absent disables the watchdog. Next worker fork picks it up.
+   */
+  turnInactivityTimeoutMs?: number;
+  /**
    * Per-bot dsh profile name. Only meaningful when `cliId === 'dsh'`:
    * the profile lives under ~/.dsh/profiles/<name>/ and contains the plugin
    * composition (cordis.yml + cordis.patch.yml). Defaults to 'botmux'.
@@ -1809,6 +1890,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * `additionalContext`, so the desktop user bubble stays clean. Missing/false
    * preserves the legacy XML-ish prompt byte-for-byte. Codex App only. */
   codexAppCleanInput?: boolean;
+  /** Feishu timeline detail for Codex and TraeX. Keep the original configuration key. */
+  codexAppProgress?: 'compact' | 'detailed';
   /** Opt-in Codex model-capacity continuation. Missing/false is off. Each
    * admitted task may inject up to two recovery inputs into native history. */
   codexCapacityRecovery?: boolean;
@@ -1816,6 +1899,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * or a dropped connection. Missing/false is off. Each admitted task may
    * inject up to five recovery inputs into native history. */
   codexTransientRecovery?: boolean;
+  /** Opt in only bot-sent automatic message listeners on Codex CLI. */
+  codexListenerTransientRecovery?: boolean;
   /** Experimental, off by default. When true, a structured-bridge failure
    * notice is not posted if this exact turn/attempt already delivered an
    * acknowledged explicit final. It trusts that final and does not compare it
@@ -2018,6 +2103,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   larkUserOwnerFallback?: boolean;
   /**
+   * 会话密钥证明（默认关闭）。
+   * 开启（true）时，内核追溯不到会话进程的调用（nohup/setsid 后台任务、被改挂父进程的子线程、
+   * 进程扫描超时）可凭本会话 lark-cli 绑定文件里的访问密钥，以会话主体取 bytedcli/codebase/git 凭据、
+   * git 提交作者和 `lark-cli --as user`。同一 UID 的进程都能读写绑定文件，密钥随会话存活并跟随当前会话主体，
+   * 开启即把同 UID 视为同一信任域。BOTMUX_AS 指定他人仍需当前回合证明。每次调用实时读取，改完立即生效。
+   */
+  sessionKeyProof?: boolean;
+  /**
    * Local file sandbox selection.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
    *     (Linux bwrap + macOS Seatbelt, identical semantics; see
@@ -2086,7 +2179,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   sandboxWithholdBotSecret?: boolean;
   /** Opt-in opaque plugin results. Requires a managed oncall sandbox. */
   protectedResults?: boolean;
-  protectedResultTools?: Record<string, string[]>;
+  protectedResultTools?: import('./core/plugins/mcp/protected-result-policy.js').ProtectedResultToolsConfig;
   /**
    * LEGACY read-isolation flag (pre fs-policy). The unified sandbox is
    * deny-by-default, so cross-bot read isolation is inherent — this flag is
@@ -2097,6 +2190,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** LEGACY: extra read-deny paths — auto-migrated into sandboxPaths.deny. */
   readDenyExtraPaths?: string[];
   backendType?: BackendType;
+  /**
+   * Transient migration origin: set in memory when a bots.json/config entry still
+   * spells the retired `pty` backend (which normalizes to `hc`). Never written
+   * back to bots.json. Lets the spawn path preserve the legacy OSC-CLI → tmux
+   * preference after the spelling has been normalized away.
+   */
+  backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
   /**
@@ -2137,7 +2237,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * worker AND the CLI are killed to reclaim memory, and the session
    * cold-resumes from its on-disk transcript on the next message. Unset → the
    * built-in default {@link DEFAULT_MAX_LIVE_WORKERS} (30); an explicit positive
-   * integer overrides it. Pure count-based: there is NO idle-time threshold.
+   * integer overrides it. Settled Codex HTTP rate-limit failures also qualify
+   * after their provider retry window. Idle sessions have no time threshold.
    * Configured per bot from the dashboard (Groups & Bots → bot card). Adopted
    * sessions are never suspended. See core/idle-worker-sweeper.ts.
    */
@@ -2269,6 +2370,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * createRepoWorktree。见 services/default-worktree.ts。
    */
   defaultWorkingDirAutoWorktree?: boolean;
+  /**
+   * Opt-in safety policy for automatic worktree creation. When true, ANY
+   * auto-worktree failure (non-git default dir, fetch/branch/worktree/add
+   * errors, checkout hook failure, permissions, etc.) refuses to start the
+   * session in `defaultWorkingDir`. Default false preserves the historical
+   * notice-and-fallback behavior. Explicit `/tw` failures already fail closed
+   * independently of this flag.
+   */
+  defaultWorkingDirAutoWorktreeFailClosed?: boolean;
   /** 自动 worktree 的创建中/成功提示，默认开启；false 时静默，异常仍提示。 */
   defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
@@ -2512,6 +2622,11 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   skills?: BotSkillPolicy;
   /**
+   * Optional per-bot Compiled Wiki configuration (L1 index pointer + read-only
+   * sandbox root). Missing inherits machine-wide `compiledWiki` in config.json.
+   */
+  compiledWiki?: CompiledWikiConfig;
+  /**
    * Custom footer brand label for cards this bot sends. Three states:
    *   • `undefined` (unset)  → default `[botmux](github)` link
    *   • `''` (empty)         → brand suppressed (footer shows only 发送给 if any)
@@ -2555,13 +2670,33 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * are unaffected.
    */
   showUsageQuota?: boolean;
+  /** Short timing, bare mentions and no routine completion suffix. */
+  replyFooterCompact?: boolean;
+  /**
+   * Session-cumulative cost display on cards (streaming card & reply-card footer):
+   *   • `'off'` (default / unset) → omit cost
+   *   • `'usd'`                   → show cost in USD (`$`)
+   *   • `'cny'`                   → show cost in CNY (`¥`)
+   * Falls back to `BUILT_IN_MODEL_PRICES` when `pricing` is unset (merging
+   * `pricing.models` / `pricing.usdCny` overrides when present). Display only —
+   * Usage Ledger and Budget Tracker stay strictly gated on explicit `pricing`.
+   */
+  costDisplay?: CostDisplayMode;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
+  /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */
+  replyFooterConsole?: boolean;
   replyFooterModel?: boolean;
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
+  /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
+  replyFooterTokens?: boolean;
+  /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
+  replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
+  /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
+  replyFooterSession?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */
@@ -2616,6 +2751,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link noCotChats} (`/cot off`).
   */
   cotEnabled?: boolean;
+  /** Whether CoT messages and unified reply card activity include internal
+   *  `thinking` blocks. Default ON (absent/undefined = show); explicit false
+   *  hides `thinking` while keeping mid-turn `text` narration and tool calls. */
+  cotShowThinking?: boolean;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
@@ -2713,12 +2852,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   followUpReply?: boolean;
   /**
-   * Opt-in (default off): when the AI watches a long-running background task
-   * (CI, builds, logs), keep intermediate waiting updates inside the
-   * thinking/progress fold instead of posting new chat messages; the initial
-   * reply, user-actionable questions, and the final report when the task
-   * finishes/fails/times out are still sent normally. Persisted only when
-   * true; pushed live to running workers via `set_fold_background_updates`.
+   * Default ON: when the AI watches a long-running background task (CI, builds,
+   * logs), keep intermediate waiting updates inside the thinking/progress fold
+   * instead of posting new chat messages; the initial reply, user-actionable
+   * questions, and the final report when the task finishes/fails/times out are
+   * still sent normally. Only explicit false is persisted; true/absent both mean
+   * enabled. Changes are pushed live via `set_fold_background_updates`.
    */
   foldBackgroundUpdates?: boolean;
   /**
@@ -2739,9 +2878,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   replyCardActions?: boolean;
   /**
-   * Per-bot opt-in for the「下一步」row above the last reply card's footer.
+   * Per-bot switch for the「下一步」row above the last reply card's footer.
    * Claude Code uses its native prompt suggestion. Codex generates a draft
-   * after replying that the user can edit and confirm. Off by default.
+   * after replying that the user can edit and confirm. Default ON (absent =
+   * on); only an explicit false persists and disables the row.
    */
   replyCardNextStep?: boolean;
   /**
@@ -2753,8 +2893,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * away summary only then, about 3 minutes after the turn) and reports focus
    * back on the next input, a web terminal opening, or the summary landing —
    * one extra background model call per recapped turn. A turn the CLI does
-   * not recap, and every other CLI, gets no panel. Default (undefined) keeps
-   * reply cards unchanged.
+   * not recap, and every other CLI, gets no panel. Ordinary sessions default
+   * ON (undefined = on); sandboxed / credential-isolated sessions retain the
+   * legacy default OFF and require an explicit true to opt in. Explicit false
+   * disables the panel and persists as false in both cases.
    */
   replyCardRecap?: boolean;
   /** Tri-state override for in-card task & sub-session progress display:
@@ -2972,6 +3114,19 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   autoAvoidApproval?: boolean;
   /**
+   * 文档评论里 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）：
+   *   - 'owner'：仅 bot owner 在评论里 @ 本 bot 时允许直接修改（默认）
+   *   - 'allowed-users'：本 bot 的允许名单成员（含 owner）在评论里 @ 本 bot 时允许直接修改
+   *   - 'doc-editors'：拥有该文档飞书编辑权限的评论人在评论里 @ 本 bot 时允许直接修改
+   *   - 'always'：任何人在评论里 @ 本 bot 时均允许直接修改
+   */
+  docCommentEditPolicy?: DocCommentEditPolicy;
+  /**
+   * 非 bot owner 在云文档评论里 @ 本 bot 时，是否先私信通知 bot owner（默认 true）。
+   * 设为 false 关闭该通知与通知失败拒答门禁，非 owner 评论直接响应。
+   */
+  docCommentNotifyOwner?: boolean;
+  /**
    * 允许 `botmux send --mention` @ 群内任意成员（用完整邮箱 / 手机号 / union_id /
    * open_id 指定），而不仅是本轮触发者（--mention-back）。默认 false：关闭时
    * --mention 只接受字面 open_id，传入邮箱等非 open_id 标识会被拒绝，避免模型
@@ -3093,9 +3248,13 @@ let parsedNativeSubagentRuntimeStatus = new WeakMap<BotConfig, NativeSubagentRun
 
 export function __testOnly_resetBotRegistry(): void {
   clearCodexInstanceBots();
+  __testOnly_resetHostedOAuthClient();
   bots.clear();
   activeOpenApiBaseUrls.clear();
   larkDomainConnections.clear();
+  clearClientAssertionCache();
+  clearTenantAccessTokenCache();
+  clearClientAssertionRegistry();
   parsedNativeSubagentRuntimeStatus = new WeakMap();
   loadedConfigPath = undefined;
   loadedConfigProvenance = undefined;
@@ -3105,6 +3264,7 @@ export function __testOnly_resetBotRegistry(): void {
   cachedLarkUploadHttpPool = undefined;
   usageDisplayCache = null;
   showUsageQuotaCache = null;
+  costDisplayCache = null;
   replyStyleCache = null;
 }
 
@@ -3300,7 +3460,7 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
   const clientParams = {
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizeLarkClientAssertionConfig(cfg.clientAssertion),
     domain,
     logger: larkLogger,
   };
@@ -3321,13 +3481,20 @@ export function registerBot(cfg: BotConfig): BotState {
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
   // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
   // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
+  clearClientAssertionCache(cfg.larkAppId);
+  clearTenantAccessTokenCache(cfg.larkAppId);
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
-  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
+  syncHostedOAuthTransport(cfg);
+  syncClientAssertionApp(cfg.larkAppId, normalizedAssertion);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3348,6 +3515,35 @@ export function registerBot(cfg: BotConfig): BotState {
   try { larkDomainConnections.get(cfg.larkAppId)?.switchDomain(openApiBaseUrl); }
   catch (error) { logger.warn(`[bot:${cfg.larkAppId}] OpenAPI 长连接热切失败: ${error instanceof Error ? error.message : String(error)}`); }
   return state;
+}
+
+/**
+ * Register every configured bot, skipping reserved `disabled` slots and
+ * isolating a single row's failure.
+ *
+ * A disabled row keeps its raw array position (so later bots keep their stable
+ * BOTMUX_BOT_INDEX) but must never build a Lark client: its stub may carry an
+ * empty secret, and `registerBot` → client construction throws
+ * `ClientAssertionError`. Callers used to run one `try { for … registerBot }`
+ * whose single catch aborted the loop, so that throw truncated registration of
+ * every healthy bot after the disabled row. Skipping disabled rows and catching
+ * per row keeps one bad entry from taking down the rest of the fleet.
+ */
+export function registerBotConfigs(
+  configs: readonly BotConfig[],
+  register: (cfg: BotConfig) => unknown = registerBot,
+): void {
+  for (const cfg of configs) {
+    if (isBotEntryDisabled(cfg)) continue;
+    try {
+      register(cfg);
+    } catch (error) {
+      logger.warn(
+        `[bot-registry] skip bot ${String(cfg?.larkAppId ?? '(unknown)')} during registration: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
 }
 
 /** The registry's view of `cfg.nativeSubagentRuntime`: normalizes the field in
@@ -3472,10 +3668,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   if (!state) return false;
   // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
   // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3508,10 +3708,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
 export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
   const state = getBot(larkAppId);
   // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3574,6 +3778,7 @@ export function hotReloadBotConfigSnapshot(
     ? { status: 'valid', policy: current.nativeSubagentRuntime! }
     : { status: nextRuntimeStatus };
   registerCodexInstanceBot(current);
+  syncHostedOAuthTransport(current);
   refreshBotOpenApiTransport(larkAppId);
   if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
     getTurnResultRuntime()?.clearBot(current.larkAppId);
@@ -3621,10 +3826,14 @@ export function createDetachedLarkClient(
   cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
   transport?: HostedLarkTransport,
 ): LarkClient {
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   if (cfg.larkTransport?.mode === 'hosted') {
     return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
@@ -3632,7 +3841,7 @@ export function createDetachedLarkClient(
   const client = createDirectLarkClient({
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizedAssertion,
     domain,
     logger: detachedLarkLogger,
   });
@@ -3721,6 +3930,35 @@ export function getStrictOwnerOpenId(larkAppId: string): string | undefined {
   const allResolved = entries.length > 0
     && entries.every(e => (bot.rawAllowedUserResolution.get(e) ?? (e.startsWith('ou_') ? e : undefined)) === only);
   return allResolved ? only : undefined;
+}
+
+/**
+ * Whether the configuration positively supports an *anonymous* Dashboard turn
+ * (the ownerless / deliberate multi-operator case).
+ *
+ * This is the inverse fail-closed condition for the owner-actor path. It is
+ * true only when:
+ *   - no owner is explicitly declared (`ownerOpenId` / `ownerUnionId`), AND
+ *   - every `allowedUsers` candidate is cleanly resolved to an app-scoped
+ *     `ou_` open_id. An empty list is the genuinely ownerless case; several
+ *     resolved `ou_` entries are the deliberate multi-operator case.
+ *
+ * Any declared owner (even one currently unresolved) or any email/union
+ * candidate lacking resolution evidence returns false: the caller must keep
+ * `actor:'owner'` so trigger-session fails closed with `owner_unresolved`
+ * rather than guessing an anonymous identity that downstream could attribute
+ * to the historical owner.
+ */
+export function ownerResolutionAllowsAnonymous(larkAppId: string): boolean {
+  const bot = bots.get(larkAppId);
+  if (!bot) return false;
+  if (explicitOwner(bot).declared) return false;
+  const entries = bot.config.allowedUsers ?? [];
+  return entries.every((entry) => {
+    const resolved = bot.rawAllowedUserResolution.get(entry);
+    const openId = resolved ?? (typeof entry === 'string' && entry.startsWith('ou_') ? entry : undefined);
+    return typeof openId === 'string' && openId.startsWith('ou_');
+  });
 }
 
 /**
@@ -3840,16 +4078,8 @@ function refreshRegisteredOncallChatsFromDisk(): void {
     const chats = new Map<string, OncallChat>();
     for (const entry of raw) {
       if (!entry || typeof entry.larkAppId !== 'string') continue;
-      const botChats: OncallChat[] = [];
-      if (Array.isArray(entry.oncallChats)) {
-        for (const chat of entry.oncallChats) {
-          if (chat && typeof chat.chatId === 'string' && typeof chat.workingDir === 'string') {
-            const normalized = { chatId: chat.chatId, workingDir: chat.workingDir };
-            botChats.push(normalized);
-            chats.set(normalized.chatId, normalized);
-          }
-        }
-      }
+      const botChats = normalizeOncallChats(entry.oncallChats);
+      for (const chat of botChats) chats.set(chat.chatId, chat);
       byAppId.set(entry.larkAppId, botChats);
     }
 
@@ -3930,11 +4160,17 @@ export function findOncallChatForAnyBot(chatId: string): OncallChat | undefined 
 let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } | null = null;
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
+let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
 export function normalizeShowUsageQuota(entry?: { showUsageQuota?: unknown }): boolean {
   return entry?.showUsageQuota !== false;
+}
+
+/** Default OFF: only explicit `'usd'` or `'cny'` enables card cost display. */
+export function normalizeCostDisplay(entry?: { costDisplay?: unknown }): CostDisplayMode {
+  return isCostDisplayMode(entry?.costDisplay) ? entry.costDisplay : DEFAULT_COST_DISPLAY;
 }
 
 /** Normalize a raw bots.json entry's usage-display intent to the enum, applying
@@ -4135,6 +4371,68 @@ export function resolveShowUsageQuota(larkAppId: string): boolean {
 }
 
 /**
+ * Resolve the per-bot session cost display mode (default `'off'`). Live
+ * registry first, disk bots.json second (so host `botmux send` sees hot
+ * `/config` updates), own-bot spawn env fallback for sandboxed / remote
+ * sessions where bots.json is unreadable.
+ */
+export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
+  const inMem = bots.get(larkAppId);
+  if (inMem) return normalizeCostDisplay(inMem.config);
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (!costDisplayCache || costDisplayCache.mtimeMs !== stat.mtimeMs) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const map = new Map<string, CostDisplayMode>();
+        if (Array.isArray(raw)) {
+          for (const entry of raw) {
+            if (entry && typeof entry.larkAppId === 'string') {
+              map.set(entry.larkAppId, normalizeCostDisplay(entry));
+            }
+          }
+        }
+        costDisplayCache = { mtimeMs: stat.mtimeMs, map };
+      }
+      const configured = costDisplayCache.map.get(larkAppId);
+      if (configured !== undefined) return configured;
+    } catch { /* isolated send: disk is intentionally unreadable */ }
+  }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_COST_DISPLAY' in process.env) {
+    return normalizeCostDisplay({ costDisplay: process.env.BOTMUX_COST_DISPLAY });
+  }
+  return DEFAULT_COST_DISPLAY;
+}
+
+/**
+ * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
+ * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Returns undefined when the bot or its pricing block is unavailable; callers
+ * must then fall back to the built-in table + default rate (display only).
+ */
+export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
+  try {
+    return getBot(larkAppId)?.config?.pricing;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
+export function parseBotPricingEnv(value: string | undefined): PricingOverrides | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    return normalizePricingOverrides(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Resolve the normalized sparse reply-style snapshot for a bot.
  *
  * Unlike hot display-only settings, a running CLI pane must keep the same
@@ -4264,11 +4562,15 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = env.BOTMUX_CORE_BACKEND;
+  const coreBackendRaw = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(coreBackendRaw);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
-  if (coreBackend) entry.backendType = coreBackend;
+  // Pass the RAW spelling into the parser: for the retired `pty` it normalizes
+  // to hc AND records backendTypeMigratedFrom so the OSC-CLI redirect survives.
+  // Assigning the already-normalized `hc` here would erase that origin.
+  if (coreBackendRaw) entry.backendType = coreBackendRaw;
   if (env.BOTMUX_CORE_MODEL) entry.model = env.BOTMUX_CORE_MODEL;
   if (env.BOTMUX_CORE_CODEX_AUTH_SYNC === 'isolated') entry.codexAuthSync = 'isolated';
   // Route through the normal parser so the synthesized entry gets identical
@@ -4485,6 +4787,12 @@ export function loadBotConfigAtIndex(index: number): BotConfig {
     throw new Error(`Bot config [${index}] does not exist (file: ${filePath})`);
   }
   const selectedAppId = String((entry as Record<string, unknown>).larkAppId ?? '');
+  if (isBotEntryDisabled(entry)) {
+    throw new Error(
+      `Bot config [${index}] is disabled (disabled: true). Remove "disabled" or set it to false, `
+      + 'then run `botmux restart` before starting this daemon.',
+    );
+  }
   const cyclicQuotaFallbackIds = warnAndCollectCyclicQuotaFallbackIds(parsed, selectedAppId);
   const entryCliId = (entry as Record<string, unknown>).cliId;
   if (retiredCli(entryCliId)) {
@@ -4671,6 +4979,7 @@ export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): re
 // Uncached config loads re-parse bots.json several times per turn; warn once
 // per bot and value for the life of the process.
 const warnedInvalidSubstituteAppIds = new Set<string>();
+const warnedInvalidTraceScopes = new Set<string>();
 
 export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   let parsed: unknown;
@@ -4688,10 +4997,35 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   const configs: BotConfig[] = [];
   for (let i = 0; i < parsed.length; i++) {
     const entry = parsed[i];
-    const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
     if (!entry.larkAppId || typeof entry.larkAppId !== 'string') {
       throw new Error(`Bot config [${i}]: larkAppId is required and must be a string`);
     }
+    if (entry.disabled !== undefined && typeof entry.disabled !== 'boolean') {
+      throw new Error(`Bot config [${i}]: disabled must be a boolean`);
+    }
+    if (isBotEntryDisabled(entry)) {
+      // Keep one output entry per raw array slot: Dashboard and other control
+      // surfaces use this array position as the stable BOTMUX_BOT_INDEX. A
+      // disabled row is never launched, so its stale secret/CLI/transport
+      // details must not make the rest of the registry fail to parse.
+      configs.push({
+        ...entry,
+        larkAppSecret: typeof entry.larkAppSecret === 'string' ? entry.larkAppSecret : '',
+        cliId: typeof entry.cliId === 'string' && entry.cliId ? entry.cliId : LEGACY_DEFAULT_CLI_ID,
+        disabled: true,
+      } as BotConfig);
+      continue;
+    }
+    // This is a safety switch: a typo must not silently degrade to fail-open.
+    if (entry.defaultWorkingDirAutoWorktreeFailClosed !== undefined
+      && typeof entry.defaultWorkingDirAutoWorktreeFailClosed !== 'boolean') {
+      throw new Error(`Bot config [${i}]: defaultWorkingDirAutoWorktreeFailClosed must be a boolean`);
+    }
+    if (entry.turnInactivityTimeoutMs !== undefined && entry.turnInactivityTimeoutMs !== null
+      && normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs) === undefined) {
+      throw new Error(`Bot config [${i}]: turnInactivityTimeoutMs must be a positive integer no greater than 2147483647`);
+    }
+    const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
     // Validate the `mojo` block through the SHARED normalizer, so a hand-edited
     // bots.json is held to exactly the same rules as `/config set mojo`.
     //
@@ -4844,12 +5178,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
     }
     if (entry.protectedResultTools !== undefined) {
-      if (entry.protectedResults !== true || !entry.protectedResultTools
-        || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
-        || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
-          !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
-          || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
-        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+      if (entry.protectedResults !== true || !isProtectedResultToolsConfig(entry.protectedResultTools)) {
+        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and valid legacy tool lists or protected plugin declarations`);
       }
     }
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
@@ -4857,6 +5187,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     if (entry.larkBotDocumentDelivery !== undefined && typeof entry.larkBotDocumentDelivery !== 'boolean') {
       throw new Error(`Bot config [${i}]: larkBotDocumentDelivery must be true or false`);
+    }
+    if (entry.sessionKeyProof !== undefined && typeof entry.sessionKeyProof !== 'boolean') {
+      throw new Error(`Bot config [${i}]: sessionKeyProof must be true or false`);
     }
     if (entry.protectedResults === true && (!(entry.sandbox === true || entry.sandbox === 'oncall')
       || entry.larkToolBinding === false)) {
@@ -4874,6 +5207,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const existingAppServer = normalizeExistingAppServerConfig(
       entry.existingAppServer,
       `Bot config [${i}].existingAppServer`,
+      entryCliId,
     );
     // Malformed input throws instead of degrading to off: an operator who typo'd
     // a tool name would otherwise believe a credential boundary is enforced
@@ -4902,11 +5236,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       }
     }
     if (existingAppServer) {
-      if (entryCliId !== 'codex' && entryCliId !== 'codex-app') {
-        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex" or "codex-app"`);
+      if (entryCliId !== 'codex' && entryCliId !== 'codex-app' && entryCliId !== 'antigravity') {
+        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex", "codex-app", or "antigravity"`);
       }
       if (entry.codexRpcInput === true) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
+      }
+      if (entryCliId === 'antigravity') {
+        // Match worker parsing byte-for-byte; no validator-only normalization.
+        const transport = antigravityTransport(entry.env);
+        if (transport !== 'terminal') {
+          throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+        }
       }
       if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);
@@ -4924,12 +5265,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let oncallChats: OncallChat[] | undefined;
     if (Array.isArray(entry.oncallChats)) {
-      oncallChats = entry.oncallChats
-        .filter((c: any) => c && typeof c.chatId === 'string' && typeof c.workingDir === 'string')
-        .map((c: any) => ({
-          chatId: c.chatId,
-          workingDir: c.workingDir,
-        }));
+      oncallChats = normalizeOncallChats(entry.oncallChats);
     }
 
     let allowedChatGroups: string[] | undefined;
@@ -4953,17 +5289,28 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
       const days = rawDefault.traceRetentionDays;
+      const traceThreadFollowup = normalizeTraceFollowup(rawDefault.traceThreadFollowup);
+      const traceChatFollowup = normalizeTraceFollowup(rawDefault.traceChatFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...normalizeTraceGroupSettings(rawDefault, (diagnostic, rawValue) => {
+          const shown = JSON.stringify(rawValue)?.slice(0, 80);
+          const field = diagnostic === 'invalid_trace_include_private' ? 'traceIncludePrivate' : 'traceScope';
+          const key = `${entry.larkAppId}\0${field}\0${shown}`;
+          if (warnedInvalidTraceScopes.has(key)) return;
+          warnedInvalidTraceScopes.add(key);
+          logger.warn(`[oncall-trace:${entry.larkAppId}] invalid ${field} ${shown}; failing closed to oncall_only`);
+        }),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
+        ...(traceChatFollowup ? { traceChatFollowup } : {}),
         ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
       };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
     if (Array.isArray(entry.defaultOncallAutoboundChats)) {
-      defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats
-        .filter((x: any): x is string => typeof x === 'string');
+      defaultOncallAutoboundChats = normalizeAutoboundChats(entry.defaultOncallAutoboundChats);
     }
 
     // Shared normalizer (with substitute-mode-store): keeps a disabled config's
@@ -5176,6 +5523,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
 
     const skills = readBotSkillPolicy(entry.skills);
+    const compiledWiki = normalizeCompiledWikiConfig(entry.compiledWiki);
     // Presence is semantic for plugins: [] is an exact "none" override, while
     // an absent field inherits the machine defaults.
     const plugins = Array.isArray(entry.plugins)
@@ -5238,7 +5586,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const normalizedQuotaFallbackChain = normalizeQuotaFallbackChainConfig(entry.quotaFallbackChain, {
       cliId: entryCliId,
       model,
-      backendType: typeof entry.backendType === 'string' ? entry.backendType : undefined,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5354,6 +5703,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         }
       })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
+      codexListenerTransientRecovery: entry.codexListenerTransientRecovery === true || undefined,
       codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
       noProgressNotify: entry.noProgressNotify === undefined ? undefined : normalizeNoProgressNotifyPolicy(entry.noProgressNotify),
@@ -5454,6 +5804,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Positive integer within the arm-able bound only; anything else → undefined
       // (= dsh runner watchdog stays disabled). See normalizeTurnTimeoutMs / MAX_TURN_TIMEOUT_MS.
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
+      turnInactivityTimeoutMs: normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
       // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
@@ -5494,6 +5845,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       disableCliBypass: entry.disableCliBypass === true,
       codexAppCleanInput: entry.codexAppCleanInput === true || undefined,
+      codexAppProgress: entry.codexAppProgress === 'detailed' || entry.codexAppProgress === 'compact' ? entry.codexAppProgress : undefined,
       // 显式 send / transcript 都保留；缺省按 defaultReplyDeliveryFor 解析。
       topicUnavailablePolicy: entry.topicUnavailablePolicy === 'stop' ? 'stop' : undefined,
       replyDelivery: entry.replyDelivery === 'transcript' || entry.replyDelivery === 'send' ? entry.replyDelivery : undefined,
@@ -5522,6 +5874,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
       larkBotDocumentDelivery: entry.larkBotDocumentDelivery,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
+      sessionKeyProof: entry.sessionKeyProof,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // only scratch is a string; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,
@@ -5545,7 +5898,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
-      backendType: entry.backendType,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -5610,6 +5964,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Only meaningful alongside defaultWorkingDir (仅默认目录 mode); only explicit
       // true is persisted (undefined = off) so bots.json stays clean.
       defaultWorkingDirAutoWorktree: entry.defaultWorkingDirAutoWorktree === true || undefined,
+      defaultWorkingDirAutoWorktreeFailClosed: entry.defaultWorkingDirAutoWorktreeFailClosed === true || undefined,
       defaultWorkingDirAutoWorktreeNotify: entry.defaultWorkingDirAutoWorktreeNotify === false ? false : undefined,
       chatReplyModes,
       chatMentionModes,
@@ -5658,6 +6013,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pluginRuntime: pluginRuntime && Object.keys(pluginRuntime).length > 0 ? pluginRuntime : undefined,
       envPolicy,
       skills,
+      compiledWiki,
       plugins,
       turnResults: entry.turnResults && typeof entry.turnResults === 'object' && entry.turnResults.enabled === true
         ? { enabled: true } : undefined,
@@ -5679,6 +6035,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : normalizeUsageDisplay(entry),
       // Default ON: only an explicit false hides 5h / 7d quota segments.
       showUsageQuota: entry.showUsageQuota === false ? false : undefined,
+      // Default OFF: persist only 'usd' or 'cny'.
+      costDisplay: normalizeCostDisplay(entry) === DEFAULT_COST_DISPLAY
+        ? undefined
+        : normalizeCostDisplay(entry),
       ...normalizeReplyFooter(entry),
       showReplyTiming: entry.showReplyTiming === true || undefined,
       // Retired final-only preference must not opt into an extra terminal card.
@@ -5700,6 +6060,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
       senderTag: entry.senderTag === false ? false : undefined,
@@ -5775,11 +6136,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
-      foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
+      foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
-      replyCardNextStep: entry.replyCardNextStep === true || undefined,
-      replyCardRecap: entry.replyCardRecap === true || undefined,
+      // Default ON: only an explicit false is meaningful/persisted (undefined = on).
+      replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
+      // Recap's default depends on isolation: explicit true must survive reload
+      // so a sandboxed / credential-isolated bot's legacy opt-in stays enabled.
+      replyCardRecap: typeof entry.replyCardRecap === 'boolean' ? entry.replyCardRecap : undefined,
       taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
       taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
         && Number.isFinite(entry.taskProgressMinSteps)
@@ -5886,6 +6250,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       soloGroupMentionBypass: entry.soloGroupMentionBypass === false ? false : undefined,
       autoAvoidApproval: entry.autoAvoidApproval === false ? false : undefined,
+      docCommentEditPolicy: (() => {
+        const p = parseDocCommentEditPolicy(entry.docCommentEditPolicy);
+        return p && p !== 'owner' ? p : undefined;
+      })(),
+      docCommentNotifyOwner: entry.docCommentNotifyOwner === false ? false : undefined,
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,

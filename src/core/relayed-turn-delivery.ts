@@ -40,7 +40,7 @@ export type RelayedTurnDeliveryResult =
   | { ok: false; status: 400 | 404 | 409; error: string };
 
 export async function recordRelayedTurnDelivery(input: {
-  ds: Pick<DaemonSession, 'session' | 'larkAppId' | 'chatId' | 'cliVersion' | 'managedTurnOrigin'> | undefined;
+  ds: Pick<DaemonSession, 'session' | 'larkAppId' | 'chatId' | 'cliVersion' | 'managedTurnOrigin' | 'turnNativeTurnIds'> | undefined;
   body: Record<string, unknown>;
   store: Pick<CompatibleFeedbackStore, 'findDeliveryByPlatformMessage' | 'recordTurnDelivery'>;
   webhookDestinations?: FeedbackWebhookDestination[];
@@ -69,6 +69,11 @@ export async function recordRelayedTurnDelivery(input: {
       ? { ok: true, deliveryId: existing.deliveryId, duplicate: true }
       : { ok: false, status: 409, error: 'message_already_recorded' };
   }
+  const dispatchAttempt = ds.managedTurnOrigin?.dispatchAttempt;
+  const nativeTurnId = dispatchAttempt === undefined
+    ? ds.turnNativeTurnIds?.get(turnId)
+    : (ds.turnNativeTurnIds?.get(`${turnId}\0${dispatchAttempt}`)
+      ?? (dispatchAttempt <= 1 ? ds.turnNativeTurnIds?.get(turnId) : undefined));
   const delivery = await store.recordTurnDelivery({
     botAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
@@ -76,12 +81,13 @@ export async function recordRelayedTurnDelivery(input: {
     // Same discriminator the in-process path uses for a bound turn.
     correlationDiscriminator: messageId,
     nativeSessionId: ds.session.cliSessionId,
+    ...(nativeTurnId ? { nativeTurnId } : {}),
     platform: 'lark',
     platformAppId: ds.larkAppId,
     platformMessageId: messageId,
     chatId: ds.chatId,
     topicRootId: ds.session.rootMessageId,
-    dispatchAttempt: ds.managedTurnOrigin?.dispatchAttempt,
+    dispatchAttempt,
     content,
     cliId: ds.session.cliId,
     cliVersion: ds.cliVersion,

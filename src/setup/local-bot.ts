@@ -1,4 +1,3 @@
-import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
@@ -8,6 +7,7 @@ import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 import { assertHostedCredentialFileReady } from '../im/lark/hosted/hosted-credential.js';
 import type { BotConfig } from '../bot-registry.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -94,7 +94,6 @@ export interface LocalBotRecord {
 
 /** JSON object written to bots.json. No app secret and no Feishu owner. */
 export function buildLocalBotRecord(draft: LocalBotDraft): LocalBotRecord {
-  if (isTMatesSelection(draft.cliId, draft.wrapperCli)) throw new Error('TMates requires a Feishu/Lark bot.');
   const displayName = draft.displayName?.trim() || undefined;
   const larkAppId = allocateLocalBotId(displayName ?? draft.name, draft.existingIds);
   const record: LocalBotRecord = {
@@ -122,6 +121,7 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  disabled?: boolean;
   /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
    *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
   openApiBaseUrl?: string;
@@ -156,6 +156,9 @@ export async function findInvalidFleetCredentials(
       invalid.push({ appId: '(无效条目)', reason: 'bots.json 条目必须是对象' });
       continue;
     }
+    // Disabled rows are reserved array slots, not launch candidates: never
+    // validate their old credentials or let them block a fleet start.
+    if (isBotEntryDisabled(bot)) continue;
     const rawAppId = typeof bot.larkAppId === 'string' ? bot.larkAppId : '';
     const rawAppSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
     if (rawAppId && opts.blockedBotIds?.has(rawAppId)) continue;
@@ -202,7 +205,7 @@ export async function findInvalidFleetCredentials(
         normalizeBrand(opts.brandOf(bot)),
         typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
       ).openApi;
-      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin, Boolean(assertionConfig?.oauthBaseUrl))) {
         invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
         continue;
       }

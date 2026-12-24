@@ -5,9 +5,12 @@
  * environment for the CLI probes it runs on behalf of that connection.
  */
 import type { BackendType } from '../../../adapters/backend/types.js';
+import { normalizeBackendType, parseEditableBackendType } from '../../../core/backend-type.js';
 import { validateCoreOnlyBotProfile, type CoreOnlyBotProfile } from '../../../core/core-only-bot-profile.js';
 import { isNativeGatewayReservedEnvKey, type NativeGatewayCoreProfile } from '../../../core/native-gateway-contract.js';
-import { NATIVE_GATEWAY_CORE_ENV, NATIVE_GATEWAY_CUSTOMIZATION_DIR_ENV } from '../../../core/runtime-mode.js';
+import {
+  NATIVE_GATEWAY_CORE_ENV, NATIVE_GATEWAY_CUSTOMIZATION_DIR_ENV, NATIVE_GATEWAY_MERGED_TURNS_ENV,
+} from '../../../core/runtime-mode.js';
 import { wecomCustomizationStoreDir } from '../../../services/customization-scope.js';
 import { resolve } from 'node:path';
 import {
@@ -84,10 +87,12 @@ export function wecomManagedCoreProfileEnvironment(config: WecomManagedCoreConfi
     ...settings.botConfig,
     ...(config.message?.goalStatusCard !== undefined ? { goalStatusCard: config.message.goalStatusCard } : {}),
   });
+  const backend = parseEditableBackendType(normalizeBackendType(settings.backend));
+  if (!backend) throw new Error('wecom_invalid_backend');
   return {
     BOTMUX_CORE_BOT_CONFIG: JSON.stringify(profile),
     BOTMUX_CORE_CLI: settings.cli,
-    BOTMUX_CORE_BACKEND: settings.backend,
+    BOTMUX_CORE_BACKEND: backend,
     BOTMUX_CORE_WORKING_DIR: resolve(settings.workingDirectory),
     ...(settings.model ? { BOTMUX_CORE_MODEL: settings.model } : {}),
   };
@@ -124,6 +129,8 @@ export function wecomManagedCoreEnvironment(
   Object.assign(env, {
     BOTMUX_CORE_ONLY: '1',
     [NATIVE_GATEWAY_CORE_ENV]: '1',
+    // The bridge closes each merged request but posts the shared answer once.
+    [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1',
     BOTMUX_CORE_SKIP_DOTENV: '1',
     BOTMUX_API_ONLY_BOT: settings.botId,
     BOTMUX_API_PORT: String(settings.port),

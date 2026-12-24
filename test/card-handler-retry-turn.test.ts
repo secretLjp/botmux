@@ -205,6 +205,7 @@ import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
 import { takePurgeClickRollback } from '../src/services/image-purge-recovery.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
+import { getBot } from '../src/bot-registry.js';
 
 const LARK_APP_ID = 'cli_app_1';
 const OWNER = 'ou_owner_user';
@@ -666,6 +667,32 @@ describe('purge_images_continue — behavioral dispatch', () => {
     expect(ds.session).toMatchObject(earlier);
   });
 
+  it.each([
+    ['cardless to card-producing', true, false],
+    ['card-producing to cardless', false, true],
+  ])('restores the pending card configuration after a rejected purge (%s)', async (_label, before, during) => {
+    const mockedGetBot = vi.mocked(getBot);
+    const previous = mockedGetBot.getMockImplementation();
+    mockedGetBot.mockImplementation(() => ({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', disableStreamingCard: during },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as never);
+    try {
+      const ds = makeDs({
+        lastScreenStatus: 'idle', streamCardPending: true, streamCardPendingTurnId: 'om_old',
+        streamCardPendingConfigSuppressed: before,
+      });
+      await handleCardAction(actionData(TURN, null, 'purge_images_continue'), depsWith(ds), LARK_APP_ID);
+      const retryTurnId = sendWorkerInputMock.mock.calls[0][2];
+      expect(ds.streamCardPendingConfigSuppressed).toBe(during);
+      takePurgeClickRollback(ds, retryTurnId)!.restoreTurnState();
+      expect(ds.streamCardPendingTurnId).toBe('om_old');
+      expect(ds.streamCardPendingConfigSuppressed).toBe(before);
+    } finally {
+      if (previous) mockedGetBot.mockImplementation(previous);
+    }
+  });
+
   it('keeps screen state a worker update replaced after the click', async () => {
     const ds = makeDs({ lastScreenStatus: 'limited', streamCardPending: true });
     await handleCardAction(actionData(TURN, null, 'purge_images_continue'), depsWith(ds), LARK_APP_ID);
@@ -1011,6 +1038,32 @@ describe('TRAE saved prompt recovery', () => {
     expect(JSON.stringify(card)).toContain('Describe this image');
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
     expect(ds.session.lastFailedTurn?.retryCount).toBe(0);
+  });
+  it('builds the editor card with the Feishu 1000-char input cap and a code-point-truncated default', async () => {
+    // 999 ASCII + 边界 emoji + 100 ASCII = 1100 code points，UTF-16 长度 1101。
+    const longPrompt = 'a'.repeat(999) + '😀' + 'b'.repeat(100);
+    const ds = trae({ userPrompt: longPrompt });
+    const result = await handleCardAction(actionData(TURN, null, 'edit_failed_prompt'), depsWith(ds), LARK_APP_ID);
+    const card = result?.card?.data as any;
+    const input = card.body.elements.find((e: any) => e.tag === 'form').elements
+      .find((e: any) => e.name === 'failed_prompt');
+    expect(input.max_length).toBeLessThanOrEqual(1000);
+    expect(input.max_length).toBeGreaterThanOrEqual(1);
+    expect(Array.from(input.default_value)).toHaveLength(1000);
+    expect(input.default_value).toBe('a'.repeat(999) + '😀');
+    expect(JSON.stringify(card)).toContain('1100');
+  });
+  it('keeps the persistence-layer edited-text cap above the card component cap', async () => {
+    // 卡片组件最多填 1000，但回调校验的持久化上限仍是 8000：超长伪造/其它入口
+    // 提交的 5000 字符文本不应被新的卡片上限误伤。
+    const ds = trae();
+    const data = actionData(TURN, null, 'retry_edited_prompt');
+    data.action.form_value = { failed_prompt: 'x'.repeat(5000), failed_image: 'keep' };
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(result?.toast.type).toBe('success');
+    expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+    const content = sendWorkerInputMock.mock.calls[0][1].content as string;
+    expect(content).toContain('x'.repeat(5000));
   });
   it.each(['keep', 'remove'])('submits edited text once with image choice %s', async image => {
     const ds = trae(); const data = actionData(TURN, null, 'retry_edited_prompt');

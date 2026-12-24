@@ -41,6 +41,7 @@ import {
   WORKFLOW_FEATURE_SKILLS,
   ASK_SKILL, ASK_SKILL_NAME,
   WHITEBOARD_SKILL, WHITEBOARD_SKILL_NAME,
+  DOC_COMMENT_SKILL, DOC_COMMENT_SKILL_NAME,
   CHAT_MANAGER_SKILL, CHAT_MANAGER_SKILL_NAME,
 } from './definitions.js';
 import {
@@ -175,7 +176,7 @@ export function resolveSkillInjectionModeForApp(
           if (launch?.redirected === false) return mode;
           const redirectInput = {
             cliId: launch?.cliId ?? bot.cliId,
-            backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+            backendType: launch?.backendType ?? bot.backendType ?? 'tmux',
             mojoConfig: bot.mojo,
             sandbox: bot.sandbox,
             readIsolation: bot.readIsolation,
@@ -254,7 +255,7 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
         // zero-injection) real skills dir and fail that bot's preflight.
         const resolvedEnv = resolveSessionEnv({
           bot: b,
-          backendType: b.backendType ?? 'pty',
+          backendType: b.backendType ?? 'tmux',
         });
         sd = adapter.resolveSkillsDir?.({
           baseEnv: buildSessionChildEnv(process.env, b.envPolicy, resolvedEnv.envUnset),
@@ -322,8 +323,8 @@ const COMPACT_CATALOG_DESCRIPTIONS: Record<string, { zh: string; en: string }> =
     en: 'Long-running multi-bot/multi-topic coordination and acceptance; use workflow for a bounded DAG, handoff for one bot.',
   },
   'botmux-ask': {
-    zh: '向用户发选择题或输入表单并等待机器可解析的回答；支持多题、预选和整卡提交。',
-    en: 'Ask choices or an input form and wait for a structured answer; supports multiple questions and defaults.',
+    zh: '向用户发选择题或输入表单并等待机器可解析的回答；默认选择题带跳过和选填输入，支持多题、预选和整卡提交。',
+    en: 'Ask choices or an input form and wait for a structured answer; offer skip and optional text for choices, with multiple questions and defaults.',
   },
   'botmux-whiteboard': {
     zh: '读写本地项目白板，保存摘要、决策、阻塞和交接上下文。',
@@ -428,6 +429,7 @@ export function builtinSkillContent(
     ...showableBuiltinSkills(isWorkflowFeatureEnabled(), isMultiTopicOrchestrationEnabled(env), workflowSessionKind(env)),
     { name: ASK_SKILL_NAME, content: ASK_SKILL },
     { name: WHITEBOARD_SKILL_NAME, content: WHITEBOARD_SKILL },
+    { name: DOC_COMMENT_SKILL_NAME, content: DOC_COMMENT_SKILL },
     { name: CHAT_MANAGER_SKILL_NAME, content: CHAT_MANAGER_SKILL },
   ];
   const shipped = all.find((d) => d.name === name)?.content;

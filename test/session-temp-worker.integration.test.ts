@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { attachTargetPersistenceAck, spawnNodeTsScript } from './helpers/ts-runner.js';
+import { envWithPrivateLegacyTmuxProbe } from './helpers/tmux-fence.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
@@ -21,7 +22,10 @@ function hasCompleteJson(path: string): boolean {
     return false;
   }
 }
-async function until(check: () => boolean, logs: string[], timeout = 15000): Promise<void> {
+// Real bun worker cold-start (loading the full worker module + deps) can exceed
+// 15s on a contended GitHub-hosted runner. This budget only waits for the init
+// observation files; the assertions cover temp-dir mapping, not startup speed.
+async function until(check: () => boolean, logs: string[], timeout = 60_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`Timed out: ${logs.join('')}`);
@@ -58,7 +62,7 @@ describe('real worker session temp injection', () => {
     const dataDir = join(root, '.botmux', 'data');
     const ambientTemp = join(root, 'ambient');
     const customTemp = join(root, 'data-disk', 'session-tmp');
-    mkdirSync(dataDir, { recursive: true }); mkdirSync(ambientTemp);
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 }); mkdirSync(ambientTemp);
     if (pinned) {
       mkdirSync(customTemp, { recursive: true, mode: 0o700 });
       // Once init pins the root, a later bad global edit must not move this worker.
@@ -80,21 +84,22 @@ setInterval(() => {}, 1000);
     const logs: string[] = [];
     const child = spawnNodeTsScript(resolve('test/fixtures/session-temp-worker-probe.ts'), [], {
       cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { ...process.env, HOME: root, USERPROFILE: root, SESSION_DATA_DIR: dataDir,
+      env: envWithPrivateLegacyTmuxProbe(root, { ...process.env, HOME: root, USERPROFILE: root, SESSION_DATA_DIR: dataDir,
         TMPDIR: ambientTemp, TMP: ambientTemp, TEMP: ambientTemp,
         BOTMUX_GLOBAL_CONFIG_FILE: join(root, 'config.json'),
         SESSION_TEMP_CLI_OBSERVATION: cliObservation, SESSION_TEMP_WORKER_OBSERVATION: workerObservation,
         BOTMUX_SESSION_ID: 'temp-env-probe', BOTMUX_TIME_SCALE: '0.05',
         LARK_APP_ID: 'app_temp_test', LARK_APP_SECRET: 'fixture-only',
-      },
+      }),
     });
     fixtures.push({ root, child, cliObservation });
+    attachTargetPersistenceAck(child);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.on('message', msg => logs.push(JSON.stringify(msg)));
     child.send({ type: 'init', sessionId: 'temp-env-probe', chatId: 'oc_temp', rootMessageId: 'om_temp',
       sessionTmpRoot: pinned ? customTemp : undefined,
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: cli, backendType: 'pty', prompt: '',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: cli, backendType: 'tmux', prompt: '',
       envPolicy: { mode }, larkAppId: 'app_temp_test', larkAppSecret: 'fixture-only',
     } satisfies DaemonToWorker);
     await until(() => hasCompleteJson(workerObservation) && hasCompleteJson(cliObservation), logs);
@@ -113,5 +118,5 @@ setInterval(() => {}, 1000);
       }
     }
     expect(existsSync(expected)).toBe(true);
-  }, 25000);
+  }, 120_000);
 });

@@ -130,10 +130,10 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(catchBlock).toContain('a retirement tombstone was recorded outside the sessions root');
   });
 
-  // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 pty/tmux 启动上
+  // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 hc/tmux 启动上
   // 调用；adopt / 外部 app-server / 非本地后端在 spawnCliBody 入口就拒绝。
   it('invokes the hook only for a fresh local launch and rejects unsupported shapes up front', () => {
-    const entryGuard = worker.indexOf("throw new Error('Runtime plugin requires a fresh local PTY or tmux launch')");
+    const entryGuard = worker.indexOf("throw new Error('Runtime plugin requires a fresh local tmux or hc launch')");
     const spawnBody = worker.indexOf('async function spawnCliBody(');
     expect(entryGuard).toBeGreaterThan(spawnBody);
     const hookGuard = worker.indexOf('if (runtimePlugin !== undefined && !willReattachPersistent) {');
@@ -141,7 +141,37 @@ describe('runtime plugin persistent-pane wiring', () => {
     // The rpc/backend re-check immediately before the hook remains.
     const hookBlock = worker.slice(hookGuard, hookGuard + 900);
     expect(hookBlock).toContain('codexRpcEngine');
-    expect(hookBlock).toContain("effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux'");
+    expect(hookBlock).toContain("effectiveBackendType !== 'tmux' && effectiveBackendType !== 'hc'");
+  });
+
+  // 源码结构护栏(K2)：beforeAgentSpawn 在巨型 spawn 闭包内执行，无法直接驱动真实钩子；
+  // 叶子发现的行为由 find-launched-cli-pid 的 VM 用例覆盖。这里守住两段无 seam 的接线：
+  // 必须保存钩子前的原 cliId/argv，并且只在 argv 真被改写的冷启动启用外部包装器叶子认证。
+  // reattach 只有插件指纹、没有本次进程身份，不能仅凭同 comm 换根。
+  it('records the pre-hook CLI target and gates leaf attestation on an actual argv rewrite', () => {
+    const capture = worker.indexOf('const runtimeHookLaunch = {');
+    const rewrite = worker.indexOf('runtimePluginRewrittenLaunch = {');
+    expect(capture).toBeGreaterThan(-1);
+    expect(rewrite).toBeGreaterThan(capture);
+    const captureBlock = worker.slice(capture, rewrite + 420);
+    expect(captureBlock).toContain('bin: spawnBin');
+    expect(captureBlock).toContain('args: [...spawnArgs]');
+    expect(captureBlock).toContain('cliId: effectiveCliId');
+    expect(captureBlock).toContain('runtimeHookLaunch.bin !== spawnBin');
+    expect(captureBlock).toContain('runtimeHookLaunch.args.some(');
+
+    const leafGate = worker.indexOf('const runtimePluginLeafCliId =');
+    expect(leafGate).toBeGreaterThan(rewrite);
+    const activeGate = worker.indexOf('const runtimePluginLeafActive =');
+    const activeExpression = worker.slice(activeGate, activeGate + 400);
+    expect(activeExpression).toContain('!actuallyReattachedPersistent && runtimePluginRewrittenLaunch !== undefined');
+    const gateExpression = worker.slice(leafGate, worker.indexOf('const generation =', leafGate));
+    expect(gateExpression).toContain('runtimePluginRewrittenLaunch!.cliId');
+    expect(worker).toContain('sandboxRequested || credentialOnlyBwrap || runtimePluginLeafCliId');
+    expect(worker).toContain('|| runtimePluginLeafActive');
+    expect(worker).toContain('rejectAmbiguousMatches: runtimePluginLeaf');
+    expect(worker).toContain('expectedCliProcStart: procStart');
+    expect(worker).toContain('procStart !== leafProcStart');
   });
 
   // 源码结构护栏(K2)：钩子 30s 超时拒绝可能与关闭/代次取代交叠；该拒绝必须归一为
@@ -222,5 +252,30 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(block).toContain('runtimePluginConfigured: runtimePlugin !== undefined');
     // The old runtime-only condition is gone.
     expect(worker).not.toMatch(/capturedSpawnCommand = runtime \|\| cfg\.triggerEnv/);
+  });
+
+  // 源码结构护栏(K2)：agy 1.5.30 unified 选槽开关必须在 runtime 插件钩子解析其 env
+  // 基线之前就盖到 childEnv（否则 pass-through 插件拿到的基线没有该键，最终 env 丢键，
+  // Linux 无 Secret Service 主机仍卡登录菜单）；并通过 planChildSpawnEnv 的 requiredEnv
+  // 在 freeze 之后再断言一次，allowlist 缩容插件也剥不掉。判定纯函数本身有行为测试。
+  it('stamps the agy force-file switch before the runtime hook and re-asserts it via requiredEnv', () => {
+    const decide = worker.indexOf('antigravityForceFileToken = shouldForceAntigravityFileTokenStorage(');
+    const hook = worker.indexOf('runtime = await resolveAgentRuntime(');
+    expect(decide).toBeGreaterThan(-1);
+    expect(hook).toBeGreaterThan(-1);
+    expect(decide).toBeLessThan(hook);
+    const stamp = worker.indexOf("if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';");
+    expect(stamp).toBeGreaterThan(-1);
+    expect(stamp).toBeLessThan(hook);
+    // The force-file switch is composed into the requiredEnv map (alongside the
+    // frozen shared-server HOME) before the planner, and that map is passed as
+    // requiredEnv so the freeze re-asserts it after an allowlist runtime plugin.
+    const requiredDecl = worker.indexOf('const requiredSpawnEnv = {');
+    expect(requiredDecl).toBeGreaterThan(-1);
+    const requiredBlock = worker.slice(requiredDecl, requiredDecl + 500);
+    expect(requiredBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
+    const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
+    const planBlock = worker.slice(plan, plan + 1400);
+    expect(planBlock).toContain('requiredEnv: Object.keys(requiredSpawnEnv)');
   });
 });

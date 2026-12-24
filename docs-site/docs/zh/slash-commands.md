@@ -19,8 +19,8 @@
 | `/lane close` | 安全关闭本人的独立 principal lane：有运行中/排队任务或未提交文件时拒绝，回收前先推送未发布提交，且不会自动合并或删除分支 |
 | `/retry` | 重试最近一个失败或被中断的 turn（10s 冷却） |
 | `/rewind [n\|n confirm]` | 回退会话上下文：不带参数列出最近检查点；`n` 预览、`n confirm` 回退到第 n 轮之前。仅 Claude Code，执行前自动备份 transcript，下条消息冷启动续上下文 |
-| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。支持 Claude Code、tmux/hc 后端且未开 RPC 输入的 Codex，以及 Qoder CLI（remote-runner、adopted 等会话除外）。Bot 或全局可设成默认开启、调整通知，见 [`idleAutoCompact`](/global-settings#idle-auto-compact) |
-| `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需命令操作权限（可通过 canTalkDaemonCommands 授权）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
+| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；有提问还没人回答、或在等人完成授权时不压缩，等完后重新计时；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。支持 Claude Code、tmux/hc 后端且未开 RPC 输入的 Codex，以及 Qoder CLI（remote-runner、adopted 等会话除外）。Bot 或全局可设成默认开启、调整通知，见 [`idleAutoCompact`](/global-settings#idle-auto-compact) |
+| `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需对话权限（canTalk：管理员与被授权在该会话对话的成员均可使用，grant 命令限制等显式约束仍生效）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
 | `/stop` | 中断当前 turn，保留会话；等价于流式卡片里的「停止」按钮 |
 | `/restart` | 重启 CLI 进程（保留 session 上下文） |
 | `/close` | 关闭会话并发送可恢复卡片（含 CLI 自身 resume 命令）。关闭后再发消息会开新会话 |
@@ -45,7 +45,7 @@
 | `/dash` | 等价于 `/dashboard link`：私密返回当前 Dashboard 管理首页完整链接（本机直连时形如 `http://<主机>:<端口>/?t=<token>#/`；开启远程访问或配置反代时改用对应地址；普通群仅你可见的临时卡，话题群/话题回复/单聊走私聊；仅 allowedUsers；`/dash` 与 `/dashboard link` 在群里免 @ 也能用；不创建会话或 worktree；token 轮换后重发即得新链接） |
 | `/dashboard trae-login [status\|cancel]` | 管理员通过私聊完成 Linux 宿主的原生 TRAE CLI 企业登录（需 flock/setpriv）；授权后仅在本机器人私聊发送 `/dashboard trae-login complete <请求ID> <完整回调URL>`，再用 status 核验。无需模型或活跃会话，10 分钟超时；不先退出已有账号。远程、wrapper、Forge、沙箱和设备隔离环境不支持。共享 TRAE_HOME 的会话使用同一登录账号。 |
 | `@机器人 /project enable\|status\|roles\|disable` | 在当前普通群启用、查看、配置 Agent 角色或退出项目群模式（仅 owner/allowedUsers；不占用会话槽位） |
-| `@机器人 /context-sharing on\|off\|status` | 开启、关闭或查看当前群的后台上下文共享（默认关闭；仅 owner/allowedUsers；不创建会话或启动额外模型回合） |
+| `@机器人 /context-sharing on\|on-demand\|strict\|off\|status` | 开启、切换查阅权限、关闭或查看本群上下文共享（默认关闭；仅 owner/allowedUsers；不启动额外模型回合） |
 | `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
 | `/vc prepare <会议链接或会议号> [--qa auto\|off]` | 将当前普通群设为会议准备群，开会后复用同一 Agent 会话；`--qa` 控制会中自动问答（默认 `auto`）。需在普通群的群聊会话里发，话题会话不支持。`/vc` 各子命令仅 bot owner 可用 |
 | `/vc status [会议号]` | 查看会议准备记录；带会议号只看这一场 |
@@ -99,6 +99,8 @@ botmux 日常运维
 Codex 容量不足自动续跑**默认关闭**。管理员可用 `/botconfig set codexCapacityRecovery on` 开启，`/botconfig set codexCapacityRecovery off` 关闭。开启后，Botmux 管理的 Codex / Codex App 飞书会话遇到明确的模型容量错误（`server_overloaded`）时，会在 15 秒、45 秒后各自动续跑一次。每次续跑会向原生会话追加一条恢复提示（每个任务最多两条），可能保留在模型上下文中，关闭开关不会删除已有历史。关闭时若存在待执行的恢复，会保存取消状态并只提示一次；重新开启或重启不会自动恢复这条旧任务。这不是只针对 modelhub 的识别，也不保证错误会在短时间内恢复。续跑沿用当前会话进度，不重发原始任务；新消息、`/stop` 或关闭会话会停止旧轮恢复。进程重启后，尚未执行的恢复与交接结果未知的恢复均停止并提示人工继续；已在执行的任务仍可正常交付成功结果，但晚到的容量失败不会再自动续跑，避免重放未能保存的取消操作。两次仍未恢复时显示失败卡，可稍后点击重试继续。普通 503、断流（由下方 `codexTransientRecovery` 单独控制）、鉴权和限额错误不进入这条恢复链，外部 adopt、HTTP 和会议接收会话也不受影响。
 
 Codex 网关暂态故障自动续跑同样**默认关闭**，与容量续跑相互独立：`/botconfig set codexTransientRecovery on` 开启，`off` 关闭，无需重启会话：开启从下一条用户消息起生效，关闭会让进行中的等待到期即停止并提示一次。开启后，Codex / Codex App 飞书会话遇到模型网关/上游 5xx（如 `503 Service Unavailable`）或连接中断时，会在 15、30、60、120、240 秒后依次自动续跑，最多 5 次；续跑期间不发失败卡，任一次成功就不再提示，5 次仍未恢复时只发一张失败卡。续跑方式、取消条件和重启语义与容量续跑相同；每个任务最多追加五条恢复提示。两个开关同时开启时，容量错误也按这条 5 次阶梯续跑。
+
+自动监听收到的 bot 消息另有独立开关 `codexListenerTransientRecovery`，**默认关闭**，可用 `/botconfig set codexListenerTransientRecovery on|off` 即时修改。它只给 Codex CLI 的这类监听轮次增加上述暂态故障续跑，包括原生失败终态只带 `internal_server_error`、没有 HTTP 状态的情况；续跑仍绑定原消息的应用、群、监听配置版本和发送 bot 身份，监听配置变化后不会续跑旧轮。普通输入、Codex App 和定时任务不因这个开关获得续跑；鉴权、请求无效、限流和额度错误仍直接失败。
 
 ### 在飞书里分叉当前会话 {#fork-session}
 
@@ -381,7 +383,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 主控会在每个项目轮次收到 Botmux 固定的项目状态协议：开始时读取持久状态，目标、阶段、当前推进、待办、阻塞或里程碑变化后及时更新。该协议与自定义 Role 分层注入，不会被 Role 的“仅首轮”策略或 Role 文案覆盖。项目首次正式立项时会在当前消息位置发送并置顶一张新的正式项目卡，再取消旧指引卡置顶；后续进展继续原地更新正式卡。
 
 - `@机器人 /project status`：查看主控、Worker 和项目是否已启动。
-- `@机器人 /project roles`：在当前群回复角色配置卡，只列当前项目的主控与 Worker，且只有触发卡片的管理员可操作。保存复用 `/role` 的群级角色文件，并按该 Bot 的现有注入策略生效：每轮注入模式从下一条消息生效，仅首轮模式在新会话或重建后生效。
+- `@机器人 /project roles` 在当前群回复角色配置卡，只列当前项目的主控与 Worker，且只有触发卡片的管理员可操作。保存复用 `/role` 的群级角色文件。修改会在该 Bot 按[注入方式](/roles#群级开关)下次发送角色时生效。
 - `@机器人 /project disable`：退出项目群模式；未启动的指引卡会取消置顶，已有项目数据会保留以便重新启用后继续。
 
 该命令只支持普通群，且仅 Bot 的 owner/allowedUsers 可以执行。重复执行 `enable` 不会覆盖已在 Dashboard 精选的 Worker 列表或自动纳入策略。Dashboard 可关闭“自动纳入新 Bot”，关闭后严格保留显式 Worker 名单；项目群配置区也会列出同一批 Agent，并可直接跳转到对应群角色编辑器。两种入口没有第二份角色配置。
@@ -392,17 +394,17 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 ```text
 @机器人 /context-sharing on
+@机器人 /context-sharing on-demand
+@机器人 /context-sharing strict
 @机器人 /context-sharing status
 @机器人 /context-sharing off
 ```
 
-开关按群生效，默认关闭。开启后，当前部署管理的 Bot 会旁听并保存本群已发布的消息；未被 @ 的 Bot 不会因此启动。它在下一次按原有 @ 规则正常唤醒时，收到自己遗漏的、带来源标注的背景。开关不会改变 @ 提及策略，也不会为补背景额外创建模型回合或会话。
+开关按群生效，默认关闭。开启后默认仅保存进度，不缓存旁听正文。每个机器人下次被 @ 时只收到当前群顶层或话题的新增条数和最早时间。开关不会改变 @ 规则或额外创建会话、启动模型。
 
 只有该 Bot 的真人 owner/`allowedUsers` 可以查看或修改开关；普通对话授权和其他 Bot 均不具备权限。私聊、API 虚拟会话不支持。配置 `promptInjection=none` 的会话明确不接收自动背景。
 
-默认每轮背景上限为 24,000 字符；保存上限为每群 30 天或 10,000 条。背景占用被唤醒模型的输入 token，但旁听本身不调用模型。范围只含已发布的群消息和资源引用，不含私聊、隐藏推理、未发布工具结果或私有文件。平台历史补拉失败、权限不足或超出保留期时，背景会带不完整范围提示，不会把缺失内容伪装成完整历史。
-
-`status` 和开启结果还会显示撤回事件订阅诊断。只有诊断原因为 `subscribed` 才表示应用配置已验证包含 `im.message.recalled_v1`；这不承诺平台推送 100% 到达。`update_submitted` 表示更新已提交但仍须在飞书开放平台发布新版本。未知、登录会话不可用或过期结果表示历史背景可能暂时保留已撤回消息，应检查该事件订阅后重试。关闭操作不会触发订阅检查或设置流程。
+首次或历史不完整时提示「未核实」。`on` 与 `on-demand` 等价：只提示条数和最早时间，缺前情时可用 `history` 和 `quoted` 查本群原文，结果可能保存在客户端会话中。`strict` 禁止补查。升级后旧正文群改为按需查阅，已有禁查的进度群仍禁查，管理员发 `on` 可切换。旧缓存不会自动删除。详见[多机器人协作](/multi-bot)。
 
 ## 📄 飞书文档评论入口
 

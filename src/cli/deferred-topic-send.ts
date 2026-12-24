@@ -1,3 +1,4 @@
+import { isNativeTopicId } from '../core/native-topic-id.js';
 import {
   readDeferredTopicBinding,
   withDeferredTopicBindingLock,
@@ -35,10 +36,28 @@ export interface DeferredTopicBindingStore {
   write(binding: DeferredTopicBinding): void | Promise<void>;
 }
 
-export function localDeferredTopicBindingStore(dataDir: string, sessionId: string): DeferredTopicBindingStore {
+export function localDeferredTopicBindingStore(
+  dataDir: string,
+  session: DeferredTopicSendSession,
+  readCurrentSession?: () => DeferredTopicSendSession | undefined,
+): DeferredTopicBindingStore {
+  const expected = session.deferredScheduleRun;
   return {
-    withLock: fn => withDeferredTopicBindingLock(dataDir, sessionId, fn),
-    read: () => readDeferredTopicBinding(dataDir, sessionId),
+    withLock: fn => withDeferredTopicBindingLock(dataDir, session.sessionId, fn),
+    read: () => readDeferredTopicBinding(dataDir, session.sessionId),
+    // The caller's session snapshot predates the lock. A recovery may have moved
+    // materialization ownership while this process waited; re-read it before any
+    // provider write, while the same lock still excludes a handoff.
+    ...(readCurrentSession ? { assertCanMaterialize: () => {
+      const latest = readCurrentSession();
+      const current = latest?.deferredScheduleRun;
+      if (!latest || !expected || latest.sessionId !== session.sessionId
+        || latest.chatId !== session.chatId || latest.larkAppId !== session.larkAppId
+        || !current || current.taskId !== expected.taskId || current.turnId !== expected.turnId
+        || current.routingAnchor !== expected.routingAnchor) {
+        throw new Error('deferred topic ownership changed before materialization');
+      }
+    } } : {}),
     write: binding => writeDeferredTopicBinding(dataDir, binding),
   };
 }
@@ -93,8 +112,8 @@ export async function dispatchDeferredTopicSend(opts: {
   content: string;
   msgType: string;
   uuid?: string;
-  sendRoot: (content: string, msgType: string, uuid: string) => Promise<string>;
-  sendTitleSeed: (title: string, uuid: string) => Promise<string>;
+  sendRoot: (content: string, msgType: string, uuid: string, onRootTopic: (id: string) => void) => Promise<string>;
+  sendTitleSeed: (title: string, uuid: string, onRootTopic: (id: string) => void) => Promise<string>;
   replyRoot: (rootMessageId: string, content: string, msgType: string, uuid?: string) => Promise<string>;
 }): Promise<DeferredTopicSendResult> {
   const run = opts.session.deferredScheduleRun;
@@ -102,7 +121,7 @@ export async function dispatchDeferredTopicSend(opts: {
 
   const store = opts.store
     ? await opts.store()
-    : localDeferredTopicBindingStore(opts.dataDir, opts.session.sessionId);
+    : localDeferredTopicBindingStore(opts.dataDir, opts.session);
   return store.withLock(async () => {
     const existing = store.read();
     if (existing) {
@@ -127,35 +146,27 @@ export async function dispatchDeferredTopicSend(opts: {
 
     store.assertCanMaterialize?.();
     const title = run.topicTitle?.trim();
-    let rootMessageId: string;
-    let messageId: string;
-    if (title) {
-      rootMessageId = await opts.sendTitleSeed(title, opts.session.sessionId);
-      const binding: DeferredTopicBinding = {
-        sessionId: opts.session.sessionId,
-        turnId: run.turnId,
-        chatId: opts.session.chatId,
-        larkAppId: opts.session.larkAppId,
-        routingAnchor: run.routingAnchor,
-        rootMessageId,
-        createdAt: new Date().toISOString(),
-      };
-      await store.write(binding);
-      messageId = await opts.replyRoot(rootMessageId, opts.content, opts.msgType, opts.uuid);
-    } else {
-      rootMessageId = await opts.sendRoot(opts.content, opts.msgType, opts.session.sessionId);
-      const binding: DeferredTopicBinding = {
-        sessionId: opts.session.sessionId,
-        turnId: run.turnId,
-        chatId: opts.session.chatId,
-        larkAppId: opts.session.larkAppId,
-        routingAnchor: run.routingAnchor,
-        rootMessageId,
-        createdAt: new Date().toISOString(),
-      };
-      await store.write(binding);
-      messageId = rootMessageId;
-    }
+    let threadId: string | undefined;
+    const onRootTopic = (id: string) => {
+      if (isNativeTopicId(id)) threadId = id;
+    };
+    const rootMessageId = title
+      ? await opts.sendTitleSeed(title, opts.session.sessionId, onRootTopic)
+      : await opts.sendRoot(opts.content, opts.msgType, opts.session.sessionId, onRootTopic);
+    // Persist the root before replying so a failed reply can reuse it.
+    await store.write({
+      sessionId: opts.session.sessionId,
+      turnId: run.turnId,
+      chatId: opts.session.chatId,
+      larkAppId: opts.session.larkAppId,
+      routingAnchor: run.routingAnchor,
+      rootMessageId,
+      ...(threadId ? { threadId } : {}),
+      createdAt: new Date().toISOString(),
+    });
+    const messageId = title
+      ? await opts.replyRoot(rootMessageId, opts.content, opts.msgType, opts.uuid)
+      : rootMessageId;
     return { handled: true, messageId, rootMessageId, materializedNow: true };
   });
 }

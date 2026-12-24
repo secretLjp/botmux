@@ -11,7 +11,7 @@ import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/co
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
-import { effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
 import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
@@ -61,7 +61,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
-    isTalkerScheduledTask, talkerSchedulePolicy, isSchedulePrivateDelivery,
+    isTalkerScheduledTask, originalTalkerGroupTurn, talkerSchedulePolicy, isSchedulePrivateDelivery,
     getBot: () => ({ config: {} }),
     parseScheduledTurnId,
     scheduledTaskExecutionChatMatches,
@@ -90,6 +90,22 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
   scope.talkerSchedulePolicyFor = (appId: string, target: { chatId: string; chatType: string; openId?: string }) =>
     effectiveTalkerSchedulePolicy(talkerSchedulePolicy(scope.getBot(appId).config),
       scope.isAssistantOwnerOfChat(appId, target.chatId, target.chatType, target.openId));
+  // Live talk/membership admission used by the talker management gate. Default
+  // to an allowed, present creator; individual tests override these to revoke.
+  scope.evaluateTalk = vi.fn(() => ({ allowed: true }));
+  scope.authorizeTalkerScheduleRun = authorizeTalkerScheduleRun;
+  scope.talkerAuthorityIdentityIntact = talkerAuthorityIdentityIntact;
+  scope.talkerScheduleRuntimeDeps = (appId: string, target: { chatId: string; chatType: 'group' | 'p2p'; openId?: string }) => ({
+    appId, knownPerson: () => undefined,
+    policy: () => scope.talkerSchedulePolicyFor(appId, target),
+    canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
+      scope.evaluateTalk(appId, chatId, openId, undefined, unionId, chatType).allowed,
+    resolveTargetOpenId: async (unionId: string) => {
+      const resolved = await scope.resolveTargetAppOpenId(appId, unionId);
+      return resolved.status === 'resolved' ? resolved.openId : undefined;
+    },
+    isChatMember: async (chatId: string, openId: string) => (await scope.listChatMemberOpenIds(appId, chatId)).includes(openId),
+  });
   const run = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { ds, record, scheduler, authorizeScheduleSelfManage, scope, run: () => run({}, {}) };
 }
@@ -214,7 +230,7 @@ describe('managed schedule mutation route', () => {
   it.each(['pause', 'remove'])('refuses a non-administrator in the original topic who asks to %s a bot policy task', async action => {
     const h = botPolicyTaskInTopic(action, 'om_member');
     h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
     expect(h.scheduler.disableTask).not.toHaveBeenCalled();
   });
@@ -544,9 +560,67 @@ describe('managed schedule mutation route', () => {
     h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
     h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
       originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', schedule: 'every 4h' });
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
+
+  // #5259: in a shared chat-scope group the persisted session owner is the first
+  // sender (a non-admin member A), while a later turn is driven by administrator
+  // B. The route must key admission off the CURRENT turn caller's live admin
+  // verdict, never off the frozen session owner.
+  it.each(['update', 'pause', 'resume', 'remove', 'run'] as const)(
+    'admits current administrator B to %s despite the chat-scope session frozen to member A',
+    async action => {
+      const h = harness(action);
+      h.record.kind = 'direct';
+      h.ds.scope = 'chat';
+      h.ds.session.scope = 'chat';
+      h.ds.session.ownerOpenId = 'ou_member_a';
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_admin';
+      h.record.task.ownerOpenId = 'ou_admin';
+      h.record.task.enabled = true;
+      const res = await h.run();
+      expect(res.status, JSON.stringify(res.value)).toBe(200);
+    },
+  );
+
+  it('refuses the frozen non-admin owner A editing an administrator-owned task (#5259)', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.ds.scope = 'chat';
+    h.ds.session.scope = 'chat';
+    h.ds.session.ownerOpenId = 'ou_member_a';
+    h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member_a';
+    h.record.task.ownerOpenId = 'ou_admin';
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', prompt: 'A tries to edit B task' });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(['pause', 'remove'] as const)(
+    'reports schedule_mutation_operator_denied (not current_human_required) when a non-admin human replies in a scheduled-task thread to %s it',
+    async action => {
+      const h = harness(action, 'om_human_reply');
+      h.record.kind = 'direct';
+      h.ds.scope = 'thread';
+      h.ds.session = {
+        sessionId: 's1',
+        scope: 'thread',
+        creationSource: 'schedule',
+        rootMessageId: 'om_schedule_root',
+        scheduledRun: { taskId: 'a1b2c3d4', runId: 'r1', turnId: 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc' },
+      };
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
+      expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
+      expect(h.scheduler.disableTask).not.toHaveBeenCalled();
+      expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+
+      // An administrator replying in the same scheduled-task thread succeeds.
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_admin';
+      expect(await h.run()).toMatchObject({ status: 200, value: { ok: true } });
+    },
+  );
 
   it('requires a new authorization to change a delegated task canonical input', async () => {
     const h = harness('update');
@@ -805,14 +879,58 @@ function talkerOwnerHarness(action: 'update' | 'remove' | 'pause' | 'resume' | '
   h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_talker';
   h.ds.activeInteractiveTurn.caller.requestUserUnionId = 'on_talker';
   h.record.kind = 'direct';
+  h.record.runScopes = [];
+  h.record.selfManage = false;
   h.record.controlOpenId = 'ou_talker';
   h.record.controlUnionId = 'on_talker';
   h.record.task = { ...h.record.task, enabled: true, ownerAccess: 'talk', ownerOpenId: 'ou_talker', ownerUnionId: 'on_talker' };
   h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true } });
+  // A currently admitted creator: talk allowed, still a group member, union
+  // resolves back to the same app-scoped open id.
+  h.scope.evaluateTalk = vi.fn(() => ({ allowed: true }));
+  h.scope.listChatMemberOpenIds = vi.fn(async () => ['ou_talker']);
+  h.scope.resolveTargetAppOpenId = vi.fn(async () => ({ status: 'resolved', openId: 'ou_talker' }));
   return h;
 }
 
 describe('talker-owned schedule management', () => {
+  it.each(['unchanged', 'disabled', 'new destination', 'lost turn'])(
+    'rechecks group authority after the membership wait without Contact (%s)', async change => {
+      const h = talkerOwnerHarness('pause');
+      h.record.targetTurnId = 'om_create';
+      h.record.runtimeRootRepairProvenance = 'authority';
+      Object.assign(h.record.task, { larkAppId: 'cli_target', creatorLarkAppId: 'cli_target',
+        creatorChatId: 'oc_chat', chatType: 'group' });
+      h.scope.resolveTargetAppOpenId = vi.fn(async () => ({ status: 'definitive' }));
+      h.scope.listChatMemberOpenIds = vi.fn(async () => {
+        const fresh = { ...h.record, task: { ...h.record.task } };
+        if (change === 'disabled') h.scope.getBot = () => ({ config: {} });
+        if (change === 'new destination') fresh.task.resultDelivery = { users: [], chats: ['oc_other'] };
+        if (change === 'lost turn') delete fresh.targetTurnId;
+        h.scope.scheduleAuthorityStore.getRecord = () => fresh;
+        return ['ou_talker'];
+      });
+      expect((await h.run()).status).toBe(change === 'unchanged' ? 200 : 403);
+      expect(h.scheduler.disableTask).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      expect(h.scope.resolveTargetAppOpenId).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects concurrent resultDelivery updates during Contact wait for p2p / non-original-group talker tasks (#5746)', async () => {
+    const h = talkerOwnerHarness('pause');
+    h.ds.chatType = 'p2p';
+    h.record.task = { ...h.record.task, chatType: 'p2p' };
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.scope.scheduleAuthorityStore.getRecord = () => ({
+        ...h.record,
+        task: { ...h.record.task, resultDelivery: { users: [], chats: ['oc_other'] } },
+      });
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.disableTask).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['pause', 'disableTask'], ['resume', 'enableTask'], ['remove', 'removeTask'], ['run', 'runTaskNow'],
     ['update', 'updateTask'],
@@ -823,18 +941,18 @@ describe('talker-owned schedule management', () => {
   });
 
   it.each([
-    ['someone else\'s talker task', (h: ReturnType<typeof harness>) => { h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other'; }],
-    ['an administrator-created task', (h: ReturnType<typeof harness>) => { delete h.record.task.ownerAccess; }],
-    ['a delegated task', (h: ReturnType<typeof harness>) => { h.record.kind = 'delegated'; }],
-    ['a task in another chat', (h: ReturnType<typeof harness>) => { h.record.task.chatId = 'oc_elsewhere'; }],
-    ['the switch turned off', (h: ReturnType<typeof harness>) => { h.scope.getBot = () => ({ config: {} }); }],
-    ['a union_id that no longer matches', (h: ReturnType<typeof harness>) => { h.record.controlUnionId = 'on_someone'; }],
-    ['a record without a controller union', (h: ReturnType<typeof harness>) => { delete h.record.controlUnionId; }],
-    ['a bot caller', (h: ReturnType<typeof harness>) => { h.ds.activeInteractiveTurn.caller.senderType = 'bot'; }],
-  ])('refuses a non-administrator on %s', async (_label, arrange) => {
+    ['someone else\'s talker task', (h: ReturnType<typeof harness>) => { h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other'; }, 'schedule_mutation_operator_denied'],
+    ['an administrator-created task', (h: ReturnType<typeof harness>) => { delete h.record.task.ownerAccess; }, 'schedule_mutation_operator_denied'],
+    ['a delegated task', (h: ReturnType<typeof harness>) => { h.record.kind = 'delegated'; }, 'schedule_mutation_operator_denied'],
+    ['a task in another chat', (h: ReturnType<typeof harness>) => { h.record.task.chatId = 'oc_elsewhere'; }, 'schedule_mutation_operator_denied'],
+    ['the switch turned off', (h: ReturnType<typeof harness>) => { h.scope.getBot = () => ({ config: {} }); }, 'schedule_mutation_operator_denied'],
+    ['a union_id that no longer matches', (h: ReturnType<typeof harness>) => { h.record.controlUnionId = 'on_someone'; }, 'schedule_mutation_operator_denied'],
+    ['a record without a controller union', (h: ReturnType<typeof harness>) => { delete h.record.controlUnionId; }, 'schedule_mutation_operator_denied'],
+    ['a bot caller', (h: ReturnType<typeof harness>) => { h.ds.activeInteractiveTurn.caller.senderType = 'bot'; }, 'schedule_mutation_current_human_required'],
+  ])('refuses a non-administrator on %s', async (_label, arrange, expectedError) => {
     const h = talkerOwnerHarness('remove');
     arrange(h);
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: expectedError } });
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
   });
 
@@ -854,6 +972,144 @@ describe('talker-owned schedule management', () => {
     h.scope.getDashboardAdminOpenIds = () => ['ou_talker'];
     expect((await h.run()).status).toBe(200);
     expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['update', 'applyManagedScheduleUpdate'],
+    ['resume', 'enableTask'],
+    ['run', 'runTaskNow'],
+    ['pause', 'disableTask'],
+    ['remove', 'removeTask'],
+  ] as const)('rechecks live talk before %s for a talker owner', async (action, writeMethod) => {
+    const h = talkerOwnerHarness(action);
+    h.scope.evaluateTalk = vi.fn(() => ({ allowed: false }));
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    if (writeMethod === 'applyManagedScheduleUpdate') {
+      expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+    } else {
+      expect(h.scheduler[writeMethod]).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ['update', 'applyManagedScheduleUpdate'],
+    ['resume', 'enableTask'],
+    ['run', 'runTaskNow'],
+    ['pause', 'disableTask'],
+    ['remove', 'removeTask'],
+  ] as const)('refuses %s when the talker creator has left the group', async (action, writeMethod) => {
+    const h = talkerOwnerHarness(action);
+    h.scope.listChatMemberOpenIds = vi.fn(async () => []);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    if (writeMethod === 'applyManagedScheduleUpdate') {
+      expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+    } else {
+      expect(h.scheduler[writeMethod]).not.toHaveBeenCalled();
+    }
+  });
+
+  it('fails closed when the talk evaluation lookup errors', async () => {
+    const h = talkerOwnerHarness('resume');
+    h.scope.evaluateTalk = vi.fn(() => { throw new Error('lark talk store unavailable'); });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.enableTask).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the group membership lookup errors', async () => {
+    const h = talkerOwnerHarness('remove');
+    h.scope.listChatMemberOpenIds = vi.fn(async () => { throw new Error('membership unavailable'); });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+  });
+
+  it('denies when the policy switch is revoked during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.scope.getBot = () => ({ config: {} });
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('denies when the live turn changes during the admission waits', async () => {
+    const h = talkerOwnerHarness('run');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.managedTurnOrigin.turnId = 'om_next_turn';
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
+
+  it('denies when the same turn republishes a rotated capability during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.managedTurnOrigin.capability = 'd'.repeat(64);
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('denies when the worker generation advances during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.workerGeneration += 1;
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('run observes a pause that landed during the admission waits', async () => {
+    const h = talkerOwnerHarness('run');
+    const pausedRecord = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : pausedRecord;
+      }),
+    };
+    const result = await h.run();
+    expect(result).toMatchObject({ status: 409, value: { error: 'schedule_task_disabled' } });
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['swapped owner union', (r: any) => ({ ...r, task: { ...r.task, ownerUnionId: 'on_other' } })],
+    ['a claim marker', (r: any) => ({ ...r, task: { ...r.task, runAsClaim: { openId: 'ou_claimant' } } })],
+    ['delegated run scopes', (r: any) => ({ ...r, runScopes: ['bytedcli'] })],
+    ['self-manage flag', (r: any) => ({ ...r, selfManage: true })],
+  ])('rejects a fresh record with %s before adopting it', async (_label, mutate) => {
+    const h = talkerOwnerHarness('update');
+    const tampered = mutate(h.record);
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : tampered;
+      }),
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('still adopts a fresh record whose enabled state changed (pause observed, not rejected)', async () => {
+    // A pause must be observable: identity intact, only enabled flipped. The
+    // update verb is allowed through; the run verb path is covered separately.
+    const h = talkerOwnerHarness('update');
+    const paused = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : paused;
+      }),
+    };
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
   });
 });
 
@@ -885,20 +1141,20 @@ describe('message trigger updates through the managed route', () => {
     ['a non-administrator who did not create the task', (h: ReturnType<typeof harness>) => {
       h.record.kind = 'direct';
       h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_bystander';
-    }],
+    }, 'schedule_mutation_operator_denied'],
     ['another talker on someone else\'s talker task', (h: ReturnType<typeof harness>) => {
       h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other';
-    }],
+    }, 'schedule_mutation_operator_denied'],
     ['a bot turn (the sending bot itself)', (h: ReturnType<typeof harness>) => {
       h.record.kind = 'direct';
       h.ds.activeInteractiveTurn.caller.senderType = 'bot';
-    }],
-  ])('refuses %s', async (_label, arrange) => {
+    }, 'schedule_mutation_current_human_required'],
+  ])('refuses %s', async (_label, arrange, expectedError) => {
     const h = talkerOwnerHarness('update');
     h.scope.getDashboardAdminOpenIds = () => ['ou_admin'];
     arrange(h);
     triggerBody(h);
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: expectedError } });
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
 
