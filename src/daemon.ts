@@ -33757,6 +33757,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // mirroring the thread-reply twin; all safety gates below still apply.
     allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
     substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: botCfg.codexAppSubstituteSteer,
     controlRewrite: !!newTopicGrill,
     messageListener: !!messageListener,
     vcMeetingReceiver: false,
@@ -37285,6 +37286,7 @@ async function handleThreadReplyAdmittedInner(
     explicitBotSteer: botSteerRequested,
     allowForeignBotSteer: !botToBotSerialInputEnabled,
     substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: getBot(larkAppId).config.codexAppSubstituteSteer,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,
     vcMeetingReceiver: ds?.session.vcMeetingReceiver !== undefined,
