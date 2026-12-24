@@ -88,17 +88,17 @@ interface ScenarioRun {
  *  instant the worker's first prompt reached the PTY is observable. `chatty`
  *  keeps repainting (its blinking cursor) so quiescence is never reached. */
 function fakeCliScript(): string {
-  return [
-    '#!/bin/sh',
-    'if [ "$CHATTY" = 1 ]; then',
-    "  ( while :; do printf '\\033[?25l .'; sleep 0.2; done ) &",
-    'fi',
-    'while IFS= read -r line; do',
-    '  printf \'%s %s\\n\' "$(date +%s%3N)" "$line" >> "$HOME/cli-input.log"',
-    'done',
-    'wait',
-    '',
-  ].join('\n');
+  // A shell script looks like a failed CLI launch to the worker on macOS.
+  return `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+if (process.env.CHATTY === '1') {
+  setInterval(() => process.stdout.write('\\x1b[?25l .'), 200);
+}
+createInterface({ input: process.stdin }).on('line', line => {
+  appendFileSync(process.env.HOME + '/cli-input.log', Date.now() + ' ' + line + '\\n');
+});
+`;
 }
 
 const PROBE_TIMEOUT_MS = 150_000;
